@@ -11,9 +11,13 @@ and a fake Hugging Face client. They check these contracts of
   ``steps.csv``; model files are hard links; training records leave out model
   folders, learner state, past copies and the run lock.
 - The model card's metadata is read correctly by Hugging Face's own card
-  parser, and the card states the chosen "same games" claim only.
+  parser, the card states the chosen "same games" claim only, and its "Learner
+  Code" line credits the method's code donors and links Method Sources.
 - The secret scan refuses every token pattern, the saved token and a secret in
-  a compressed ZIP member, and never prints the secret.
+  a compressed ZIP member, and never prints the secret. It also refuses a missing
+  folder, an empty folder and a single file, because it would read nothing.
+- ``cards`` refreshes the citation of every repository we release, the nine methods
+  of the leaderboard and their results dataset included.
 - ``upload`` checks every uploaded file's SHA-256 against the Hub's record and
   prints the commit; it refuses to change an existing model file on the Hub; ``redo``
   refuses a public repository; ``--dry-run`` makes no Hugging Face call.
@@ -35,9 +39,12 @@ and a fake Hugging Face client. They check these contracts of
 - Cards cite the paper from the README's citation, never the software;
   ``with_citation`` replaces only that section and adds the arXiv tag. The
   organization card shows the arXiv badge only when the citation has an
-  arXiv id. The
-  real README's paper citation names the same title and authors, in order, as
-  ``CITATION.cff``'s preferred citation.
+  arXiv id. The real README's paper citation names the same title, authors in
+  order, proceedings, year and link as ``CITATION.cff``'s preferred citation.
+- Every card says how its models run: the model card gives the Execution and
+  Teammate Messages lines right after the method, the dataset card's opening
+  paragraph ends with its sentence, and the organization card's paragraph
+  follows the scripted bots'.
 """
 
 # The fake inputs reuse the tool's private artifact paths.
@@ -136,11 +143,11 @@ def _run(
     return ids
 
 
-PAPER = """@article{hawili2026marlbattlegrounds,
-  title   = {{MARL-BattleGrounds}: A Benchmark},
-  author  = {Hawili, Ulixes Tariq and Ramamoorthy, Subramanian},
-  journal = {arXiv preprint},
-  year    = {2026}
+PAPER = """@inproceedings{hawili2027marlbattlegrounds,
+  title     = {{MARL-BattleGrounds}: A Benchmark},
+  author    = {Hawili, Ulixes Tariq and Ramamoorthy, Subramanian},
+  booktitle = {Proceedings of a Conference},
+  year      = {2027}
 }"""
 
 
@@ -309,10 +316,11 @@ def test_build_writes_index_config_records_and_card(
         "jax",
         "team-deathmatch",
     }
-    assert [
-        (result.metric_type, result.metric_value) for result in data.eval_results or ()
-    ] == [("elo", 1300)]
     text = card.text
+    training = text.split("### Start Training From It\n")[1].split("```")[0]
+    assert '`pip install "marl-battlegrounds[training]>=1.1.0"`' in training
+    assert not data.eval_results and "Elo" not in text
+    assert f"Place 4 of 2 in the [Season 0 table]({publish.SEASON_0_TABLE_URL})" in text
     other = next(choice for choice in publish.SAME_GAMES if choice != same_games)
     assert publish.SAME_GAMES[same_games] in text
     assert publish.SAME_GAMES[other] not in text
@@ -321,6 +329,15 @@ def test_build_writes_index_config_records_and_card(
     assert "recurrent-mappo-pooled" in text
     assert PAPER in text and "@software" not in text
     assert publish.GUIDE_URL in text
+    assert (
+        "- **Learner Code:** Adapted from [Mava](https://github.com/instadeepai/Mava)."
+        f" [Method Sources]({publish.METHOD_SOURCES_URL})"
+    ) in text
+    assert "official MAPPO code" not in text
+    method_then_execution = r"^- \*\*Method:\*\* .+\n" + re.escape(
+        publish.EXECUTION_LINES
+    )
+    assert re.search(method_then_execution + r"- \*\*Learner", text, re.MULTILINE)
 
 
 class FakeHub:
@@ -489,6 +506,16 @@ def test_scan_refuses_the_saved_token_without_printing_it(
     assert token not in output
 
 
+@pytest.mark.parametrize("name", ["missing", "empty", "one-file.md"])
+def test_scan_refuses_when_there_is_nothing_to_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "one-file.md").write_text("a page")
+    assert publish.main(["scan", str(tmp_path / name)]) == 1
+    assert "refused: no files found in" in capsys.readouterr().out
+
+
 def test_local_path_rule_finds_paths_and_skips_names_urls_and_binary() -> None:
     from marl_battlegrounds.released_models import _local_path_findings
 
@@ -496,7 +523,7 @@ def test_local_path_rule_finds_paths_and_skips_names_urls_and_binary() -> None:
         "a folder on this computer: /home/sam/runs/actors/a"
     ]
     clean = (
-        b"Hawili, Ulixes Tariq; https://github.com/arm-2-lab/x; hf://datasets/o/r@c/x"
+        b"Hawili, Ulixes Tariq; https://github.com/Ulixes-8/x; hf://datasets/o/r@c/x"
     )
     assert _local_path_findings("card.md", clean) == []
     table = b"ref\n/Users/sam/y\nC:\\Users\\sam\\x\n"
@@ -515,9 +542,9 @@ def test_local_path_rule_finds_paths_and_skips_names_urls_and_binary() -> None:
         "a folder on this computer: /mnt/c/Users/sam/v",
         "a folder on this computer: /home/lee/u",
     ]
-    gpu = b'{"d": "GPU-6b11a0c4-14e8-6782-8932-1df56d599796"}'
+    gpu = b'{"d": "GPU-00000000-1111-2222-3333-444444444444"}'
     assert _local_path_findings("d.json", gpu) == [
-        "a GPU id: GPU-6b11a0c4-14e8-6782-8932-1df56d599796"
+        "a GPU id: GPU-00000000-1111-2222-3333-444444444444"
     ]
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
@@ -545,7 +572,7 @@ def test_public_text_rule_replaces_exactly_what_the_finding_rule_finds() -> None
         "C:\\Users\\sam\\x",
         "/data/sam/r",
     ]
-    gpu = "GPU-6b11a0c4-14e8-6782-8932-1df56d599796"
+    gpu = "GPU-00000000-1111-2222-3333-444444444444"
     text = json.dumps({"refs": [*local, *kept], "gpu": f"on {gpu}"})
     public = _public_local_text(text, names)
     assert _text_findings(text, names) and _text_findings(public, names) == []
@@ -626,14 +653,16 @@ def test_public_path_names_every_kind_of_local_path(
     assert publish.public_path(path, role, PATHS) == public
 
 
-def test_public_text_replaces_paths_gpu_ids_and_the_old_address() -> None:
+def test_public_text_replaces_paths_gpu_ids_and_the_old_addresses() -> None:
+    first, second = publish.OLD_CODE_URLS
     text = (
-        f'{{"a": "{SAVE}", "gpu": "GPU-6b11a0c4-14e8-6782-8932-1df56d599796", '
-        f'"code": "{publish.OLD_CODE_URL}/blob/main/x"}}\n`{RUN}`.'
+        f'{{"a": "{SAVE}", "gpu": "GPU-00000000-1111-2222-3333-444444444444", '
+        f'"code": "{first}/blob/main/x", "rules": "{second}/y"}}\n`{RUN}`.'
     )
     assert publish.public_text(text, "outside", PATHS) == (
         f'{{"a": "{publish.ORG}/{MODEL.repo}@100", "gpu": "GPU-<id>", '
-        f'"code": "{publish.CODE_URL}/blob/main/x"}}\n`training-records/40m-250m`.'
+        f'"code": "{publish.CODE_URL}/blob/main/x", "rules": "{publish.CODE_URL}/y"}}\n'
+        "`training-records/40m-250m`."
     )
 
 
@@ -706,7 +735,12 @@ def test_cards_cite_the_paper_and_take_its_arxiv_number(paper_readme: Path) -> N
         publish.paper_citation("## Citation\n\n```bibtex\n@software{x,\n}\n```\n")
     section = publish.citation_section(entry, None)
     card = f"---\ntags:\n- jax\n---\n\n# X\n\n{section}\n## License\n\nApache.\n"
-    numbered = PAPER.replace("arXiv preprint", "arXiv preprint arXiv:2610.01234")
+    link = "  url       = {https://arxiv.org/abs/2610.01234}"
+    numbered = PAPER.replace("{2027}", "{2027},\n" + link)
+    assert publish.paper_citation(f"## Citation\n\n```bibtex\n{numbered}\n```\n") == (
+        numbered,
+        "2610.01234",
+    )
     new = publish.with_citation(card, numbered, "2610.01234")
     assert "tags:\n- arxiv:2610.01234\n- jax\n" in new
     assert "Paper: https://arxiv.org/abs/2610.01234" in new and numbered in new
@@ -717,6 +751,55 @@ def test_cards_cite_the_paper_and_take_its_arxiv_number(paper_readme: Path) -> N
         [], (numbered, "2610.01234")
     )
     assert "img.shields.io/badge/arXiv" not in publish.org_card([], (entry, None))
+
+
+def test_cards_command_refreshes_every_released_page(
+    tmp_path: Path, paper_readme: Path
+) -> None:
+    updated: list[tuple[str, str]] = []
+
+    class CardHub(FakeHub):
+        def hf_hub_download(self, repo_id: str, name: str, *, repo_type: str) -> str:
+            card = tmp_path / "card.md"
+            card.write_text("# X\n\n## Cite This Work\n\nold\n\n## License\n")
+            return str(card)
+
+        def upload_file(self, *, repo_id: str, repo_type: str, **_: object) -> None:
+            updated.append((repo_id, repo_type))
+
+        def list_repo_files(self, *_: object, **__: object) -> list[str]:
+            return ["README.md"]
+
+    assert publish.main(["cards"], api=cast(HfApi, CardHub())) == 0
+    linked = re.findall(
+        r"huggingface\.co/([\w-]+/tdm-baselines-[\w-]+)", publish.LEADERBOARD
+    )
+    assert len(set(linked)) == 9
+    models = [*linked, *(f"{publish.ORG}/{repo}" for repo in publish.MODEL_REPOS)]
+    results = [f"{publish.ORG}/tdm-season-{season}-results" for season in (0, 1)]
+    assert sorted(updated) == sorted(
+        [
+            *((repo, "model") for repo in models),
+            *((repo, "dataset") for repo in results),
+            (publish.ORG_CARD_REPO, "space"),
+        ]
+    )
+
+
+def test_cards_say_how_the_models_run(paper_readme: Path) -> None:
+    citation = publish.paper_citation(paper_readme.read_text())
+    org = publish.org_card([], citation)
+    assert f"{publish.LEADERBOARD}\n## The Season 0 Starter Set\n" in org
+    models = f"{publish.ORG_EXECUTION}\n## Use a Season 0"
+    assert f"[Season 0 table]({publish.SEASON_0_TABLE_URL})" in org
+    assert f"{publish.DATASET_URL}).\n\n{models}" in org
+    listed = re.findall(r"\[([^]]+)\]\(\S+/tdm-baselines-", publish.LEADERBOARD)
+    assert len(listed) == 9 and listed == sorted(listed)
+    dataset = publish.dataset_card(7_200, [47, 48], ["opponent-a"], citation)
+    assert (
+        "with the current leaderboard's.\n" + publish.DATASET_EXECUTION + "\nEach model"
+    ) in dataset
+    assert "different JAX plays these models but not the same games.\n" in dataset
 
 
 def test_readme_citation_matches_citation_cff() -> None:

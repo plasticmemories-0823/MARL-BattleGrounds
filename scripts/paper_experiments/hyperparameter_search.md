@@ -4,12 +4,13 @@ This study gives each of the six built-in baselines a tested recipe under one
 shared training protocol: recurrent MAPPO, feedforward MAPPO, recurrent IPPO,
 feedforward IPPO, recurrent QMIX and recurrent PQN-VDN. Studies 1 and 2 measure
 complete recipes on a fixed budget of 40,108,032 transitions per run. Study 3
-continues one run per method to 250,675,200 transitions, and the six continued
-policies play a round robin on the held-out test maps. The search does not
-claim to find a global optimum. Choices made from saved results are listed
-with their reasons in Decisions During the Search. Every number comes from a
-saved record file, and [Where Everything Is](#where-everything-is) gives the
-location of each one.
+continues the chosen runs to 250,675,200 transitions, and one policy per method
+plays a round robin on the held-out test maps. The search does not
+claim to find a global optimum. Choices made from saved results are
+numbered and listed with their reasons in
+[Decisions During the Search](#decisions-during-the-search); "decision 10"
+below is row 10 of that table. Every number comes from a saved record file,
+and [Where Everything Is](#where-everything-is) gives the location of each one.
 
 The commands that prepare, run, watch and analyze the study are in
 [the paper experiment scripts](README.md).
@@ -28,14 +29,14 @@ Every game is canonical 5v5 Team Deathmatch with the environment defaults: the
 first team to 20 points wins. A game is a draw when 300 ticks pass with neither
 team at 20, or when both teams reach 20 on the same tick; a team that reaches
 20 on tick 300 wins. A kill is worth 1 point. A kill inside the victim's own Red Zone (depth 5.0) is
-worth 2. Our learning team is always Team A; spawn ends alternate between
+worth 2. The learning team is always Team A; spawn ends alternate between
 paired games.
 
 | Split | Maps | Use |
 | --- | --- | --- |
 | Training | 0-41 | Training games, drawn uniformly |
 | Validation | 42, 43, 44, 46 | Choosing checkpoints and recipes |
-| Test | 47-51 | Final assessment only; nothing is chosen here |
+| Test | 47-51 | Final assessment; settings and checkpoints are picked on the validation maps |
 
 Map 45 (Split Push) is left out of validation. On it the scripted opponents'
 pathing fails, and wins there come from that failure rather than from play.
@@ -70,9 +71,9 @@ Team A slot. Built-in score shaping is off.
 | `enemy_damage_hp` | +0.001 per enemy health point | The agent that dealt the damage (capped so overkill does not pay) |
 | `priest_effective_healing_hp` | +0.001 per health point healed | The Priest, effective healing only |
 | `own_team_deaths` | -0.05 per teammate death | Every configured agent |
-| `own_red_zone_deaths` | -0.10 extra per teammate death in our own Red Zone | Every configured agent |
-| `priest_heal_range_pairs` | +0.001 per living Priest and ally pair within Basic range, both outside our Red Zone, per tick | Every configured agent |
-| `own_zone_ticks` | -0.002 per tick | Each living agent standing in our own Red Zone |
+| `own_red_zone_deaths` | -0.10 extra per teammate death in the team's own Red Zone | Every configured agent |
+| `priest_heal_range_pairs` | +0.001 per living Priest and ally pair within Basic range, both outside the team's own Red Zone, per tick | Every configured agent |
+| `own_zone_ticks` | -0.002 per tick | Each living agent standing in the team's own Red Zone |
 
 The first four parts and `own_zone_ticks` belong to the agent who earned them.
 The other three are shared: every agent receives the same amount.
@@ -85,7 +86,7 @@ its own parts.
 **Feedforward MAPPO, QMIX and PQN-VDN:** [`combat_support_team_reward`](../../src/marl_battlegrounds/training/reward_recipes.py).
 QMIX and PQN-VDN learn one team value from one team reward, and feedforward
 MAPPO's critic predicts one value per game for all five agents (decision 11).
-Our learners form a team reward as the average over Team A slots
+The learners form a team reward as the average over Team A slots
 ([`team_task_reward`](../../src/marl_battlegrounds/baselines/qmix.py)). With
 the per-agent form, that average would divide each agent's own parts by the
 team size. The team form gives every slot the same amount instead: the shared
@@ -95,9 +96,9 @@ each event pays the team exactly what it pays the per-agent learner it happens t
 | Event in 5v5 | Each PPO Agent | Team Average, Per-Agent Form | Team Average, Team Form |
 | --- | --- | --- | --- |
 | A teammate dies | -0.05 to every agent | -0.05 | -0.05 |
-| Our Mage gets kill credit | +0.05 to the Mage | +0.01 | +0.05 |
-| Our Mage damages 100 enemy health | +0.10 to the Mage | +0.02 | +0.10 |
-| One agent stands in our Red Zone for one tick | -0.002 to that agent | -0.0004 | -0.002 |
+| The team's Mage gets kill credit | +0.05 to the Mage | +0.01 | +0.05 |
+| The team's Mage damages 100 enemy health | +0.10 to the Mage | +0.02 | +0.10 |
+| One agent stands in its own Red Zone for one tick | -0.002 to that agent | -0.0004 | -0.002 |
 | One Priest and ally pair is in heal range for one tick | +0.001 to every agent | +0.001 | +0.001 |
 
 The game reward counts once in both. One difference remains by design: with
@@ -173,8 +174,10 @@ the learner sees and every later update. Retraining with the same declarations
 and seeds therefore does not give the same weights, checkpoints or selected
 steps as the runs reported here. We did not measure how far such a retrain
 drifts; we expect differences of the kind seen between seeds of one recipe
-(see the seed tables of studies 1 and 2). The saved checkpoints do repeat the
-tournament game for game ([Repeatability on GPUs](../../docs/evaluation.md#same-seed-same-game)).
+(see the seed tables of studies 1 and 2). With MARL-BGs 1.0.4 (JAX 0.10.1), the
+saved checkpoints do repeat the tournament game for game
+([Repeatability on GPUs](../../docs/evaluation.md#same-seed-same-game)). Version 1.1.0
+uses a newer JAX: it repeats its own games, but not those.
 
 ## Validation and Selection
 
@@ -191,7 +194,7 @@ tournament game for game ([Repeatability on GPUs](../../docs/evaluation.md#same-
 strong runs apart after they beat the scripted bots; the bots keep a signal
 for weak runs.
 
-**Point margin.** For each game, our points minus the opponent's points. Games
+**Point margin.** For each game, the team's points minus the opponent's points. Games
 are averaged within each map and opponent pair, and the 16 pairs are averaged
 equally. For example, winning 20-14 on one map and losing 12-20 on another
 gives -1. Wins are not counted separately, and kill difference is not used,
@@ -199,17 +202,17 @@ because Red Zone scoring makes it misleading.
 
 ## Search Design
 
-Runs of 40,108,032 transitions (studies 1 and 2, and feedforward MAPPO's
-team-reward run) choose the recipes. Study 3 continues one run per method from
-its saved 40M state to 250,675,200 transitions, and the six continued policies
-play the tournament.
+Runs of 40,108,032 transitions (studies 1 and 2, and nine runs of feedforward
+MAPPO's own study) choose the recipes. Study 3 continues the chosen runs from
+their saved 40M states to 250,675,200 transitions, and one policy per method
+plays the tournament.
 
 | Study | Runs | What It Decides |
 | --- | ---: | --- |
 | 1, `shapes_and_ppo` | 54 | QMIX and PQN-VDN batch size and rollout length; the PPO methods' learning rates |
 | 2, `q_settings` | 30 | One-at-a-time changes around each Q method's chosen shape |
-| `ff_mappo_team_reward` | 1 | Feedforward MAPPO's 40M run on the team form of the reward (decision 11) |
-| 3, `continue_to_250m` | 6 | Each method's tournament run, continued from its saved state to 250,675,200 transitions; these policies enter the tournament |
+| Feedforward MAPPO's own study | 11 | The team form of the reward and three more critic learning rates (decision 11) |
+| 3, `continue_to_250m` | 9 | Each method's chosen run, and three more of feedforward MAPPO, continued from the saved state to 250,675,200 transitions; each method's selected policy enters the tournament |
 
 **Seeds.** Every recipe in studies 1 and 2 runs on the same three seeds:
 12259871, 20261001 and 20261002. Seed 12259871 trained the pooled 250M model.
@@ -311,12 +314,12 @@ QMIX it comes from a recipe that was not chosen as the final recipe (see
 Final Recipes). For feedforward MAPPO it is a 40M run of its team-reward
 recipe on seed 12259871, trained with study 1's protocol and opponent mix
 ([`ff_mappo_team_reward.yaml`](hyperparameter_search/ff_mappo_team_reward.yaml),
-decision 11). Each run continues from its full learner checkpoint at
+decision 11), picked among its 250M runs (see Feedforward MAPPO's Own Study). Each run continues from its full learner checkpoint at
 40,108,032 transitions by 210,567,168 transitions to 250,675,200, the length
 of the pooled 250M model. Every run also keeps a full learner state at step 0
 and at every recovery save (every 25 PPO updates or 1,600 Q optimizer steps),
-so a run can be continued from an earlier checkpoint too. All six parents were
-selected at 40M. The
+so a run can be continued from an earlier checkpoint too. The parents of the
+six tournament runs were selected at 40M. The
 continuation keeps the learner, optimizer, replay or recent rows, ongoing
 games, memory and random streams. It is one training lineage with its parent,
 not a new seed, and its steps continue from the parent's.
@@ -338,7 +341,7 @@ not a new seed, and its steps continue from the parent's.
 | PPO and QMIX learning rates | Constant in the parent runs; unchanged |
 | PQN-VDN learning rate | Restarts at 0.00021 and falls linearly to 1e-10 at 250,675,200 (below) |
 | Code | The same library code as studies 1 and 2 |
-| Cost | Measured 23.4 GPU-hours for the six continuations |
+| Cost | Measured 23.4 GPU-hours for the six tournament runs and 8.9 for feedforward MAPPO's other three continuations |
 
 **Learning rates in the continuations.** The four PPO methods and QMIX use
 constant learning rates, so their continuations keep them. PQN-VDN's rate falls
@@ -378,7 +381,7 @@ and runs through the public `run_tournament` API.
 | Seed root | 20261004 |
 | Play | PPO actors sample their actions; QMIX and PQN-VDN actors act greedily (no exploration), as the library loads them; the scripted bots are deterministic |
 | Ratings | The tool's joint Elo fit with draws (`centered-davidson-v1`), field average 1,200, 95% intervals from 5,000 bootstrap resamples; tiers and divisions from [the protocol](../../docs/tournaments.md#tiers) |
-| GPU mode | Deterministic (`XLA_FLAGS=--xla_gpu_deterministic_ops=true`), so a repeat run plays the same games, game for game ([Repeatability on GPUs](../../docs/evaluation.md#same-seed-same-game)) |
+| GPU mode | Deterministic (`XLA_FLAGS=--xla_gpu_deterministic_ops=true`), so a repeat run with the same MARL-BGs and JAX versions (here 1.0.4 and 0.10.1) plays the same games, game for game ([Repeatability on GPUs](../../docs/evaluation.md#same-seed-same-game)) |
 | Games at a time | 128, the command's default |
 | Cost | 8.2 minutes on one RTX 5090 |
 
@@ -462,7 +465,7 @@ saved results, and each is applied in the sections that follow.
 | 15 | Each method enters the tournament with its selected study 3 checkpoint | Runs are compared by their checkpoints chosen under the declared rule, never by their final checkpoints by default; each final checkpoint is recorded beside it |
 | 16 | The tournament plays 200 games per pair on the test maps | Twice the API default of 100, for narrower rating intervals at a cost of minutes |
 | 17 | QMIX and PQN-VDN are evaluated greedily, as the library loads them, and pairs whose games repeat are reported as such | Greedy play is the usual way to evaluate Q-learners (in PyMARL, the QMIX authors' code, [test mode sets epsilon to 0](https://github.com/oxwhirl/pymarl/blob/master/src/components/action_selectors.py)). The tournament tool flags every pair between two deterministic entrants and gives it no sampling interval (see Tournament) |
-| 18 | Paper tournament and evaluation runs use XLA's deterministic GPU mode (`XLA_FLAGS=--xla_gpu_deterministic_ops=true`); training keeps the normal mode | Repeat runs then match game for game at no measured cost in evaluation ([Repeatability on GPUs](../../docs/evaluation.md#same-seed-same-game)) |
+| 18 | Paper tournament and evaluation runs use XLA's deterministic GPU mode (`XLA_FLAGS=--xla_gpu_deterministic_ops=true`); training keeps the normal mode | Repeat runs with the same MARL-BGs and JAX versions then match game for game at no measured cost in evaluation ([Repeatability on GPUs](../../docs/evaluation.md#same-seed-same-game)) |
 
 ## Inputs
 
@@ -478,9 +481,9 @@ normalizes the game state with its own LayerNorm.
 ## Compute
 
 Measured GPU time of the runs in this document, on RTX 5090s: 44.8 GPU-hours
-for study 1, 32.8 for study 2, 0.6 for feedforward MAPPO's 40M team-reward run
-and 23.4 for study 3's six continuations (101.6 together), plus 8.2 minutes for
-the tournament. Training speeds on one card, in transitions per second of
+for study 1, 32.8 for study 2, 12.4 for feedforward MAPPO's own study and 32.3
+for study 3's nine continuations (122.3 together), plus 8.2 minutes for the
+tournament. Training speeds on one card, in transitions per second of
 training, were 12,700-14,000 for QMIX, 10,300-10,600 for PQN-VDN and
 17,800-21,600 for the PPO methods; the continuations' wall-clock rates, which
 include validation, are in the Study 3 cost table. From step 0 to 250,675,200
@@ -497,8 +500,8 @@ excluded) and its final checkpoint each played 256 new confirmation games: 16
 per map and opponent, on maps 42, 43, 44 and 46, against the pooled 250M model,
 `tdm-alpha`, `tdm-beta` and `tdm-gamma`. The one with the highest confirmation
 margin is the selected checkpoint, and the tables report its 256 games. In 16 of
-the 84 runs of studies 1 and 2 this is not the best routine check. Margin is our points minus
-theirs per game, with every map and opponent weighted equally. Kills are our
+the 84 runs of studies 1 and 2 this is not the best routine check. Margin is the team's points minus
+the opponent's per game, with every map and opponent weighted equally. Kills are the team's
 kills per game and deaths are the opponent's kills per game. Red Zone kills are
 points minus kills. W-D-L counts wins, draws and losses over all confirmation
 games (768 per recipe, 256 per run); draws follow the game rule above. ⭐ marks seed 12259871, the seed that trained the pooled 250M model.
@@ -507,11 +510,10 @@ it everywhere.
 
 ### Where Everything Is
 
-Every path below is relative to the search root,
-`artifacts/paper-experiments/hyperparameter-search/` in this checkout. That
-folder is kept locally, outside Git, and will be released with the trained
-models. Every declaration is in
+Every declaration is in
 [`scripts/paper_experiments/hyperparameter_search/`](hyperparameter_search/).
+The run folders and result tables below are named relative to the search root of
+the original runs, which is not part of this repository.
 A run folder is `<study folder>/study/cases/<case>/run/`, where `<case>` is
 `<method>-<recipe>--seed-<seed>`, for example
 `shapes-and-ppo/study/cases/mappo-reference--seed-20261002/run/`.
@@ -520,7 +522,7 @@ A run folder is `<study folder>/study/cases/<case>/run/`, where `<case>` is
 | --- | --- | --- | --- |
 | Study 1 | `shapes_and_ppo.yaml`, picks `shapes_and_ppo_picks.yaml` | `shapes-and-ppo/study/cases/` (54 runs) | `results/shapes-and-ppo/` |
 | Study 2 | `q_settings.yaml`, picks `q_settings_picks.yaml`, analysis grouping `q_settings_grouping.yaml` | `q-settings/study/cases/` (30 runs) | `results/q-settings/` |
-| Feedforward MAPPO's 40M run | `ff_mappo_team_reward.yaml` | `ff-mappo-levers/study/cases/ff_mappo-team-reward--seed-12259871/run/` | `results/250m/` (its parent segment) |
+| Feedforward MAPPO's own study | `ff_mappo_team_reward.yaml` (its tournament run's first 40M) | `ff-mappo-levers/study/cases/` (nine 40M runs) and `ff-mappo-critic-speed/study/cases/` (two 250M runs) | Feedforward MAPPO's Own Study, below; `results/250m/` for the tournament run |
 | Study 3 | `continue_to_250m.yaml` | `250m/study/cases/` (five methods); feedforward MAPPO's continuation ran in its own folder, `ff-mappo-250m/study/cases/ff_mappo-team-reward--seed-12259871/run/` | `results/250m/` |
 | Tournament | `tournament_250m.json` | `tournament-250m/runs/tournament_20261005_082220_ae54a3f293be/` (field `tournament-250m/field.json`, log `tournament-250m/tournament.log`) | `results/tournament-250m/` |
 | Teamwork in the tournament | the `tournament_analysis` stage's packaged settings | `../tournament-analysis-season-0/full-metrics-timed/` (replay and analysis) and `../tournament-analysis-season-0/priority-only-timed/` (the timing reference) | [`season_0_teamwork.csv`](results/season_0_teamwork.csv), [`season_0_teamwork_by_class.csv`](results/season_0_teamwork_by_class.csv), [`season_0_teamwork_screen.csv`](results/season_0_teamwork_screen.csv), [`season_0_teamwork_trends.csv`](results/season_0_teamwork_trends.csv) |
@@ -651,8 +653,8 @@ measures already averaged.
 | Point margin per game | `mean_team_a_score − mean_team_b_score`, averaged over the 16 map and opponent cells |
 | Kills per game | `mean_team_a_kills` |
 | Deaths per game | `mean_team_b_kills` |
-| Points per game, ours and theirs | `mean_team_a_score`, `mean_team_b_score` |
-| Red Zone kills per game, ours and theirs | Points minus kills, for each team |
+| Points per game, the team's and the opponent's | `mean_team_a_score`, `mean_team_b_score` |
+| Red Zone kills per game, the team's and the opponent's | Points minus kills, for each team |
 | Wins, draws and losses | `wins`, `draws`, `losses` out of `games` |
 | Score (win 1, draw ½) | `score` |
 | Game length in ticks | `mean_episode_length` |
@@ -677,7 +679,7 @@ The reward parts also give event counts. Divide a part's sum by its amount in
 the Reward table: kill credits (`enemy_death_credit`, 0.05), Red Zone kill
 credits (0.10), enemy damage in health points (0.001), Priest healing in health
 points (0.001), Priest and ally pairs in heal range per tick (0.001), teammate
-deaths (−0.05), deaths in our own Red Zone (−0.10) and agent ticks in our own
+deaths (−0.05), deaths in the team's own Red Zone (−0.10) and agent ticks in that
 Red Zone (−0.002). Use `team_mean_sum` for the three shared parts in every run
 and for every part in the team-reward runs (feedforward MAPPO, QMIX, PQN-VDN);
 use `recipient_sum` for the five own-agent parts in the per-agent runs
@@ -700,7 +702,7 @@ Study 1 ran all 54 runs to 40,108,032 transitions with no failed run. It took
 
 **Recipes** (mean over three seeds):
 
-| Method | Recipe | Mean Margin | SD | Seed 12259871 | Seed 20261001 | Seed 20261002 | Kills | Deaths | K/D | Red Zone Kills (Ours / Theirs) | W-D-L | Vs 250M | Vs Alpha | Vs Beta | Vs Gamma |
+| Method | Recipe | Mean Margin | SD | Seed 12259871 | Seed 20261001 | Seed 20261002 | Kills | Deaths | K/D | Red Zone Kills (Own / Opponent's) | W-D-L | Vs 250M | Vs Alpha | Vs Beta | Vs Gamma |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Recurrent MAPPO | `critic-lr-1e-3` | −9.8 | 1.4 | −9.5 | −11.3 | −8.6 | 6.6 | 15.3 | 0.43 | 0.44 / 1.47 | 8-173-587 | −6.2 | −10.2 | −11.7 | −11.0 |
 | Recurrent MAPPO | `reference` | −8.8 | 0.8 | −9.5 | −9.0 | −7.9 | 8.3 | 15.2 | 0.55 | 0.27 / 2.24 | 13-143-612 | −9.0 | −8.0 | −9.5 | −8.8 |
@@ -917,7 +919,7 @@ those base runs appear below as `base`. QMIX's base is B768 T32 with
 
 **Recipes** (mean over three seeds):
 
-| Method | Recipe | Mean Margin | SD | Seed 12259871 | Seed 20261001 | Seed 20261002 | Kills | Deaths | K/D | Red Zone Kills (Ours / Theirs) | W-D-L | Vs 250M | Vs Alpha | Vs Beta | Vs Gamma |
+| Method | Recipe | Mean Margin | SD | Seed 12259871 | Seed 20261001 | Seed 20261002 | Kills | Deaths | K/D | Red Zone Kills (Own / Opponent's) | W-D-L | Vs 250M | Vs Alpha | Vs Beta | Vs Gamma |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | QMIX | `base` | −10.2 | 1.1 | −11.5 | −9.6 | −9.5 | 6.2 | 16.4 | 0.38 | 1.17 / 1.16 | 21-150-597 | −6.3 | −10.7 | −11.7 | −12.1 |
 | QMIX | `gamma-0995` | −12.1 | 1.2 | −12.0 | −13.3 | −10.9 | 4.8 | 16.2 | 0.29 | 0.98 / 1.65 | 13-163-592 | −7.7 | −12.7 | −14.3 | −13.7 |
@@ -1099,10 +1101,44 @@ QMIX `target-faster` on seed 12259871 scores −2.8 with 12.8 kills and 15.1
 deaths, against −3.9, 12.9 and 16.4 for the best `reward-x10` run, so it is
 the run continued.
 
+### Feedforward MAPPO's Own Study
+
+After study 1, feedforward MAPPO tried the team form of the reward and other
+critic learning rates, all with `actor_lr = 0.0003` and study 1's protocol.
+Nine runs of 40,108,032 transitions compare three settings on the three seeds.
+Margins, kills and deaths are those of each run's selected checkpoint in its
+256 confirmation games.
+
+| Reward | `critic_lr` | Mean Margin | Seed 12259871 | Seed 20261001 | Seed 20261002 |
+| --- | ---: | ---: | --- | --- | --- |
+| Team | 0.00025 | −8.5 | −8.7 / 9.2 / 15.2 | −10.0 / 9.0 / 17.1 | −7.0 / 9.7 / 14.9 |
+| Per agent | 0.00005 | −8.7 | −9.1 / 8.7 / 16.9 | −8.8 / 7.0 / 16.0 | −8.1 / 10.2 / 14.9 |
+| Team | 0.00005 | −9.0 | −8.0 / 8.8 / 14.6 | −10.6 / 8.2 / 17.6 | −8.4 / 8.5 / 15.0 |
+
+Six runs then went to 250,675,200 transitions: four continuations, one of them
+from study 1, and two new runs with faster critics, validated at the same steps
+as a continued run. The validation maps picked the first row, the policy that
+plays the tournament.
+
+| Reward | `critic_lr` | Seed | Start | Selected Checkpoint | Margin / Kills / Deaths |
+| --- | ---: | ---: | --- | ---: | --- |
+| Team | 0.00025 | 12259871 | Continued | 208,568,320 | +1.9 / 16.0 / 12.7 |
+| Team | 0.00005 | 12259871 | Continued | 240,156,672 | +1.3 / 16.4 / 13.1 |
+| Team | 0.00025 | 20261002 | Continued | 113,819,648 | −3.3 / 11.8 / 15.2 |
+| Team | 0.0005 | 20261002 | New | 219,103,232 | −3.8 / 10.3 / 15.6 |
+| Team | 0.001 | 20261002 | New | 71,696,384 | −4.5 / 11.2 / 15.2 |
+| Per agent | 0.00025 | 20261002 | Continued | 24,068,096 | −8.1 / 8.0 / 15.2 |
+
+To repeat another run, change the reward, critic learning rate, seed or length
+in [`ff_mappo_team_reward.yaml`](hyperparameter_search/ff_mappo_team_reward.yaml),
+and continue it with a case in
+[`continue_to_250m.yaml`](hyperparameter_search/continue_to_250m.yaml).
+
 ### Study 3: 250M Continuations
 
-All six continuations ran to 250,675,200 transitions with no failure: 23.4
-GPU-hours. Each lineage is represented by its selected checkpoint, chosen and
+All nine continuations ran to 250,675,200 transitions with no failure: 32.3
+GPU-hours. The six that play the tournament follow; feedforward MAPPO's other
+three are in the section above. Each lineage is represented by its selected checkpoint, chosen and
 confirmed exactly as in studies 1 and 2, with the parent's checkpoints eligible
 too. ⭐ marks seed 12259871.
 
@@ -1325,6 +1361,10 @@ each ally class's ticks inside a Mage or Warrior aura, the share of the
 Priest's Freedom uses each class received, and the distance between each pair
 of classes.
 
+Run the next command with MARL-BGs 1.0.4 (JAX 0.10.1). It plays the tournament's games
+again and checks every margin against the saved results, so it stops with an error on a
+version that plays other games.
+
 ```bash
 XLA_FLAGS=--xla_gpu_deterministic_ops=true XLA_PYTHON_CLIENT_PREALLOCATE=false \
   python -m marl_battlegrounds.experiments.tournament_analysis \
@@ -1478,9 +1518,9 @@ built-in shaping off; weights shared across all five agents; the left spawn
 frame; validation on maps 42, 43, 44 and 46 with checkpoints chosen by point
 margin. The PPO methods also use Adam epsilon 1e-5 and 2 groups. The same
 values, with every remaining saved setting and each policy's file paths, are in
-`final_policies.csv`. The training scripts' default recipe (`recipe=default`
-in [Hydra training](../../docs/hydra.md)) applies each method's settings and seed from
-this table.
+`final_policies.csv`. Training by name (`method=happo` in
+[Hydra training](../../docs/hydra.md)) uses the settings of the
+[ten training runs](tdm_baselines/final/), not this table's.
 
 ## Our Reading
 

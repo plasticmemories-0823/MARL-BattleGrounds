@@ -3,6 +3,8 @@
 CPU proofs compare the adapter with direct existing numerical calls, including
 reset/cutoff/ending boundaries, final padding, same-call actor data, exact update
 and history counts, masked samples, finite failure guards and compilation reuse.
+With one epoch and one minibatch, the MAPPO update's actor reproduces the
+collected log probabilities, so its approximate KL divergence stays near zero.
 Synthetic short horizons are test inputs after content admission, not proposed
 training settings. The default and an explicit zero pinned opponent share with
 no named pinned opponent give identical learner states after real updates. The
@@ -355,6 +357,16 @@ def test_collected_values_behavior_and_update_match_direct_composition(
     finite((updated, result))
 
 
+def test_update_actor_reproduces_the_collected_log_probabilities(
+    context: Context, collected: tuple[TrainingCarry, TrainingRollout]
+) -> None:
+    _, state, ppo = context
+    after, rollout = collected
+    _, result = updater(replace(ppo, minibatches=1))(state, after, rollout)
+    assert bool(result.performed) and not bool(result.failed)
+    assert float(np.max(np.abs(result.metrics.approx_kl))) < 1e-8
+
+
 def test_full_t128_public_collection_updates_and_finishes_partial_budget(
     prepared: PreparedTrainingContent,
 ) -> None:
@@ -382,7 +394,9 @@ def test_full_t128_public_collection_updates_and_finishes_partial_budget(
     unchanged, absent = updater(ppo)(finished, empty_after, empty)
     equal(unchanged, finished)
     assert not bool(absent.performed) and not bool(absent.failed)
-    assert all(np.all(np.asarray(value) == 0) for value in absent.metrics)
+    assert all(
+        np.all(np.asarray(value) == 0) for value in jax.tree.leaves(absent.metrics)
+    )
     finite((finished, result, second))
 
 

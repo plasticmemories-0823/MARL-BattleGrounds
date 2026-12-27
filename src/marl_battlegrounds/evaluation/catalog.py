@@ -8,7 +8,7 @@ it does not silently substitute current class defaults or reset the simulator.
 
 from __future__ import annotations
 
-from typing import Literal, cast
+from typing import Literal, NotRequired, TypedDict, Unpack, cast
 
 import jax.numpy as jnp
 import numpy as np
@@ -65,6 +65,7 @@ from marl_battlegrounds.core.combat import (
     WARRIOR_DAMAGE_MITIGATION_AURA_RADIUS,
 )
 from marl_battlegrounds.core.config import (
+    neutral_objective_fields,
     validate_env_config,
     validate_product_env_config,
     validate_scenario_initial_state,
@@ -84,6 +85,9 @@ from marl_battlegrounds.core.types import (
     OBSTACLE_FEATURE_X,
     OBSTACLE_FEATURE_Y,
     OBSTACLE_FEATURES,
+    TASK_MODE_CTF,
+    TASK_MODE_NEUTRAL,
+    TASK_MODE_TDM,
     EnvConfig,
     ResolvedAgentProfile,
 )
@@ -99,6 +103,7 @@ from marl_battlegrounds.evaluation.models import (
     REQUIRED_SCHEMA_BINDINGS_V2,
     REQUIRED_SCHEMA_BINDINGS_V3,
     REQUIRED_SCHEMA_BINDINGS_V4,
+    REQUIRED_SCHEMA_BINDINGS_V5,
     RESOLVED_ENV_CONFIG_SCHEMA_ID,
     RESOLVED_ENV_CONFIG_SCHEMA_VERSION,
     AggregationKeyV1,
@@ -113,6 +118,7 @@ from marl_battlegrounds.evaluation.models import (
     EvaluationEpisodeContextV2,
     EvaluationEpisodeContextV3,
     EvaluationEpisodeContextV4,
+    EvaluationEpisodeContextV5,
     EvaluationEpisodeIdentityV1,
     EvaluationFrame,
     EvaluationFrameV1,
@@ -123,6 +129,7 @@ from marl_battlegrounds.evaluation.models import (
     ExecutionInformationMode,
     PolicyAssignmentSlotV1,
     PolicyAssignmentSlotV2,
+    ResolvedEnvConfigCaptureTheFlagV3,
     ResolvedEnvConfigV1,
     ResolvedEnvConfigV2,
     ResolvedObstacleV1,
@@ -132,6 +139,7 @@ from marl_battlegrounds.evaluation.models import (
     SchemaVersionEntryV2,
     SchemaVersionEntryV3,
     SchemaVersionEntryV4,
+    SchemaVersionEntryV5,
     StaticMechanicsCatalogV1,
     StatusMechanicV1,
     VersionedIdentityV1,
@@ -507,14 +515,17 @@ def build_resolved_env_config_v1(config: EnvConfig) -> ResolvedEnvConfigV1:
     -------
     ResolvedEnvConfigV1
         Strict V1 host record containing geometry, ten resolved slot profiles,
-        task rules, spawn settings, and a digest of all other fields.
+        task rules, spawn settings, and a SHA-256 digest of those recorded
+        values.
 
     Raises
     ------
     TypeError
         A config field has an unsupported host type or array dtype.
     ValueError
-        Core configuration validation or strict record validation fails.
+        Core configuration validation or strict record validation fails, the
+        config has a positive Red Zone depth, or it is a Capture the Flag
+        config, whose settings V1 cannot record.
 
     Notes
     -----
@@ -531,7 +542,9 @@ def build_resolved_env_config_v1(config: EnvConfig) -> ResolvedEnvConfigV1:
             "ResolvedEnvConfigV1 cannot record a Red Zone depth; "
             "use build_resolved_env_config_v2"
         )
-    return ResolvedEnvConfigV1.model_validate(_resolved_config_payload(config))
+    payload = _team_deathmatch_payload(config)
+    payload["canonical_digest_sha256"] = canonical_digest_sha256(payload)
+    return ResolvedEnvConfigV1.model_validate(payload)
 
 
 def build_resolved_env_config_v2(config: EnvConfig) -> ResolvedEnvConfigV2:
@@ -546,61 +559,197 @@ def build_resolved_env_config_v2(config: EnvConfig) -> ResolvedEnvConfigV2:
     -------
     ResolvedEnvConfigV2
         The V1 contents plus team_deathmatch_red_zone_depth, always written
-        (0.0 included), and a digest of all other fields.
+        (0.0 included), and a SHA-256 digest of those recorded values.
 
     Raises
     ------
     TypeError
         A config field has an unsupported host type or array dtype.
     ValueError
-        Core configuration validation or strict record validation fails.
+        Core configuration validation or strict record validation fails, or the
+        config is a Capture the Flag config, whose settings V2 cannot record
+        (build_resolved_env_config_v3 records it).
 
     Notes
     -----
     Host boundary, not a JIT operation; array conversion can synchronize
-    device data. This is the builder for every new recording, scenario and
-    training identity.
+    device data. This is the builder for every new Team Deathmatch recording,
+    scenario and training identity. V1 and V2 record only Team Deathmatch and
+    neutral configs, whose Capture the Flag and King of the Hills settings are
+    always neutral, so no Capture the Flag rule set gets an identity that
+    ignores its own settings. build_resolved_env_config picks V2 or V3 by mode.
     """
     run_config_check(validate_env_config, config)
-    payload = _resolved_config_payload(config)
+    payload = _team_deathmatch_payload(config)
     payload["schema_version"] = 2
     payload["team_deathmatch_red_zone_depth"] = float(
         config.team_deathmatch_red_zone_depth
     )
-    del payload["canonical_digest_sha256"]
     payload["canonical_digest_sha256"] = canonical_digest_sha256(payload)
     return ResolvedEnvConfigV2.model_validate(payload)
 
 
+def build_resolved_env_config_v3(
+    config: EnvConfig,
+) -> ResolvedEnvConfigCaptureTheFlagV3:
+    """Validate one scalar Capture the Flag config and record its resolved values.
+
+    Parameters
+    ----------
+    config : EnvConfig
+        Unbatched Capture the Flag EnvConfig (task_mode 3) accepted by Core's
+        host validator.
+
+    Returns
+    -------
+    ResolvedEnvConfigCaptureTheFlagV3
+        V2's shared settings plus the five Capture the Flag settings, with a
+        SHA-256 digest of those recorded values. It holds no Team Deathmatch
+        or King of the Hills field.
+
+    Raises
+    ------
+    TypeError
+        A config field has an unsupported host type or array dtype.
+    ValueError
+        Core configuration validation or strict record validation fails,
+        including a Team Deathmatch or King of the Hills setting that is not
+        neutral, or the config is a Team Deathmatch or neutral config, which
+        V2 records.
+
+    Notes
+    -----
+    Host boundary, not a JIT operation; array conversion can synchronize
+    device data. Core's check runs first and requires every left-out field to
+    hold its neutral value, so two different Capture the Flag rule sets never
+    share a digest. The flag homes are read as float32, the storage Core
+    checks, and the two distances are recorded as given, so the record names
+    the exact EnvConfig.
+    """
+    run_config_check(validate_env_config, config)
+    if config.task_mode != TASK_MODE_CTF:
+        raise ValueError(
+            "Team Deathmatch and neutral configs record ResolvedEnvConfigV2, not V3"
+        )
+    homes = np.asarray(config.capture_the_flag_flag_home_positions, dtype=np.float32)
+    payload: dict[str, object] = {
+        "schema_id": RESOLVED_ENV_CONFIG_SCHEMA_ID,
+        "schema_version": 3,
+        "task_mode": config.task_mode,
+        "capture_the_flag_score_threshold": config.capture_the_flag_score_threshold,
+        "capture_the_flag_flag_home_positions": tuple(
+            (float(x), float(y)) for x, y in homes
+        ),
+        "capture_the_flag_flag_interaction_distance": float(
+            config.capture_the_flag_flag_interaction_distance
+        ),
+        "capture_the_flag_flag_capture_distance": float(
+            config.capture_the_flag_flag_capture_distance
+        ),
+        "capture_the_flag_dropped_flag_auto_return_steps": (
+            config.capture_the_flag_dropped_flag_auto_return_steps
+        ),
+        **_shared_payload(config),
+    }
+    payload["canonical_digest_sha256"] = canonical_digest_sha256(payload)
+    return ResolvedEnvConfigCaptureTheFlagV3.model_validate(payload)
+
+
+def build_resolved_env_config(
+    config: EnvConfig,
+) -> ResolvedEnvConfigV2 | ResolvedEnvConfigCaptureTheFlagV3:
+    """Record one scalar config with its mode's current resolved-config version.
+
+    Parameters
+    ----------
+    config : EnvConfig
+        Unbatched EnvConfig of any available mode, accepted by Core's host
+        validator.
+
+    Returns
+    -------
+    ResolvedEnvConfigV2 | ResolvedEnvConfigCaptureTheFlagV3
+        ResolvedEnvConfigV2 for a Team Deathmatch or neutral config, the same
+        record build_resolved_env_config_v2 returns, and
+        ResolvedEnvConfigCaptureTheFlagV3 for a Capture the Flag config. Read
+        ``schema_version`` and ``canonical_digest_sha256`` to name the record
+        without knowing its mode.
+
+    Raises
+    ------
+    TypeError, ValueError
+        As the chosen builder raises them. A batched config, whose task_mode
+        is not a Python int, goes to the V3 builder, whose Core check names
+        the problem.
+
+    Notes
+    -----
+    The one table of each mode's current version, so callers never choose a
+    version by mode. Host boundary, not a JIT operation.
+    """
+    if type(config.task_mode) is int and config.task_mode in (
+        TASK_MODE_NEUTRAL,
+        TASK_MODE_TDM,
+    ):
+        return build_resolved_env_config_v2(config)
+    return build_resolved_env_config_v3(config)
+
+
 def _build_resolved_env_config_for(
-    config: EnvConfig, recorded: ResolvedEnvConfigV1 | ResolvedEnvConfigV2
-) -> ResolvedEnvConfigV1 | ResolvedEnvConfigV2:
+    config: EnvConfig,
+    recorded: ResolvedEnvConfigV1
+    | ResolvedEnvConfigV2
+    | ResolvedEnvConfigCaptureTheFlagV3,
+) -> ResolvedEnvConfigV1 | ResolvedEnvConfigV2 | ResolvedEnvConfigCaptureTheFlagV3:
     """Rebuild a config's record with the builder that matches a recorded version.
 
     config is a validated scalar EnvConfig; recorded is the record it should
-    reproduce. Return a V2 record when recorded is V2 and a V1 record
-    otherwise. The one owner of "use the builder that matches the recorded
-    version" for reprojection and replay checks. Errors propagate from the
-    chosen builder.
+    reproduce. Return a record of recorded's exact class: V1, V2 or the
+    Capture the Flag V3. The one owner of "use the builder that matches the
+    recorded version" for reprojection and replay checks. Errors propagate
+    from the chosen builder; an undeclared record class raises TypeError.
     """
-    if isinstance(recorded, ResolvedEnvConfigV2):
+    if type(recorded) is ResolvedEnvConfigCaptureTheFlagV3:
+        return build_resolved_env_config_v3(config)
+    if type(recorded) is ResolvedEnvConfigV2:
         return build_resolved_env_config_v2(config)
-    return build_resolved_env_config_v1(config)
+    if type(recorded) is ResolvedEnvConfigV1:
+        return build_resolved_env_config_v1(config)
+    raise TypeError("recorded must be an exact resolved config record")
 
 
-def _resolved_config_payload(config: EnvConfig) -> dict[str, object]:
-    """Build the V1 record payload (with its digest) from a validated config.
+def _team_deathmatch_payload(config: EnvConfig) -> dict[str, object]:
+    """Build the V1 record payload, without its digest, from a validated config.
 
-    Shared by the V1 and V2 builders so both record the same values. Host
-    arrays are read once; the input is not changed.
+    Shared by the V1 and V2 builders so both record the same values; each adds
+    its own fields and then the digest. Raise ValueError for a mode other than
+    neutral and Team Deathmatch, whose settings neither record holds.
     """
-    pads = np.asarray(config.team_spawn_pad_positions, dtype=np.float32)
-    periods = np.asarray(config.team_respawn_wave_period_step_count, dtype=np.int32)
-    payload: dict[str, object] = {
+    if config.task_mode not in (TASK_MODE_NEUTRAL, TASK_MODE_TDM):
+        raise ValueError(
+            "ResolvedEnvConfigV1 and V2 record only Team Deathmatch and neutral "
+            f"configs, not task_mode {config.task_mode}"
+        )
+    return {
         "schema_id": RESOLVED_ENV_CONFIG_SCHEMA_ID,
         "schema_version": RESOLVED_ENV_CONFIG_SCHEMA_VERSION,
         "task_mode": config.task_mode,
-        "team_deathmatch_score_threshold": (config.team_deathmatch_score_threshold),
+        "team_deathmatch_score_threshold": config.team_deathmatch_score_threshold,
+        **_shared_payload(config),
+    }
+
+
+def _shared_payload(config: EnvConfig) -> dict[str, object]:
+    """Read the settings every resolved-config version records, under V1's names.
+
+    config is a validated scalar EnvConfig of any mode; it is not changed. Host
+    arrays are read once. Returns the geometry, slot mechanics, movement,
+    spawn-pad, shield and wave fields, without schema, mode, mode settings or
+    digest.
+    """
+    pads = np.asarray(config.team_spawn_pad_positions, dtype=np.float32)
+    periods = np.asarray(config.team_respawn_wave_period_step_count, dtype=np.int32)
+    return {
         "maximum_episode_steps": config.max_steps,
         "map_width": float(config.map_width),
         "map_height": float(config.map_height),
@@ -620,8 +769,6 @@ def _resolved_config_payload(config: EnvConfig) -> dict[str, object]:
         "spawn_shield_movement_speed": float(config.spawn_shield_movement_speed),
         "team_respawn_wave_period_steps": tuple(int(value) for value in periods),
     }
-    payload["canonical_digest_sha256"] = canonical_digest_sha256(payload)
-    return payload
 
 
 def build_roster_v1(
@@ -1219,6 +1366,140 @@ def build_evaluation_episode_context_v4(
     )
 
 
+class _EpisodeContextFields(TypedDict):
+    """Every keyword the current context builders take besides config and IDs.
+
+    The same names, types and meanings as build_evaluation_episode_context_v4's
+    parameters; scenario_name may be left out (None).
+    """
+
+    identity: EvaluationEpisodeIdentityV1
+    aggregation_keys: tuple[AggregationKeyV1, ...]
+    expected_horizon: int
+    policy_assignments: tuple[PolicyAssignmentSlotV2, ...]
+    seed_protocol: EvaluationSeedProtocolV1 | EvaluationSeedProtocolV2
+    capture_profile: CaptureProfile
+    execution_information_mode: ExecutionInformationMode
+    actor_projection: VersionedIdentityV1
+    critic_information_regime: VersionedIdentityV1
+    canonical_reward_mode: VersionedIdentityV1
+    shaping_configuration: ContentAddressedIdentityV1
+    code_revision: CodeRevisionV1 | CodeRevisionV2
+    scenario_name: NotRequired[str | None]
+
+
+def build_evaluation_episode_context_v5(
+    *,
+    config: EnvConfig,
+    public_agent_id_by_global_slot: tuple[str, ...],
+    **fields: Unpack[_EpisodeContextFields],
+) -> EvaluationEpisodeContextV5:
+    """Build context V5 for one Capture the Flag game.
+
+    Parameters
+    ----------
+    config : EnvConfig
+        Scalar Capture the Flag config (task_mode 3) that Core accepts.
+    public_agent_id_by_global_slot : tuple[str, ...]
+        Ten unique public agent IDs in global-slot order.
+    **fields : Unpack[_EpisodeContextFields]
+        identity, aggregation_keys, expected_horizon, policy_assignments, seed_protocol,
+        capture_profile, execution_information_mode, actor_projection,
+        critic_information_regime, canonical_reward_mode,
+        shaping_configuration, code_revision and the optional scenario_name,
+        with the same meanings and rules as in
+        build_evaluation_episode_context_v4. evaluate records Capture the
+        Flag's reward mode as "core-ctf" version 1 and the BattleClient as
+        "canonical-task-reward" version 1, as it does in Team Deathmatch; this
+        builder does not check the value.
+
+    Returns
+    -------
+    EvaluationEpisodeContextV5
+        Validated context V5 with its exact schema bindings, the Capture the
+        Flag config record V3, the current static mechanics catalog and the
+        ordered roster. It pairs with frame V4 and transition V2.
+
+    Raises
+    ------
+    TypeError
+        The runtime config has an unsupported field type or dtype.
+    ValueError
+        Core refuses the config, it is not a Capture the Flag config, there
+        are not ten assignments, or metadata, roster joins, bindings or the
+        projection fail validation.
+
+    Notes
+    -----
+    Host only, outside JIT; copies runtime arrays to host records. It does not
+    invent policy, seed, reward or revision provenance.
+    """
+    run_config_check(validate_env_config, config)
+    if len(fields["policy_assignments"]) != MAX_AGENT_SLOTS:
+        raise ValueError("policy_assignments must have length 10")
+    return EvaluationEpisodeContextV5(
+        schema_versions=tuple(
+            SchemaVersionEntryV5(schema_id=name, schema_version=version)
+            for name, version in REQUIRED_SCHEMA_BINDINGS_V5
+        ),
+        resolved_env_config=build_resolved_env_config_v3(config),
+        static_mechanics_catalog=build_static_mechanics_catalog_v1(),
+        roster=build_roster_v1(config, public_agent_id_by_global_slot),
+        **fields,
+    )
+
+
+def build_evaluation_episode_context(
+    *,
+    config: EnvConfig,
+    public_agent_id_by_global_slot: tuple[str, ...],
+    **fields: Unpack[_EpisodeContextFields],
+) -> EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5:
+    """Build the current episode context for a config of any mode.
+
+    Parameters
+    ----------
+    config : EnvConfig
+        Scalar config that Core accepts.
+    public_agent_id_by_global_slot : tuple[str, ...]
+        Ten unique public agent IDs in global-slot order.
+    **fields : Unpack[_EpisodeContextFields]
+        The other keywords of build_evaluation_episode_context_v4, with the
+        same meanings.
+
+    Returns
+    -------
+    EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5
+        Context V4 for a Team Deathmatch or neutral config (task_mode the int
+        0 or 1); context V5 for Capture the Flag.
+
+    Raises
+    ------
+    TypeError, ValueError
+        From the chosen builder; a batched or invalid config goes to V5,
+        whose Core check gives the clear error.
+
+    Notes
+    -----
+    The one table of each mode's current context version, the twin of
+    build_resolved_env_config, so recording code never branches on mode.
+    """
+    if type(config.task_mode) is int and config.task_mode in (
+        TASK_MODE_NEUTRAL,
+        TASK_MODE_TDM,
+    ):
+        return build_evaluation_episode_context_v4(
+            config=config,
+            public_agent_id_by_global_slot=public_agent_id_by_global_slot,
+            **fields,
+        )
+    return build_evaluation_episode_context_v5(
+        config=config,
+        public_agent_id_by_global_slot=public_agent_id_by_global_slot,
+        **fields,
+    )
+
+
 _INT32_MIN = int(np.iinfo(np.int32).min)
 _INT32_MAX = int(np.iinfo(np.int32).max)
 
@@ -1261,6 +1542,13 @@ def _wire_float32_array(value: object, *, field_name: str, host: bool = False) -
     return cast(Array, narrowed) if host else jnp.asarray(narrowed, dtype=jnp.float32)
 
 
+# Team Deathmatch's two settings outside Team Deathmatch, which Core requires
+# (validate_env_config) and a mirrored Capture the Flag record leaves out: the
+# one host owner of those values for rebuilding another mode's config.
+_NEUTRAL_TEAM_DEATHMATCH_SCORE_THRESHOLD = 0
+_NEUTRAL_TEAM_DEATHMATCH_RED_ZONE_DEPTH = 0.0
+
+
 def reconstruct_env_config_v1(context: EvaluationEpisodeContext) -> EnvConfig:
     """Restore one scalar runtime config from recorded context values.
 
@@ -1276,7 +1564,10 @@ def reconstruct_env_config_v1(context: EvaluationEpisodeContext) -> EnvConfig:
         Unbatched EnvConfig with Python scalar rules and JAX int32, float32, and bool
         arrays. Recorded profile overrides, geometry, and spawn settings are retained.
         The Red Zone depth is the recorded one for a ResolvedEnvConfigV2 and 0.0
-        (the original one-point rule) for a ResolvedEnvConfigV1.
+        (the original one-point rule) for a ResolvedEnvConfigV1. A Capture the
+        Flag record gives its five settings, Team Deathmatch's neutral
+        threshold 0 and depth 0.0; every setting no record holds (King of the
+        Hills', and Capture the Flag's outside it) is neutral.
 
     Raises
     ------
@@ -1377,12 +1668,31 @@ def reconstruct_env_config_v1(context: EvaluationEpisodeContext) -> EnvConfig:
     if np.shape(obstacles) != (MAX_OBSTACLE_SLOTS, OBSTACLE_FEATURES):
         raise AssertionError("resolved obstacle projection changed fixed shape")
 
+    objective = neutral_objective_fields(EnvConfig)
+    if isinstance(resolved, ResolvedEnvConfigCaptureTheFlagV3):
+        threshold = _NEUTRAL_TEAM_DEATHMATCH_SCORE_THRESHOLD
+        red_zone_depth = _NEUTRAL_TEAM_DEATHMATCH_RED_ZONE_DEPTH
+        # One loop over the record's own settings, so a new one follows.
+        objective.update(
+            (name, getattr(resolved, name))
+            for name in type(resolved).model_fields
+            if name.startswith("capture_the_flag_")
+        )
+        objective["capture_the_flag_flag_home_positions"] = _wire_float32_array(
+            resolved.capture_the_flag_flag_home_positions,
+            field_name="resolved_env_config.capture_the_flag_flag_home_positions",
+        )
+    else:
+        threshold = resolved.team_deathmatch_score_threshold
+        # A V1 record predates Red Zone: its original rule is depth 0.0.
+        red_zone_depth = (
+            resolved.team_deathmatch_red_zone_depth
+            if isinstance(resolved, ResolvedEnvConfigV2)
+            else 0.0
+        )
     for field_name, value in (
         ("resolved_env_config.task_mode", resolved.task_mode),
-        (
-            "resolved_env_config.team_deathmatch_score_threshold",
-            resolved.team_deathmatch_score_threshold,
-        ),
+        ("resolved_env_config.team_deathmatch_score_threshold", threshold),
         (
             "resolved_env_config.maximum_episode_steps",
             resolved.maximum_episode_steps,
@@ -1395,13 +1705,8 @@ def reconstruct_env_config_v1(context: EvaluationEpisodeContext) -> EnvConfig:
         _wire_int32_array(value, field_name=field_name)
     config = EnvConfig(
         task_mode=resolved.task_mode,
-        team_deathmatch_score_threshold=resolved.team_deathmatch_score_threshold,
-        # A V1 record predates Red Zone: its original rule is depth 0.0.
-        team_deathmatch_red_zone_depth=(
-            resolved.team_deathmatch_red_zone_depth
-            if isinstance(resolved, ResolvedEnvConfigV2)
-            else 0.0
-        ),
+        team_deathmatch_score_threshold=threshold,
+        team_deathmatch_red_zone_depth=red_zone_depth,
         max_steps=resolved.maximum_episode_steps,
         map_width=resolved.map_width,
         map_height=resolved.map_height,
@@ -1418,6 +1723,7 @@ def reconstruct_env_config_v1(context: EvaluationEpisodeContext) -> EnvConfig:
             resolved.team_respawn_wave_period_steps,
             field_name="resolved_env_config.team_respawn_wave_period_steps",
         ),
+        **objective,
     )
     return config
 
@@ -1545,13 +1851,17 @@ def _validate_official_scenario_context(
 
 __all__ = [
     "build_code_revision_v1",
+    "build_evaluation_episode_context",
     "build_evaluation_episode_context_v1",
     "build_evaluation_episode_context_v2",
     "build_evaluation_episode_context_v3",
     "build_evaluation_episode_context_v4",
+    "build_evaluation_episode_context_v5",
     "build_evaluation_seed_protocol_v1",
+    "build_resolved_env_config",
     "build_resolved_env_config_v1",
     "build_resolved_env_config_v2",
+    "build_resolved_env_config_v3",
     "build_roster_v1",
     "build_static_mechanics_catalog_v1",
     "default_schema_versions_v1",

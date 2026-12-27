@@ -7,8 +7,8 @@ call uses package resources; code running from a source checkout, which has no
 packaged page, uses that same checkout's page and never searches anywhere else.
 The public BattleClient opens in Agent POV; private callers (the browser test
 harness, the DevClient) pass ``view_mode="researcher"`` to ``_launch_setup`` to
-keep Oracle View. Every launch opens with the reach rings shown (the owner's
-1 October 2026 decision for the BattleClient and the DevClient; G hides them).
+keep Oracle View. Every launch opens with the reach rings shown, in the
+BattleClient and the DevClient alike; G hides them.
 Every launch compiles the first turn before the page opens, so no Lock In
 waits for compilation. A finished game saves its replay in the background, and
 a Replay Viewer opened with Open Replay keeps serving after Exit until its own
@@ -282,7 +282,11 @@ def battle_client(
         Supply exactly one. Packaged maps are 0 through 51; fixed scenarios are
         1 through 8. There is no silently chosen map.
     team_a, team_b : controller or ordered sequence
-        Manual, a built-in name, checkpoint folder, portable model file, released
+        Manual, a built-in name (recommended for new play: ``"tdm-alpha-v2"``,
+        ``"tdm-beta-v2"``, ``"tdm-gamma-v2"``, ``"tdm-delta"`` or ``"random"``;
+        ``"tdm-alpha"``, ``"tdm-beta"`` and ``"tdm-gamma"`` are deprecated for
+        new work and kept only to reproduce earlier experiments and the
+        packaged scenarios), checkpoint folder, portable model file, released
         model name (for example ``"MARL-BattleGrounds/tdm-season-0-qmix@final"``,
         downloaded once into Hugging Face's cache) or its ``hf://`` address,
         trusted module:function factory, or a live Policy/System; a list assigns
@@ -357,15 +361,14 @@ def battle_client(
     -----
     Speed: before the browser opens, the call compiles the first turn once and
     prints "preparing the first turn (compiling once)". This takes a few seconds
-    (measured with 7b+pool against TDM-Beta: about 4 to 7 s on CPU and about
-    12 s on an RTX 5090). After that no Lock In compiles anything: every JAX
-    method (built-in names, saved checkpoints and your own JAX Systems) runs
-    as one compiled program per pair of methods, with weights, memory, inputs
-    and keys as ordinary values, so each later turn takes about 0.02 s plus
-    your method's own time. Restart reuses the compiled program. A method that
-    runs on the host (an LLM, for example) is never called during this
-    preparation; its outside effects and cost happen only on real turns, and
-    its JAX opponent is still compiled once.
+    (measured with a trained recurrent team against TDM-Beta: about 4 to 7 s on
+    CPU and about 12 s on an RTX 5090). After that no Lock In compiles anything: every
+    JAX method (built-in names, saved checkpoints and your own JAX Systems) runs as one
+    compiled program per pair of methods, with weights, memory, inputs
+    and keys as ordinary values, so later turns only run it. Restart reuses
+    the compiled program. A method that runs on the host (an LLM, for example)
+    is never called during this preparation; its outside effects and cost
+    happen only on real turns, and its JAX opponent is still compiled once.
 
     The page opens in Agent POV: the arena and the BattleClient panels show only
     what the viewing team sees, and unseen enemies read "Unseen". The viewing

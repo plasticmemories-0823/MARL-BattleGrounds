@@ -9,10 +9,15 @@ resolved config is V1 keeps AuthorizedMapV1. Every wire object forbids extra
 properties and requires every field except named historical additions, the
 scene's optional ``team_sight`` (the Agent POV merged sight, live and
 replayed, whose ``turn_shapes`` are required; an Oracle scene carries it as
-null) and the frame's optional host facts
+null), the scene's optional ``capture_the_flag`` and the incoming summary's
+optional ``flag_trajectories`` (both null outside Capture the Flag), the match
+summary's optional ``flag_return_steps`` (null outside Capture the Flag), and
+the frame's optional host facts
 ``champion_streaks`` (Champion Streaks), ``match_honors`` (the game-over
 Honors), ``match_moments`` (the Herald Cards history), ``next_end_spots``
-(the Next Step Ghost) and ``recent_falls`` (the Fallen panel history).
+(the Next Step Ghost) and ``recent_falls`` (the Fallen panel history). The
+Oracle builder's outgoing transition is a recorded transition, V1 or V2, never
+a metrics transition view.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args, get_type_hints
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -60,7 +65,9 @@ from marl_battlegrounds.evaluation._replays.replay import (
 )
 from marl_battlegrounds.evaluation.models import (
     EvaluationEpisodeContextV1,
+    EvaluationTransition,
     EvaluationTransitionV1,
+    EvaluationTransitionV2,
     canonical_digest_sha256,
 )
 from marl_battlegrounds.evaluation.replay_io import load_replay_bundle_v1
@@ -575,8 +582,10 @@ def test_neutral_scene_uses_stable_opaque_keys_and_omits_legacy_roots(
         "spawn_pads",
         "respawn_waves",
         "team_sight",
+        "capture_the_flag",
     }
     assert payload["current_endpoint"]["scene"]["team_sight"] is None
+    assert payload["current_endpoint"]["scene"]["capture_the_flag"] is None
     assert "selection" not in json.dumps(payload["current_endpoint"]["scene"])
     assert "observer_visibility" not in json.dumps(payload["current_endpoint"]["scene"])
     assert "ranges" not in json.dumps(payload["current_endpoint"]["scene"])
@@ -1121,6 +1130,7 @@ def test_every_nested_wire_object_forbids_additional_properties() -> None:
                 "episode_seed",
                 "slot_controller_names",
                 "scores_ten_ticks_ago",
+                "flag_return_steps",
             }
             if name == "MatchSummaryV1"
             else {"killing_team_id", "contributors", "home_fall"}
@@ -1129,8 +1139,10 @@ def test_every_nested_wire_object_forbids_additional_properties() -> None:
             if name == "MatchTeamV1"
             else {"home_fall"}
             if name == "ReplayIncomingAgentDiedEventV1"
-            else {"team_sight"}
+            else {"team_sight", "capture_the_flag"}
             if name == "AuthorizedBattlefieldSceneV1"
+            else {"flag_trajectories"}
+            if name == "ReplayIncomingSummaryV1"
             else set()
         )
         assert properties - optional == set(cast(list[str], definition["required"])), (
@@ -1618,14 +1630,10 @@ def test_rendering_projection_source_has_no_forbidden_ownership_imports() -> Non
 
 
 def test_outgoing_builder_accepts_transition_not_transition_view() -> None:
-    annotations = (
-        inspect.signature(build_replay_oracle_authorized_presentation_v1)
-        .parameters["outgoing_transition"]
-        .annotation
-    )
-    assert "EvaluationTransitionV1" in str(annotations)
-    assert "EvaluationTransitionViewV1" not in str(annotations)
-    assert EvaluationTransitionV1 is not EvaluationTransitionViewV1
+    hints = get_type_hints(build_replay_oracle_authorized_presentation_v1)
+    assert hints["outgoing_transition"] == EvaluationTransition | None
+    accepted = get_args(EvaluationTransition.__value__)
+    assert accepted == (EvaluationTransitionV1, EvaluationTransitionV2)
 
 
 def test_red_zone_map_record_accepts_only_the_exact_scoring_strips() -> None:

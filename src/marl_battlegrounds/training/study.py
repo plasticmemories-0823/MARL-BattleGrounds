@@ -27,8 +27,8 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import wraps
 from pathlib import Path
 from typing import Any, cast
@@ -366,7 +366,12 @@ def _checkpoint_identity(path: str) -> Record:
     """Verify all parent payloads and pin its complete learner description."""
     import jax
 
-    with jax.default_device(jax.devices("cpu")[0]):
+    try:
+        device = cast(Any, jax.devices("cpu")[0])
+    except RuntimeError:
+        # JAX_PLATFORMS=cuda can disable the CPU backend entirely.
+        device = cast(Any, jax.devices()[0])
+    with jax.default_device(device):
         from marl_battlegrounds.training.checkpoints import read_checkpoint_details
 
         details = read_checkpoint_details(path)
@@ -852,6 +857,25 @@ def _freeze(config: Declaration) -> Record:
         return cast(Record, outcome["declaration"])
 
 
+@contextmanager
+def _own(root: Path, *, blocking: bool = False) -> Generator[None]:
+    """Hold the study's launch lock, or say that another process runs the study.
+
+    blocking=True waits for the lock instead.
+
+    Raises
+    ------
+    RuntimeError
+        Another process holds the lock, as a running study does.
+    """
+    with ExitStack() as held:
+        try:
+            held.enter_context(_launch.launch_lock(root, blocking=blocking))
+        except BlockingIOError as error:
+            raise RuntimeError(f"This study is already running: {root}") from error
+        yield
+
+
 def _prepare(
     config: Declaration | None,
     output_dir: str | Path | None,
@@ -861,6 +885,9 @@ def _prepare(
 
     New and resumed roots must pass the shared source-path guard. Reject unsafe
     locations before freezing source identity, acquiring locks or making folders.
+    A new study's output_dir must be new or empty. When it already holds files,
+    the ValueError names the folder and the two resume routes for a study
+    saved there: run_study(resume_from=...) and the study run CLI command.
     """
     from marl_battlegrounds.evaluation.revision import (
         _check_output_path,  # pyright: ignore[reportPrivateUsage]
@@ -876,7 +903,7 @@ def _prepare(
             raise ValueError(
                 "Supplied study declaration differs from the saved declaration"
             )
-        with _launch.launch_lock(root):
+        with _own(root):
             started = any(
                 (root / name).exists()
                 for name in (
@@ -907,9 +934,15 @@ def _prepare(
     ):
         raise ValueError("Hydra job paths differ from the exact study destination")
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
-        raise ValueError("Study output_dir must be new or empty")
+        raise ValueError(
+            f"Study output_dir must be new or empty, but {root} already holds "
+            "files. If it holds a study, continue it with run_study(resume_from="
+            "folder) or 'python -m marl_battlegrounds study run --resume-from "
+            "folder'; running a Hydra sweep again does not resume it. Otherwise, "
+            "choose a new folder."
+        )
     root.mkdir(parents=True, exist_ok=True)
-    with _launch.launch_lock(root):
+    with _own(root):
         if any(path.name != ".launch.lock" for path in root.iterdir()):
             raise ValueError("Study output_dir must be new or empty")
         atomic_json(root / _DECLARATION, declared)
@@ -1606,7 +1639,7 @@ def _run_cases(
 
 def _execute(root: Path, *, resume: bool, handoff: bool = False) -> Record:
     """Run unfinished cases once while holding the study's launch lock."""
-    with _launch.launch_lock(root, blocking=handoff):
+    with _own(root, blocking=handoff):
         declared = _read(root / _DECLARATION)
         if "finalist_of" in declared:
             link = declared["finalist_of"]
@@ -1628,6 +1661,8 @@ def _execute(root: Path, *, resume: bool, handoff: bool = False) -> Record:
             root, declared, create=not resume or not (root / "study.json").exists()
         )
         state = _optional(root / "study.json") or {"schema_version": 1, "cases": {}}
+        # Work resumes, so an earlier attempt's stop reason no longer holds.
+        state.pop("error", None)
         state.update(status="running", **clock)
         process: Record = {
             "schema_version": 1,
@@ -1644,6 +1679,7 @@ def _execute(root: Path, *, resume: bool, handoff: bool = False) -> Record:
                 state["status"] = "complete"
             else:
                 missing = _missing_gpus(declared)
+                _launch.warn_without_mps(declared.get("resources"), missing)
                 _run_cases(root, declared, state, clock, resume=resume, missing=missing)
             available = [
                 root / "cases" / job["id"] / "run"
@@ -1817,7 +1853,10 @@ def run_study(
     one worker runs at a time. resources.devices entries name cpu or a full GPU
     UUID, max_workers (default one), and optional per-worker memory_fraction.
     Multiple workers on one GPU require fractions with total <=1. The allocator
-    fraction is not a total-VRAM limit. Optional resources.compilation_cache is
+    fraction is not a total-VRAM limit. Several workers on one GPU run side by
+    side only under NVIDIA's multi-process service (MPS); when none answers,
+    the study warns at start and its workers take turns on the card. Optional
+    resources.compilation_cache is
     a directory. Admission follows case and device order; failures never retry
     automatically. Status and import need no numerical backend. Config validation and
     analysis use CPU subprocesses without starting the caller's numerical
@@ -1846,17 +1885,21 @@ def start_study(
     raise RuntimeError. When unfinished cases remain and every declared device
     is a missing GPU, ValueError is raised before any process starts; if only
     some GPUs are missing, the child pauses them and runs on the others.
+    When a GPU runs several workers and no MPS daemon answers, a UserWarning
+    is issued here, before the launch, and again in logs/study.log by the
+    child; the study runs either way (see run_study's resources notes).
     Declaration, file and process errors propagate.
     """
     root, declared, resume = _prepare(config, output_dir, resume_from)
-    with _launch.launch_lock(root):
+    with _own(root):
         if _launch.live_process_records(_process_paths(root)):
             raise RuntimeError("This study still has an active owned process")
         state = _optional(root / "study.json") or {"schema_version": 1, "cases": {}}
         if resume:
             _reconcile_completed_attempts(root, declared, state)
         if not _cases_complete(declared, state):
-            _missing_gpus(declared)
+            missing = _missing_gpus(declared)
+            _launch.warn_without_mps(declared.get("resources"), missing)
         _clock(root, declared, create=not resume or not (root / "study.json").exists())
         command = _command("_control", str(root), *(["--resume"] if resume else []))
         return _launch.spawn_detached(
@@ -1880,15 +1923,16 @@ _PROGRESS_LEGEND = (
     "    cpu for a CPU worker.",
     "  Check: training step of the latest finished routine check.",
     "  vs NAME: wins-draws-losses against that validation opponent, all maps,",
-    "    and the average game score (win 1, draw 0.5, loss 0).",
+    "    and the win rate (wins divided by games).",
     "  Points: our average points and theirs per game (a Red Zone kill is",
-    "    worth 2). Margin: ours minus theirs, equal weight for every map and",
-    "    opponent; the main measure.",
+    "    worth 2; in Capture the Flag, points are captures). Margin: ours minus",
+    "    theirs, equal weight for every map and opponent; the main measure.",
     "  K/D: our kills and our deaths per game.",
-    "  RZ K: our Red Zone kills per game (our points minus our kills).",
+    "  RZ K: our Red Zone kills per game (our points minus our kills); '-'",
+    "    outside Team Deathmatch.",
     "  Home D: our deaths inside our own Red Zone per game (their points minus",
     "    their kills) and their share of all our deaths. A high share is the",
-    "    turtling sign.",
+    "    turtling sign. '-' outside Team Deathmatch.",
     "  Best: the routine check with the highest point margin so far, and that",
     "    margin.",
     "Table 2 comes from the run's own training games (all training opponents),",
@@ -2154,7 +2198,7 @@ def _check_cells(check: Record | None, opponents: Sequence[str]) -> list[str]:
     Returns
     -------
     list of str
-        Check, one "W-D-L (score)" cell per opponent, Points, Margin, K/D,
+        Check, one "W-D-L (win rate)" cell per opponent, Points, Margin, K/D,
         RZ K and Home D; "-" for values the check cannot give.
     """
     if check is None:
@@ -2167,7 +2211,7 @@ def _check_cells(check: Record | None, opponents: Sequence[str]) -> list[str]:
             "-"
             if not entry or not entry["games"]
             else f"{entry['wins']}-{entry['draws']}-{entry['losses']} "
-            f"({entry['score']:.2f})"
+            f"({entry['win_rate']:.2f})"
         )
     points_for, points_against = check["points_for"], check["points_against"]
     kills_for, kills_against = check["kills_for"], check["kills_against"]
@@ -2567,9 +2611,13 @@ def _worker_resources(root: Path, request: Record) -> Record:
     """Apply this request's frozen slot before any numerical import or factory.
 
     Check that the slot and settings belong to the saved study. Explicit resource
-    application refuses an already imported JAX backend. Return requested and
-    applied environment facts; these are startup settings, not measured memory.
-    No numerical module is imported. Legacy requests inherit their environment.
+    application refuses an already imported JAX backend. Then, with or without
+    declared resources, turn on the shared per-user compile cache in os.environ
+    unless a cache is already chosen (_launch.default_compilation_cache), so
+    every seed after the first reuses the programs the first compiled. Return
+    requested and applied environment facts; these are startup settings, not
+    measured memory. No numerical module is imported. Legacy requests inherit
+    their environment apart from that cache default.
     """
     declared = _read(root / _DECLARATION)
     resources = request.get("resources")
@@ -2593,6 +2641,7 @@ def _worker_resources(root: Path, request: Record) -> Record:
         os.environ.update(environment)
     elif resources is not None or request.get("resource_slot") is not None:
         raise ValueError("Study worker has undeclared resources")
+    os.environ.update(_launch.default_compilation_cache(os.environ))
     return {
         "requested": resources,
         "request_sha256": _digest(request),

@@ -88,11 +88,22 @@ def _capture_ids(text: str) -> tuple[int, ...]:
     return tuple(_integer(value) for value in _tokens(text, empty=True))
 
 
+def _worker_option(parser: argparse.ArgumentParser) -> None:
+    """Add the number of matchups a tournament plays at once."""
+    parser.add_argument(
+        "--max-workers",
+        type=_integer,
+        default=argparse.SUPPRESS,
+        help="Matchups to play at once, each in its own process, on one GPU "
+        "(default: 1); above 1 needs --output-dir or --resume-from",
+    )
+
+
 def _execution_options(parser: argparse.ArgumentParser) -> None:
     """Add recording and execution flags without asserting absent science.
 
     Evaluation and tournaments use at most 128 parallel games by default, with
-    16 ticks per compiled chunk. Tournaments run one matchup at a time. Omitted
+    16 ticks per compiled chunk. Omitted
     scientific settings inherit saved run settings.
     """
     for flag, choices, kind, meaning in (
@@ -140,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     training = commands.add_parser(
         "train",
         allow_abbrev=False,
-        help="Run or resume a declared PPO, QMIX or PQN-VDN experiment",
+        help="Run or resume a declared PPO, QMIX, PQN-VDN or PQN-IQL experiment",
     )
     training.add_argument("--config", help="Versioned JSON training settings")
     training_output = training.add_mutually_exclusive_group(required=True)
@@ -339,6 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly rerun the whole field; omission inherits on resume",
     )
     _execution_options(canonical)
+    _worker_option(canonical)
     tournament = commands.add_parser(
         "tournament", allow_abbrev=False, help="Run an entrant list or saved field"
     )
@@ -405,6 +417,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly rerun the whole field; omission inherits on resume",
     )
     _execution_options(tournament)
+    _worker_option(tournament)
 
     population_selection = commands.add_parser(
         "select-population",
@@ -672,9 +685,29 @@ def _cell(value: object) -> str:
 
 
 def _print_result(
-    result: EvaluationResult | TournamentResult, *, tournament: bool
+    result: EvaluationResult | TournamentResult,
+    *,
+    tournament: bool,
+    save_setting: str = "--output-dir",
 ) -> None:
-    """Print bounded raw and head-to-head previews without fitting or saving."""
+    """Print bounded raw and head-to-head previews without fitting or saving.
+
+    The CLI and the Hydra evaluation scripts (experiments.hydra.run_evaluation)
+    both print results through this function, so they show the same table.
+
+    Parameters
+    ----------
+    result : EvaluationResult or TournamentResult
+        The finished API result. Up to 32 rows of its episodes (or tournament
+        rankings) and of its head-to-head table are read and printed.
+    tournament : bool
+        True prints tournament rankings; False prints evaluation fields and
+        episodes.
+    save_setting : str, default="--output-dir"
+        The caller's name for the output folder setting. When result.run_dir
+        is None, the closing hint tells the reader to set it, for example
+        "evaluation.output_dir" in a Hydra script.
+    """
     print(f"Status: {result.status.capitalize()}")
     if result.run_dir is None:
         print("Results Were Not Saved")
@@ -756,11 +789,11 @@ def _print_result(
     for path in result.replay_paths:
         print(f"Replay: {path}")
     if result.run_dir is None:
-        print("Use --output-dir or Python for complete later result access.")
+        print(f"Use {save_setting} or Python for complete later result access.")
         if result.replays:
             print(
                 "New replay captures were not saved; "
-                "use --output-dir to open them later."
+                f"use {save_setting} to open them later."
             )
 
 
@@ -771,6 +804,11 @@ def _run_experiment(command: str, arguments: dict[str, Any]) -> None:
     challenger loading, including capacity checks, so their references reach
     those APIs unchanged. No parser path imports a researcher factory.
     """
+    import os
+
+    if arguments.get("max_workers", 1) > 1:
+        # Before JAX starts, so this process leaves the card's memory to its workers.
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     import marl_battlegrounds as marl_bgs
 
     if command == "evaluate":

@@ -157,19 +157,73 @@ def log_cursor(path: Path) -> dict[str, Any]:
     return {"size_bytes": size, "sha256": digest.hexdigest()}
 
 
-def validate_log_cursor(path: Path, cursor: dict[str, Any]) -> None:
-    """Validate a saved byte prefix without changing the log.
+def validate_log_cursor_prefix(
+    path: Path,
+    cursor: dict[str, Any],
+    *,
+    prefix_bytes: int | None = None,
+    prefix_sha256: str | None = None,
+) -> bool:
+    """Validate a saved byte prefix in one pass and check an optional sub-prefix.
 
-    Reject missing/short files, unsafe counts, changed prefix bytes or a prefix
-    ending inside a row. Bytes after a valid prefix are allowed for rollback.
+    Parameters
+    ----------
+    path : Path
+        Training log file to read without modification.
+    cursor : dict[str, Any]
+        Saved log cursor containing non-negative int ``size_bytes`` and hex
+        SHA-256 ``sha256``.
+    prefix_bytes : int or None, default=None
+        Optional byte offset of an earlier accepted prefix already cached by the
+        caller. Values of ``None``, ``0``, or greater than ``cursor["size_bytes"]``
+        skip the sub-prefix comparison and return False.
+    prefix_sha256 : str or None, default=None
+        Expected hex SHA-256 digest of ``[0, prefix_bytes)`` when
+        ``prefix_bytes`` is a positive offset within ``cursor["size_bytes"]``.
+
+    Returns
+    -------
+    bool
+        True only when ``prefix_bytes`` is in ``(0, cursor["size_bytes"]]``,
+        ``prefix_sha256`` is provided, the disk bytes in ``[0, prefix_bytes)``
+        match ``prefix_sha256``, and the full cursor validates. False otherwise.
+
+    Raises
+    ------
+    ValueError
+        ``cursor["size_bytes"]`` is not a non-negative int, the file is shorter
+        than ``size_bytes``, the ``[0, size_bytes)`` SHA-256 differs from
+        ``cursor["sha256"]``, or a non-empty prefix does not end with ``\\n``.
+    OSError
+        ``path`` is missing or unreadable.
     """
     size = cursor.get("size_bytes")
     if type(size) is not int or size < 0:
         raise ValueError("Invalid training log byte count")
+    check_prefix = (
+        prefix_bytes is not None
+        and prefix_sha256 is not None
+        and 0 < prefix_bytes <= size
+    )
     digest = hashlib.sha256()
     remaining = size
     last = b""
+    prefix_matched = False
     with path.open("rb") as stream:
+        if check_prefix:
+            assert prefix_bytes is not None
+            prefix_left = prefix_bytes
+            while prefix_left:
+                block = stream.read(min(1024 * 1024, prefix_left))
+                if not block:
+                    raise ValueError(
+                        "Training log is shorter than its checkpoint prefix"
+                    )
+                digest.update(block)
+                prefix_left -= len(block)
+                remaining -= len(block)
+                last = block[-1:]
+            prefix_matched = digest.hexdigest() == prefix_sha256
         while remaining:
             block = stream.read(min(1024 * 1024, remaining))
             if not block:
@@ -179,6 +233,16 @@ def validate_log_cursor(path: Path, cursor: dict[str, Any]) -> None:
             last = block[-1:]
     if digest.hexdigest() != cursor.get("sha256") or (size and last != b"\n"):
         raise ValueError("Training log prefix does not match its checkpoint")
+    return prefix_matched
+
+
+def validate_log_cursor(path: Path, cursor: dict[str, Any]) -> None:
+    """Validate a saved byte prefix without changing the log.
+
+    Reject missing/short files, unsafe counts, changed prefix bytes or a prefix
+    ending inside a row. Bytes after a valid prefix are allowed for rollback.
+    """
+    validate_log_cursor_prefix(path, cursor)
 
 
 def restore_log_cursor(path: Path, cursor: dict[str, Any]) -> None:
@@ -461,9 +525,11 @@ def progress_text(status: dict[str, Any]) -> str:
         and estimated_transitions_per_second (transitions per second);
         pending_work_seconds (seconds of known later work); phase;
         completed_updates; learning_blocks; elapsed_seconds; score_threshold;
-        random_validation (a saved Random check; when it has games it must also
-        have wins, draws and losses); validation_wins, validation_draws and
-        validation_losses, or validation_score; latest_checkpoint; and error.
+        task ("ctf" shows captures; absent or another mode shows points);
+        validation_score_threshold (absent reads as 20); random_validation (a
+        saved Random check; when it has games it must also have wins, draws
+        and losses); validation_wins, validation_draws and validation_losses,
+        or validation_score; latest_checkpoint; and error.
 
     Returns
     -------
@@ -487,10 +553,11 @@ def progress_text(status: dict[str, Any]) -> str:
     (QMIX or PQN-VDN) reports optimizer steps and learning blocks where PPO
     reports learning updates. Raw losses and signed reward averages remain in
     training_updates.jsonl; they cannot diagnose learning by their size. A
-    score-threshold curriculum line says how many points (not kills) new
-    training games need to win, since a Red Zone death gives 2 points;
-    validation still needs 20. Saved Random results describe combat per game as
-    kills and deaths and are never treated as proof of general competence.
+    score-threshold line says what new training games need to win (points, not
+    kills, since a Red Zone death gives 2 points; captures in Capture the Flag)
+    and the mode's winning score that validation still needs. Saved Random
+    results describe combat per game as kills and deaths and are never treated
+    as proof of general competence.
     Host-only and standard library only.
     """
     steps = int(status.get("env_steps", 0))
@@ -538,9 +605,10 @@ def progress_text(status: dict[str, Any]) -> str:
         f"Whole Run Time Left (Estimate): {duration(eta)}",
     ]
     if status.get("score_threshold") is not None:
+        unit = "Captures" if status.get("task") == "ctf" else "Points"
         lines.append(
-            f"New Training Games Need {status['score_threshold']} Points to Win "
-            "| Validation Still Needs 20"
+            f"New Training Games Need {status['score_threshold']} {unit} to Win "
+            f"| Validation Still Needs {status.get('validation_score_threshold', 20)}"
         )
     if rate or recent:
         speeds: list[str] = []
@@ -596,12 +664,6 @@ def progress_text(status: dict[str, Any]) -> str:
         lines.append(
             f"Latest Opponent Check: {status['validation_wins']} Wins, "
             f"{status['validation_draws']} Draws, {status['validation_losses']} Losses"
-        )
-    elif status.get("validation_score") is not None:
-        lines.append(
-            "Latest Opponent Check: Average Game Score "
-            f"{status['validation_score']:.3f} "
-            "(Win = 1; Draw = 0.5; Loss = 0)"
         )
     if status.get("latest_checkpoint"):
         lines.append("Recovery: Saved Progress Is Available")
@@ -826,7 +888,9 @@ def selected_checkpoint_description(
     for reference in references:
         if identifier not in {task["checkpoint_id"] for task in reference["tasks"]}:
             continue
-        path = Path(reference["parent_checkpoint"])
+        path = checkpoints.relocated_lineage_path(
+            reference["parent_checkpoint"], anchor=root
+        )
         if record_source is not None:
             record_source(path / "checkpoint_details.json")
         parent = checkpoints.read_checkpoint_description(path)
@@ -864,10 +928,11 @@ def saved_result_actors(
     Return the saved selection, final actor and selected actor. Incomplete or
     recovering runs return no final/selected paths. Complete runs must have a
     final actor and matching selection record/path presence. Resolve moved local
-    actors by basename under actors/, then use the recorded external path.
-    Check origin and inference facts against active or admitted inherited
-    checkpoints. Raise ValueError/OSError for inconsistent or missing records.
-    Read descriptions only; payload verification belongs to loading/exporting.
+    actors by basename under actors/, then resolve the recorded external or
+    relocated ancestor path. Check origin and inference facts against active or
+    admitted inherited checkpoints. Raise ValueError/OSError for inconsistent or
+    missing records. Read descriptions only; payload verification belongs to
+    loading/exporting.
     allow_missing is only for relaxed collection: an absent export may keep its
     checked conventional or saved host binding so its admitted learner can supply
     the actor. Present but corrupt artifacts never use that fallback.
@@ -910,7 +975,11 @@ def saved_result_actors(
                 f"Complete training run has no valid saved actor binding: {root}"
             )
         local = root / "actors" / Path(value).name
-        path = local if local.exists() else Path(value)
+        path = (
+            local
+            if local.exists()
+            else checkpoints.relocated_lineage_path(value, anchor=root)
+        )
         boundary = (
             latest
             if identifier == latest["checkpoint_id"]
@@ -1008,14 +1077,25 @@ def _check_past_copies(
         and set(catalog) != {str(index) for index in range(start, capture_count)}
     ):
         raise ValueError("Saved history catalog is missing or adds capture IDs")
+    from marl_battlegrounds.baselines.methods import Q_METHODS
+    from marl_battlegrounds.training._checkpoint_metadata import (
+        rebase_lineage_path,
+        relocated_lineage_path,
+        same_place_inside,
+    )
+
     method = config.get("method", "mappo")
-    q_method = method in ("qmix", "pqn_vdn")
+    q_method = method in Q_METHODS
     owners = {metadata["run_id"]: details}
+    ancestor_roots: list[tuple[Path, Path]] = []
+    cur_root = root
     parent = details
     while continuation := parent["metadata"].get("continuation"):
-        parent = checkpoints.read_checkpoint_description(
-            continuation["parent_checkpoint"]
+        saved_parent_path = Path(continuation["parent_checkpoint"])
+        resolved_parent_path = relocated_lineage_path(
+            saved_parent_path, anchor=cur_root
         )
+        parent = checkpoints.read_checkpoint_description(resolved_parent_path)
         run_id = parent["metadata"]["run_id"]
         if (
             parent["checkpoint_id"] != continuation["parent_checkpoint_id"]
@@ -1023,6 +1103,10 @@ def _check_past_copies(
         ):
             raise ValueError("Saved history continuation ancestry differs or repeats")
         owners[run_id] = parent
+        old_anc = saved_parent_path.parent.parent
+        actual_anc = resolved_parent_path.parent.parent
+        ancestor_roots.append((old_anc, actual_anc))
+        cur_root = actual_anc
     capacity = details["collection"].get(
         "history_capture_capacity", len(host.get("member_completed", [])) - 2
     )
@@ -1110,6 +1194,20 @@ def _check_past_copies(
         local = root / "past_copies" / path.name
         if local.exists() or local.is_symlink():
             path = local
+        elif not path.exists() and not path.is_symlink():
+            for old_anc, actual_anc in ancestor_roots:
+                rebased = rebase_lineage_path(path, old_anc, actual_anc)
+                if rebased.exists() and not rebased.is_symlink():
+                    path = rebased
+                    break
+                anc_local = actual_anc / "past_copies" / path.name
+                if (
+                    anc_local.exists()
+                    and not anc_local.is_symlink()
+                    and same_place_inside(str(path), anc_local, actual_anc)
+                ):
+                    path = anc_local
+                    break
         if not path.exists() and not path.is_symlink():
             promised = any(
                 owner["metadata"]["config"].get("retain_all_actors", False)
@@ -1187,7 +1285,10 @@ def validate_host_state(
     Parameters
     ----------
     run_dir : Path
-        Original run directory under the caller's exclusive run lock.
+        Original run directory under the caller's exclusive run lock. A run
+        moved or downloaded to another folder is checked there: its saved actor
+        and validation pass paths still name its old folder, so each must end
+        with the same path inside run_dir.
     checkpoint_details : dict
         Complete learner description already verified by restore_checkpoint.
         Its config and numerical counters must already match the resumed state.
@@ -1218,10 +1319,10 @@ def validate_host_state(
         need not exist. Ancestor descriptions remain usable after payload pruning.
         Exported weights, input scale, spawn frame and complete model schema
         must match their learner boundary and the saved training method. For
-        a QMIX or PQN-VDN run every saved validation and Random result must
-        name its method (``"qmix"`` or ``"pqn_vdn"``) and an integer
-        ``optimizer_steps`` equal to its learner boundary's and export's
-        count; PPO results carry neither.
+        a QMIX, PQN-VDN or PQN-IQL run every saved validation and Random result
+        must name its method (``"qmix"``, ``"pqn_vdn"`` or ``"pqn_iql"``) and
+        an integer ``optimizer_steps`` equal to its learner boundary's and
+        export's count; PPO results carry neither.
 
     Notes
     -----
@@ -1247,13 +1348,16 @@ def validate_host_state(
     carry that depth. System-panel records may require loading an actor to verify its
     registration; learner arrays are not restored here. No games run and no
     writer or log is changed. Child runs use their frozen future points and
-    effective roots. Their local actor map stays local; explicit checked ancestor
+    effective roots; a pending capture may sit at a validation point, an
+    explicit save step, the run's start (0, or a child's start step) or its
+    end. Their local actor map stays local; explicit checked ancestor
     references may supply a selected actor or an actor for child confirmation.
     Parent games do not count as new child work. Call this after complete learner
     restore and before resume_recording.
     """
     from marl_battlegrounds.baselines.methods import method_settings_field
     from marl_battlegrounds.training import analysis, checkpoints, validation
+    from marl_battlegrounds.training._checkpoint_metadata import same_place_inside
 
     root = run_dir.resolve()
     metadata = checkpoint_details["metadata"]
@@ -1278,13 +1382,18 @@ def validate_host_state(
         inherited = read_inherited_candidates(
             continuation.get("inherited_candidates", []) if continuation else [],
             declaration=declaration,
+            run_dir=root,
         )
+    from marl_battlegrounds.baselines.methods import PQN_METHODS
+
     qmix_run = method == "qmix"
-    pqn_run = method == "pqn_vdn"
+    pqn_run = method in PQN_METHODS
     settings = config[method_settings_field(method)]
-    # The run's Red Zone depth sets the layout of its saved validation tasks.
+    # The run's Red Zone depth sets the layout of its saved validation tasks,
+    # and its mode (absent means Team Deathmatch) the games they played.
     depth = checkpoints._config_red_zone_depth(config)  # pyright: ignore[reportPrivateUsage]
-    schemas = checkpoints.checkpoint_schemas(method)
+    task = config.get("task", "tdm")
+    schemas = checkpoints.checkpoint_schemas(method, task)
     if checkpoint_details["schemas"] != schemas:
         raise ValueError("Saved model schema differs from the training method")
     value: object = metadata.get("host_state")
@@ -1704,7 +1813,7 @@ def validate_host_state(
         expected_path = checkpoints.artifact_directory(root, "actors", key)
         if (
             key not in ancestry
-            or path != str(expected_path)
+            or not same_place_inside(path, expected_path, root)
             or expected_path.resolve() != expected_path
         ):
             raise ValueError("Saved actor path or continuation identity differs")
@@ -1768,21 +1877,30 @@ def validate_host_state(
                 "Shared Random initialization has no initial learner boundary"
             )
         validation.read_random_initialization(
-            initial_reference,
+            validation._relocated_random_reference(initial_reference, anchor=root),  # pyright: ignore[reportPrivateUsage]
             actor_digest=checkpoints._inference_digest(initial),  # pyright: ignore[reportPrivateUsage]
             seed_pairs=random_pairs,
             red_zone_depth=depth,
             deployment=metadata.get("validation_deployment"),
+            task=task,
         )
     if initial_reference is not None and continuation is not None:
+        from marl_battlegrounds.training._checkpoint_metadata import (
+            relocated_lineage_path,
+        )
+
         parent_context = continuation
         visited: set[str] = set()
+        cur_root = root
         while True:
-            parent_path = Path(parent_context["parent_checkpoint"])
+            parent_path = relocated_lineage_path(
+                parent_context["parent_checkpoint"], anchor=cur_root
+            )
             if str(parent_path) in visited or parent_path.resolve() != parent_path:
                 raise ValueError("Random initialization ancestry is cyclic or linked")
             visited.add(str(parent_path))
             parent_details = checkpoints.read_checkpoint_description(parent_path)
+            cur_root = parent_path.parent.parent
             if (
                 checkpoints.artifact_directory(
                     parent_path.parent.parent,
@@ -1809,11 +1927,14 @@ def validate_host_state(
                         "Shared Random initialization has no declared count"
                     )
                 validation.read_random_initialization(
-                    initial_reference,
+                    validation._relocated_random_reference(  # pyright: ignore[reportPrivateUsage]
+                        initial_reference, anchor=cur_root
+                    ),
                     actor_digest=checkpoints._inference_digest(initial),  # pyright: ignore[reportPrivateUsage]
                     seed_pairs=random_pairs,
                     red_zone_depth=depth,
                     deployment=parent_details["metadata"].get("validation_deployment"),
+                    task=task,
                 )
                 break
             parent_context = parent_details["metadata"].get("continuation")
@@ -1846,7 +1967,9 @@ def validate_host_state(
             raise ValueError(
                 "Saved pending Random diagnostic differs from its schedule"
             )
-        if steps not in points | set(config["checkpoint_env_steps"]) | {0, total}:
+        # A run's first save sits at its start: 0, or a child's parent boundary.
+        start = 0 if continuation is None else continuation["start_env_steps"]
+        if steps not in points | set(config["checkpoint_env_steps"]) | {start, total}:
             raise ValueError("Saved pending capture is outside its declared schedule")
     if host["final_actor"] is not None:
         if steps != total or host["final_actor"] not in actors.values():
@@ -1895,6 +2018,7 @@ def validate_host_state(
                 purpose=purpose,
                 seed_pairs=pairs,
                 red_zone_depth=depth,
+                task=task,
             )
             if declaration is not None:
                 expected_task = validation.declared_panel_task(
@@ -1940,7 +2064,11 @@ def validate_host_state(
             ):
                 raise ValueError("Saved validation pass paths are incomplete")
             loaded_actor = (
-                checkpoints.load_system(selection_actors[key])
+                checkpoints.load_system(
+                    checkpoints.artifact_directory(root, "actors", key)
+                    if key in actors
+                    else selection_actors[key]
+                )
                 if panel.schema_version == 2
                 else None
             )
@@ -1960,18 +2088,19 @@ def validate_host_state(
                     system_roster=expected_task["system_roster"],
                     opponent_roster=expected_task["opponent_roster"],
                     red_zone_depth=0.0 if depth is None else depth,
+                    task=task,
                 )
             for index, (path, member) in enumerate(
                 zip(cast(list[Any], paths), members, strict=True)
             ):
                 if not isinstance(path, str):
                     raise ValueError("Saved validation pass path must be text")
-                actual_path = Path(path)
                 parent = validation._cell_directory(  # pyright: ignore[reportPrivateUsage]
                     directory, expected_task, index
                 )
+                actual_path = parent / Path(path).name
                 if (
-                    not actual_path.is_relative_to(parent)
+                    not same_place_inside(path, actual_path, root)
                     or actual_path.resolve() != actual_path
                 ):
                     raise ValueError("Saved validation pass is outside its task")
@@ -2047,10 +2176,11 @@ def validate_host_state(
         key = current_actor["metadata"]["checkpoint_id"]
         if not reused and (
             result.get("actor_path") != actors[key]
-            or result.get("summary_path")
-            != str(
+            or not same_place_inside(
+                result.get("summary_path"),
                 checkpoints.validation_directory(root, "random", key)
-                / "validation_summary.json"
+                / "validation_summary.json",
+                root,
             )
         ):
             raise ValueError("Saved Random evidence is outside its current-run capture")
@@ -2062,6 +2192,8 @@ def validate_host_state(
             env_steps=point,
             red_zone_depth=depth,
             deployment=metadata.get("validation_deployment"),
+            task=task,
+            run_dir=root,
         )
         if result["task_id"] in seen:
             raise ValueError("Saved Random task is duplicated")
@@ -2395,8 +2527,8 @@ def _check_result_method(
 ) -> None:
     """Match a saved validation result's method fields to its actor.
 
-    A QMIX or PQN-VDN run's results must name that method ("qmix" or
-    "pqn_vdn") and carry the actor's integer optimizer_steps (from
+    A QMIX, PQN-VDN or PQN-IQL run's results must name that method ("qmix",
+    "pqn_vdn" or "pqn_iql") and carry the actor's integer optimizer_steps (from
     artifact_identity); a PPO run's results must carry neither field.
 
     Parameters
@@ -2406,17 +2538,20 @@ def _check_result_method(
     actor : dict
         The artifact identity of the actor the result evaluated.
     method : str
-        The run's training method name, such as "mappo", "qmix" or "pqn_vdn".
+        The run's training method name, such as "mappo", "qmix", "pqn_vdn"
+        or "pqn_iql".
 
     Raises
     ------
     ValueError
-        A QMIX or PQN-VDN result names another method, or its optimizer_steps
-        is not the actor's integer count; or a PPO result carries method or
-        optimizer_steps.
+        A QMIX, PQN-VDN or PQN-IQL result names another method, or its
+        optimizer_steps is not the actor's integer count; or a PPO result
+        carries method or optimizer_steps.
     """
-    if method in ("qmix", "pqn_vdn"):
-        label = "QMIX" if method == "qmix" else "PQN-VDN"
+    from marl_battlegrounds.baselines.methods import Q_METHODS
+
+    if method in Q_METHODS:
+        label = {"qmix": "QMIX", "pqn_vdn": "PQN-VDN", "pqn_iql": "PQN-IQL"}[method]
         if result.get("method") != method:
             raise ValueError(f"Saved {label} result names another method")
         steps = result.get("optimizer_steps")

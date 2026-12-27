@@ -1,6 +1,7 @@
 """Check saved-array cleanup without changing learner work or current state.
 
-Tiny CPU Orbax saves expose the real reference cycle. Lightweight runners check
+Tiny CPU Orbax saves run the real save path, with the old array held in a
+reference cycle that only the cleanup frees. Lightweight runners check
 write marking, cleanup after both update branches, and public call boundaries.
 These tests check resource lifetimes, not learner mathematics or GPU costs.
 """
@@ -14,7 +15,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import jax
@@ -52,8 +53,13 @@ def _manual_collection() -> Generator[None]:
 def _owner(tmp_path: Path) -> Any:  # noqa: ANN401
     owner = object.__new__(runner._Run)
     owner.root = tmp_path
+    owner.panel = None
     owner.host = {"save_seconds": 0.0}
     owner._checkpoint_cleanup_pending = False
+    owner._report_cache = None
+    owner._report_executor = None
+    owner._report_future = None
+    owner._member_records = None
     return owner
 
 
@@ -67,9 +73,11 @@ def test_real_save_cleanup_releases_old_array_and_keeps_current_array(
             old = owner.state
             reference = weakref.ref(old)
             checkpoints._save_arrays(tmp_path / f"arrays-{generation}", {"old": old})
+            box = _Box()
+            box.carry, box.cycle = old, box  # a cycle only the collector frees
             current = jnp.arange(8, dtype=jnp.float32) + generation * 10
             owner.state = current
-            del old
+            del old, box
             assert reference() is not None
             owner._checkpoint_cleanup_pending = True
             owner._collect_checkpoint_garbage()
@@ -109,10 +117,23 @@ def _noop(*args: object, **kwargs: object) -> None:
 def _writer_owner(tmp_path: Path) -> Any:  # noqa: ANN401
     owner = _owner(tmp_path)
     settings = SimpleNamespace(
-        input_scale=1.0, spawn_frame="left", parameter_sharing="all"
+        input_scale=1.0,
+        spawn_frame="left",
+        parameter_sharing="all",
+        messages="attention",
+        message_rounds=1,
+        greedy_eval=False,
+        agent_model=None,
+        bm_poam=None,
+        hypermarl=None,
     )
     owner.config = SimpleNamespace(
-        method="mappo", ppo=settings, seed=1, num_envs=4, retain_all_actors=False
+        method="mappo",
+        ppo=settings,
+        seed=1,
+        num_envs=4,
+        retain_all_actors=False,
+        task="tdm",
     )
     owner.qmix = owner.pqn = None
     owner.state = SimpleNamespace(
@@ -231,14 +252,20 @@ def test_reused_exports_do_not_mark_new_cleanup(
 def test_update_branches_drop_old_owners_before_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, resumed: bool
 ) -> None:
-    from marl_battlegrounds.training import analysis, collection
+    from marl_battlegrounds.training import analysis
 
     owner = _owner(tmp_path)
     owner.config = SimpleNamespace(
         method=method,
         total_env_steps=2,
         checkpoint_interval_updates=10,
-        ppo=SimpleNamespace(value_normalization=True),
+        checkpoint_env_steps=(),
+        ppo=SimpleNamespace(
+            value_normalization=True,
+            agent_model=None,
+            bm_poam=None,
+            hypermarl=None,
+        ),
     )
     owner.qmix = object() if method == "qmix" else None
     owner.pqn = object() if method == "pqn_vdn" else None
@@ -259,7 +286,13 @@ def test_update_branches_drop_old_owners_before_cleanup(
     owner.writer = owner.speed_estimate = None
     owner.checkpoint = tmp_path / "checkpoint" if resumed else None
     owner.validation_steps = owner.random_steps = ()
-    owner.collection = object()
+    owner.collection = SimpleNamespace(
+        host_opponent=None,
+        host_partners=None,
+        reward_component_keys=(),
+    )
+    owner.matchmaking = None
+    owner._member_records = ()
     owner.state = _Box()
     owner.state.carry = object()
     references = {"old_state": weakref.ref(owner.state)}
@@ -295,25 +328,36 @@ def test_update_branches_drop_old_owners_before_cleanup(
         metrics=metrics,
         snapshot=None,
     )
+    dispatches = 0
 
-    def collect(*args: object, **kwargs: object) -> tuple[_Box, _Box]:
-        collected, rollout = _Box(), _Box()
-        references.update(
-            collected=weakref.ref(collected), rollout=weakref.ref(rollout)
+    def dispatch_block(state: object, length: int) -> runner._DispatchedBlock:
+        nonlocal dispatches
+        del state, length
+        dispatches += 1
+        collected, rollout, next_state, result = _Box(), _Box(), _Box(), _Box()
+        next_state.carry = object()
+        if dispatches == 1:
+            references.update(
+                collected=weakref.ref(collected),
+                rollout=weakref.ref(rollout),
+                current=weakref.ref(next_state),
+                result=weakref.ref(result),
+            )
+        return runner._DispatchedBlock(
+            0.0,
+            cast(Any, collected),
+            cast(Any, rollout),
+            cast(Any, False),
+            cast(Any, next_state),
+            cast(Any, result),
         )
-        return collected, rollout
 
-    def update(*args: object) -> tuple[_Box, _Box]:
-        state, result = _Box(), _Box()
-        state.carry = object()
-        references.update(current=weakref.ref(state), result=weakref.ref(result))
-        return state, result
-
-    def host_transfer(value: object) -> SimpleNamespace:
+    def host_transfer(value: object) -> object:
+        if isinstance(value, tuple):
+            return False, host_result
         return host_result
 
-    owner.updater = update
-    monkeypatch.setattr(collection, "collect_training_rollout", collect)
+    owner._dispatch_block = dispatch_block
     monkeypatch.setattr(jax, "device_get", host_transfer)
     monkeypatch.setattr(runner, "_memory_snapshot", Mock(return_value={}))
     monkeypatch.setattr(analysis, "refresh_summary", _noop)

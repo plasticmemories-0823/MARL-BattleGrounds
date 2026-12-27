@@ -12,7 +12,13 @@ early history capture and keeps the first-update actor outside rotating slots.
 Stable capture IDs own exposure rows; a child can resize storage without
 renaming a copy, clearing counters or replacing a live game. Custom rewards
 keep exact producing states and the round clock, preserve native results, skip
-disabled facts/callback work, and remain separate in real and padded rows.
+disabled facts/callback work, and remain separate in real and padded rows. A
+custom reward that declares discount receives the learner's discount, and its
+record says so. A failed check's error names each check that holds when the
+carry is read again, or says that none does. Learner slots given as subset
+shares draw one subset per game on each team: it holds for the whole game,
+decides the learner rows and the recorded partner slots, and host partners
+are refused with it.
 """
 
 from __future__ import annotations
@@ -151,12 +157,17 @@ def _synthetic(context: Context, *, horizon: int = 2, partial: bool = False) -> 
     assert carry.tracking.source_configs is not None
     # Admission above used the verified installed bank. This explicit fixture
     # changes horizons only; it is not passed back as PreparedTrainingContent.
-    limits = jnp.full(42, horizon, jnp.int32)
+    num_envs = collection.schedule.num_envs
+    limits = jnp.full(
+        jnp.asarray(carry.tracking.source_configs.max_steps).shape,
+        horizon,
+        jnp.int32,
+    )
     if partial:
         assert int(carry.source_indices[0]) != int(carry.source_indices[1])
         limits = limits.at[carry.source_indices[0]].set(1)
     bank = carry.tracking.source_configs._replace(max_steps=limits)
-    generations = jnp.zeros(2, jnp.int32)
+    generations = jnp.zeros(num_envs, jnp.int32)
     sampled = sample_training_configs(
         bank,
         carry.root_key,
@@ -167,7 +178,7 @@ def _synthetic(context: Context, *, horizon: int = 2, partial: bool = False) -> 
     env = marl_bgs.make(
         "tdm",
         env_config=sampled.config,
-        num_envs=2,
+        num_envs=num_envs,
         metrics=cast(Any, collection.metrics),
         training_facts=carry.env.training_facts,
     )
@@ -199,7 +210,9 @@ def _synthetic(context: Context, *, horizon: int = 2, partial: bool = False) -> 
         source_indices=sampled.source_indices,
         source_class_ids=sampled.source_class_ids,
         record_starts=collection.recording,
-    ).begin_stage(state, total_env_steps=int(carry.schedule.round_budgets[0]) * 2)
+    ).begin_stage(
+        state, total_env_steps=int(carry.schedule.round_budgets[0]) * num_envs
+    )
     return collection, carry._replace(
         env=env,
         observations=observations,
@@ -368,7 +381,8 @@ def test_each_stored_epoch_matches_public_reset_step_and_producing_info(
         current, (row, info, _) = step(before)
         _equal(row.observations, observations)
         _equal(
-            row.training_state, encode_training_state(state.core_state, state.config)
+            row.training_state,
+            encode_training_state(state.core_state, state.config, schema=2),
         )
         _equal(row.action_mask, jax.tree.map(_team_a, state.action_mask))
         np.testing.assert_array_equal(
@@ -692,12 +706,12 @@ def test_untrained_mappo_retains_same_call_native_choices_and_probabilities(
     assert row.training_state is not None
     np.testing.assert_array_equal(
         row.training_state[0],
-        encode_training_state(carry.state.core_state, carry.state.config),
+        encode_training_state(carry.state.core_state, carry.state.config, schema=2),
     )
     assert rollout.final_training_state is not None
     np.testing.assert_array_equal(
         rollout.final_training_state,
-        encode_training_state(final.state.core_state, final.state.config),
+        encode_training_state(final.state.core_state, final.state.config, schema=2),
     )
 
 
@@ -806,6 +820,43 @@ def test_exhausted_one_step_and_future_update_fail_without_applying_actions(
         assert np.any(np.asarray(info.episode_tracking_error) & 2)
         with pytest.raises(ValueError, match="error"):
             collect_training_rollout(collection, failed, length=1)
+
+
+def test_failure_error_names_each_check_that_holds_when_read_again(
+    plain: Context,
+) -> None:
+    failure = collection_module._failure_error  # pyright: ignore[reportPrivateUsage]
+    _, carry = plain
+    assert str(failure(carry)).endswith("no check holds when the carry is read again")
+    rounds = int(carry.progress.rounds)
+    total = int(carry.schedule.total_rounds)
+    count = int(carry.history.count) + 1
+    occupied = int(jnp.sum(carry.history.captured_ids >= 0))
+    # Game 0 sets the sign bit, bit 4 and the accounting bit; game 1 overflows.
+    flags = jnp.zeros_like(carry.tracking.error_flags)
+    flags = flags.at[0].set(-(2**31) | 18).at[1].set(4)
+    planted = carry._replace(
+        state=carry.state._replace(
+            lifecycle_error=jnp.zeros_like(carry.state.lifecycle_error).at[1].set(True)
+        ),
+        tracking=replace(carry.tracking, error_flags=flags),
+        history=carry.history._replace(
+            count=jnp.int32(count), last_refresh_rounds=jnp.int32(rounds + 3)
+        ),
+    )
+    message = str(failure(planted))
+    for part in (
+        "lifecycle error in 1 of 2 games (1); ",
+        f"tracking accounting flag in 1 of 2 games at round {rounds} of {total}; ",
+        "tracking counter overflow flag in 1 of 2 games; ",
+        "unknown tracking flag bits 0x80000010; ",
+        "opponent history: count != occupied slots (count "
+        f"{count}, occupied slots {occupied}, ",
+        f"last_refresh_rounds {rounds + 3}, ",
+        f"opponent refresh at round {rounds + 3} after round {rounds}",
+    ):
+        assert part in message
+    assert "declaration" not in message
 
 
 @pytest.mark.parametrize("shaping_mode", ["potential", "score_delta"])
@@ -2020,10 +2071,10 @@ def test_appending_opponent_and_partner_preserves_old_composed_games(
     np.testing.assert_array_equal(final.progress.partner_used, [True, True])
 
 
-@pytest.mark.parametrize("slots", [(4,), (), (0, 0)])
+@pytest.mark.parametrize("slots", [(4,), (), (0, 0), {(0,): 1.0, (2, 3): 1.0}])
 def test_invalid_partner_ownership_fails_before_any_action(
     prepared: PreparedTrainingContent,
-    slots: tuple[int, ...],
+    slots: tuple[int, ...] | dict[tuple[int, ...], float],
 ) -> None:
     actor = _actor()
     with pytest.raises(ValueError, match=r"learner slot|learner_slots"):
@@ -2041,6 +2092,88 @@ def test_invalid_partner_ownership_fails_before_any_action(
             learner_slots=slots,
             partner_population={"friend": actor},
         )
+
+
+def test_drawn_learner_subsets_hold_for_each_game_on_both_teams(
+    prepared: PreparedTrainingContent,
+) -> None:
+    actor = _actor()
+    partner = replace(
+        actor, name="Fixed teammate", variables={"value": jnp.float32(17)}
+    )
+    subsets = ((0,), (1, 3), (0, 2, 4))
+    table = np.array([[slot in subset for slot in range(5)] for subset in subsets])
+    context = init_training_collection(
+        actor,
+        actor.variables,
+        prepared=prepared,
+        metrics="none",
+        keep_past=0,
+        recording=True,
+        schedule=make_training_schedule(total_env_steps=48, num_envs=8),
+        learner_slots=dict.fromkeys(subsets, 1.0),
+        partner_population={"friend": partner},
+        partner_selection={"friend": 1.0},
+    )
+    collection, carry = _synthetic(context)
+    stepped, (row, _, trace) = _stepper(collection)(carry)
+    choices = [
+        np.asarray(stepped.memory.team_a.choice),
+        np.asarray(stepped.memory.team_b.choice),
+    ]
+    assert np.any(choices[0] != choices[1])
+    assert row.learner_active is not None
+    np.testing.assert_array_equal(row.learner_active, table[choices[0]])
+    for side in range(2):
+        recorded = np.asarray(trace.policy_ids)[:, side * 5 : (side + 1) * 5]
+        member = collection.partner_trace_rows[side][0]
+        np.testing.assert_array_equal(recorded == member, ~table[choices[side]])
+    final, rollout = _scan((collection, carry), length=6)
+    active = np.asarray(rollout.transitions.learner_active)
+    episodes = np.asarray(rollout.transitions.episode_id)
+    assert {tuple(np.flatnonzero(slots)) for slots in active.reshape(-1, 5)} == set(
+        subsets
+    )
+    same_game = episodes[1:] == episodes[:-1]
+    np.testing.assert_array_equal(active[1:][same_game], active[:-1][same_game])
+    assert not np.all(same_game)
+    np.testing.assert_array_equal(
+        rollout.final_learner_active, table[np.asarray(final.memory.team_a.choice)]
+    )
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_host_partners_need_fixed_learner_slots(
+    prepared: PreparedTrainingContent, append: bool
+) -> None:
+    from tests.training.opponents.test_training_pinned_host import (
+        _Counter,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    actor = _actor()
+    host = _Counter().system()
+    options: dict[str, Any] = dict(
+        prepared=prepared,
+        metrics="none",
+        keep_past=0,
+        schedule=make_training_schedule(total_env_steps=8, num_envs=2),
+        learner_slots={(0,): 1.0, (1, 2): 1.0},
+    )
+    with pytest.raises(ValueError, match="Host partners need fixed learner_slots"):
+        if not append:
+            init_training_collection(
+                actor, actor.variables, partner_population={"friend": host}, **options
+            )
+        else:
+            collection, carry = init_training_collection(
+                actor,
+                actor.variables,
+                partner_population={"friend": replace(actor, name="Fixed teammate")},
+                **options,
+            )
+            collection_module.append_training_partners(
+                collection, carry, {"host": host}, selection=["host"]
+            )
 
 
 def test_named_reward_totals_survive_split_collection_without_replay_fields(
@@ -2099,3 +2232,43 @@ def test_named_reward_totals_survive_split_collection_without_replay_fields(
     assert "components" not in rollout.transitions._fields
     assert context[0].reward_identity is not None
     assert context[0].reward_identity["component_keys"] == ["configured"]
+
+
+def test_custom_reward_receives_the_learner_discount(
+    prepared: PreparedTrainingContent,
+) -> None:
+    actor = _actor()
+
+    def reward(
+        before: EnvState,
+        facts: TrainingFacts,
+        after: EnvState,
+        progress: Array,
+        *,
+        discount: Array,
+    ) -> Array:
+        del facts, after, progress
+        return before.alive_mask.astype(jnp.float32) * 0 + discount
+
+    context = _synthetic(
+        init_training_collection(
+            actor,
+            actor.variables,
+            schedule=make_training_schedule(total_env_steps=4, num_envs=2),
+            prepared=prepared,
+            metrics="none",
+            keep_past=0,
+            history_capture_capacity=0,
+            discount=0.9,
+            reward=reward,
+            reward_identity={"reference": "tests:discounted"},
+        )
+    )
+    _, rollout = _scan(context, length=2)
+    custom = rollout.transitions.custom_rewards
+    assert custom is not None
+    np.testing.assert_array_equal(custom, np.float32(0.9))
+    assert context[0].reward_identity is not None
+    assert context[0].reward_identity["discount_contract"] == (
+        "learner_discount_keyword_v1"
+    )

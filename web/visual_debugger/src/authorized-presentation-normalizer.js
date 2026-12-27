@@ -198,6 +198,7 @@ const PRESENTATION_KEY_PUBLIC_FIELDS = Object.freeze({
   target_presentation_key: "target_public_agent_id",
   assigned_presentation_key: "assigned_public_agent_id",
   actor_presentation_key: "actor_public_agent_id",
+  carrier_presentation_key: "carrier_public_agent_id",
 });
 
 const AGENT_FORBIDDEN_KEYS = new Set([
@@ -259,6 +260,13 @@ const ORACLE_EVENT_PHASE_RANK = Object.freeze({
   agent_respawned: 120,
   team_deathmatch_score_changed: 130,
   team_deathmatch_completed: 140,
+  flag_returned: 130,
+  flag_picked_up: 131,
+  flag_captured: 132,
+  flag_dropped: 133,
+  flag_automatically_returned: 134,
+  capture_the_flag_completed: 140,
+  flag_changed: 130,
 });
 const AGENT_VISUAL_EVENT_KINDS = new Set([
   "action_rejected",
@@ -276,8 +284,17 @@ const AGENT_VISUAL_EVENT_KINDS = new Set([
   "status_cleared_by_new_death",
   "spawn_shield_expired",
   "agent_respawned",
+  "flag_changed",
 ]);
 const TEAM_DEATHMATCH_OUTCOMES = new Set(["team_a_win", "team_b_win", "draw"]);
+const ORACLE_FLAG_EVENT_KINDS = new Set([
+  "flag_returned",
+  "flag_picked_up",
+  "flag_captured",
+  "flag_dropped",
+  "flag_automatically_returned",
+  "capture_the_flag_completed",
+]);
 const TEAM_DEATHMATCH_COMPLETION_BASES = new Set([
   "score_threshold",
   "horizon",
@@ -1682,7 +1699,17 @@ function oracleEventAnchors(event) {
       break;
     case "spawn_shield_expired":
     case "agent_respawned":
+    case "flag_returned":
+    case "flag_picked_up":
+    case "flag_captured":
+    case "flag_dropped":
       add("agent_anchor", "successor");
+      break;
+    case "flag_changed":
+      add(
+        "agent_anchor",
+        event.state_after === "carried" ? "successor" : "transition_start",
+      );
       break;
   }
   return anchors;
@@ -2337,6 +2364,16 @@ function validateLatestEvents(latest) {
       ) {
         invalid("Oracle Team Deathmatch completion evidence is not canonical.");
       }
+      if (
+        (event.event_kind === "flag_captured" &&
+          (event.previous_score < 0 ||
+            event.successor_score !== event.previous_score + 1)) ||
+        (event.event_kind === "capture_the_flag_completed" &&
+          (!TEAM_DEATHMATCH_OUTCOMES.has(event.outcome) ||
+            !TEAM_DEATHMATCH_COMPLETION_BASES.has(event.completion_basis)))
+      ) {
+        invalid("Oracle Capture the Flag evidence is not canonical.");
+      }
       for (const { anchor, phase } of oracleEventAnchors(event)) {
         const trajectory = trajectoryByKey.get(anchor.presentation_key);
         if (
@@ -2349,6 +2386,11 @@ function validateLatestEvents(latest) {
         }
       }
     });
+    validateIncomingFlagTrajectories(
+      latest.flag_trajectories,
+      oracleEvents.some((event) => ORACLE_FLAG_EVENT_KINDS.has(event.event_kind)),
+      trajectoryByKey,
+    );
     return;
   }
   const rows = /** @type {any[]} */ (latest.cues ?? latest.deltas);
@@ -2380,7 +2422,10 @@ function validateLatestEvents(latest) {
  * order, recipient identity, and start/successor trajectories must agree. Every
  * spatial event anchor must match an allowed trajectory anchor. After-step facts
  * need a visible successor. The payload must not contain hidden intermediate
- * movement/respawn events or forbidden aggregate damage/healing fields.
+ * movement/respawn events or forbidden aggregate damage/healing fields. In
+ * Capture the Flag the flag_changed lines must be exactly one per changed flag
+ * of the flag trajectories: a new state, or a dropped flag at a new spot or with
+ * a restarted countdown (the host's rule), and only a carried end names an agent.
  *
  * Returns undefined or throws TypeError. This validates the producer's visible
  * inventory and consistency; it does not recompute visibility or combat.
@@ -2558,6 +2603,33 @@ function validateAgentVisualEvents(visual) {
       }
     }
   });
+  const flagTrajectories = /** @type {any[] | null} */ (visual.flag_trajectories);
+  const lines = events.filter((event) => event.event_kind === "flag_changed");
+  validateIncomingFlagTrajectories(flagTrajectories, lines.length > 0, trajectoryByKey);
+  if (
+    !structurallyEqual(
+      lines.map((event) => [event.flag_team_id, event.state_before, event.state_after]),
+      // A line for each changed flag: a new state, or a dropped flag grabbed and
+      // dropped again (a new spot or a restarted countdown), the host's rule.
+      (flagTrajectories ?? [])
+        .filter(
+          ({ transition_start: before, successor: after }) =>
+            before.state !== after.state ||
+            (before.state === "dropped" &&
+              (!structurallyEqual(before.position, after.position) ||
+                after.countdown_steps > before.countdown_steps)),
+        )
+        .map((row) => [row.team_id, row.transition_start.state, row.successor.state]),
+    ) ||
+    lines.some(
+      (event) =>
+        event.agent_anchor !== null &&
+        event.state_before !== "carried" &&
+        event.state_after !== "carried",
+    )
+  ) {
+    invalid("Agent visual flag lines do not equal the flag trajectories.");
+  }
 }
 
 /**
@@ -2952,7 +3024,8 @@ function validateResearcherRosterFacts(roster, classMechanics, scope) {
  * spawn assignments, and timer limits. Oracle-only static facts must also agree
  * with their declared profiles. A version-2 map with a recorded Red Zone must hold
  * the exact scoring strips (validateAuthorizedRedZone); `red_zone: null` means the
- * rule was recorded with depth 0.
+ * rule was recorded with depth 0. A Capture the Flag scene's flags must follow
+ * validateAuthorizedCaptureTheFlag; `capture_the_flag: null` in every other mode.
  *
  * Returns undefined or throws TypeError. The trusted producer decides which
  * bodies may appear; this helper does not recompute geometry, visibility, or the
@@ -3138,6 +3211,125 @@ function validateAuthorizedScene(scene) {
   ) {
     invalid("Scene respawn waves do not retain the ordered two-team lifecycle.");
   }
+  validateAuthorizedCaptureTheFlag(scene.capture_the_flag, agentsByKey);
+}
+
+/**
+ * Check a schema-checked Capture the Flag record against its scene's bodies.
+ *
+ * `captureTheFlag` is null outside Capture the Flag. Otherwise it holds Team A's
+ * flag, then Team B's, with positive reaches (map units) and return ticks that are
+ * positive or null (an audience with no source for them). Each flag follows
+ * validateAuthorizedFlag, and a named carrier is one enemy agent of `agentsByKey`
+ * standing at the flag. Returns undefined or throws TypeError.
+ *
+ * @param {Record<string, any> | null} captureTheFlag
+ * @param {Map<string, any>} agentsByKey
+ */
+function validateAuthorizedCaptureTheFlag(captureTheFlag, agentsByKey) {
+  if (captureTheFlag === null) {
+    return;
+  }
+  const flags = /** @type {any[]} */ (captureTheFlag.flags);
+  const returnSteps = captureTheFlag.return_steps;
+  if (
+    flags.map((flag) => flag.team_id).join(",") !== "1,2" ||
+    captureTheFlag.capture_distance <= 0 ||
+    captureTheFlag.interaction_distance <= 0 ||
+    (returnSteps !== null && returnSteps < 1)
+  ) {
+    invalid("Scene flags must be Team A's then Team B's with positive settings.");
+  }
+  for (const flag of flags) {
+    validateAuthorizedFlag(flag, returnSteps);
+    const carrierKey = flag.carrier_presentation_key;
+    const carrier = carrierKey === null ? undefined : agentsByKey.get(carrierKey);
+    if (
+      carrierKey !== null &&
+      (!carrier ||
+        carrier.public_agent_id !== flag.carrier_public_agent_id ||
+        carrier.team_id === flag.team_id ||
+        !structurallyEqual(carrier.position, flag.position))
+    ) {
+      invalid("Scene flag does not join its carrier.");
+    }
+  }
+}
+
+/**
+ * Check one schema-checked authorized flag row on its own.
+ *
+ * The state follows the countdown as Python's capture_the_flag_flag_state decides:
+ * carried and home flags have countdown 0, a dropped flag counts down from 1 to
+ * `returnSteps` (no upper bound when null), and a home flag sits at its home. Only a
+ * carried flag may name a carrier, by key and public ID together. Joins to bodies
+ * belong to the caller. Returns undefined or throws TypeError.
+ *
+ * @param {Record<string, any>} flag @param {number | null} returnSteps
+ */
+function validateAuthorizedFlag(flag, returnSteps) {
+  const countdown = flag.countdown_steps;
+  const carrierKey = flag.carrier_presentation_key;
+  if (
+    countdown < 0 ||
+    (returnSteps !== null && countdown > returnSteps) ||
+    (flag.state === "dropped") !== countdown > 0 ||
+    (flag.state === "home" && !structurallyEqual(flag.position, flag.home_position)) ||
+    (carrierKey === null) !== (flag.carrier_public_agent_id === null) ||
+    (carrierKey !== null && flag.state !== "carried")
+  ) {
+    invalid("Flag does not follow its state.");
+  }
+}
+
+/**
+ * Check an incoming summary's flag trajectories, Oracle or Agent POV.
+ *
+ * `flagTrajectories` is null outside Capture the Flag, where `needsFlags` (the
+ * summary holds a flag event or a flag line) must be false. Otherwise it holds Team
+ * A's flag, then Team B's, each with start and successor rows of that team that keep
+ * one home and follow validateAuthorizedFlag. A named carrier is an agent of
+ * `trajectoryByKey` whose anchor at that end exists and sits at the flag. Returns
+ * undefined or throws TypeError.
+ *
+ * @param {Record<string, any>[] | null} flagTrajectories
+ * @param {boolean} needsFlags
+ * @param {Map<string, any>} trajectoryByKey
+ */
+function validateIncomingFlagTrajectories(
+  flagTrajectories,
+  needsFlags,
+  trajectoryByKey,
+) {
+  if (flagTrajectories === null) {
+    if (needsFlags) {
+      invalid("Flag events need the incoming flag trajectories.");
+    }
+    return;
+  }
+  if (flagTrajectories.map((row) => row.team_id).join(",") !== "1,2") {
+    invalid("Incoming flag trajectories must be Team A's flag, then Team B's.");
+  }
+  for (const row of flagTrajectories) {
+    for (const phase of ["transition_start", "successor"]) {
+      const end = row[phase];
+      validateAuthorizedFlag(end, null);
+      const carrier =
+        end.carrier_presentation_key === null
+          ? null
+          : trajectoryByKey.get(end.carrier_presentation_key);
+      if (
+        end.team_id !== row.team_id ||
+        !structurallyEqual(end.home_position, row.successor.home_position) ||
+        (carrier !== null &&
+          (!carrier?.[phase] ||
+            carrier.agent_public_agent_id !== end.carrier_public_agent_id ||
+            !structurallyEqual(carrier[phase].position, end.position)))
+      ) {
+        invalid("Incoming flag trajectory does not keep its team, home or carrier.");
+      }
+    }
+  }
 }
 
 /**
@@ -3256,6 +3448,15 @@ function validateIncomingStateMatrix(frame, source, endpoint, oracle, shared) {
     ]);
     if (!structurallyEqual(successors, current)) {
       invalid("Oracle incoming successors do not join its current scene.");
+    }
+    if (
+      !structurallyEqual(
+        events.flag_trajectories?.map((/** @type {any} */ row) => row.successor) ??
+          null,
+        endpoint.scene.capture_the_flag?.flags ?? null,
+      )
+    ) {
+      invalid("Oracle incoming flags do not end at the current scene's flags.");
     }
     for (const row of actionRows) {
       const actor = directory.find(
@@ -3487,6 +3688,14 @@ function validateAgentVisualStateMatrix(
     invalid("Noninitial Agent presentations require incoming visual events.");
   }
   validateAgentVisualEvents(visual);
+  if (
+    !structurallyEqual(
+      visual.flag_trajectories?.map((/** @type {any} */ row) => row.successor) ?? null,
+      renderedScene.capture_the_flag?.flags ?? null,
+    )
+  ) {
+    invalid("Agent visual flags do not end at the actor's own scene flags.");
+  }
   const recipient = source.source_recipient_public_agent_id;
   const prefix = `${source.episode_id}:${shared ? "shared-obs-visual-union" : "actor-pov"}:${recipient}`;
   const transitionId = `${prefix}:transition:${index - 1}`;
@@ -5719,7 +5928,9 @@ function validateMatchMoments(frame, oracle) {
  * schema fields, coherent identities/epochs/scenes/actions/events, and matching
  * endpoint, overlay, and presentation-key hashes. Match-summary facts are checked
  * when present, including previous_scores, returned_agent_ids and each death's
- * home_fall (see validateMatchBeatFacts), and the champion streak, Honors and
+ * home_fall (see validateMatchBeatFacts), Capture the Flag's flag_return_steps
+ * (present in that mode only, equal to the Oracle scene's return_steps and never
+ * below a dropped flag's countdown in any view), and the champion streak, Honors and
  * Herald Cards history host facts are checked against the frame's own view
  * (validateChampionStreaks, validateMatchHonors, validateMatchMoments). Hashes establish consistency with supplied identities and data;
  * the trusted Python producer remains the authority for permitted information.
@@ -5839,10 +6050,29 @@ export async function normalizeAuthorizedPresentationFrameV1(value) {
         (match.score_threshold !== 0 ||
           match.scores.some((/** @type {number} */ score) => score !== 0) ||
           match.outcome !== "not_applicable")) ||
-      (match.task_mode === 1 &&
+      (match.task_mode !== 0 &&
         (match.score_threshold === 0 || match.outcome === "not_applicable"))
     ) {
       invalid("Match summary does not join the current task and source epoch.");
+    }
+    // Capture the Flag's public return ticks: recorded in that mode only, the
+    // same number the Oracle scene carries, and never below a dropped flag's
+    // countdown in any view (Agent POV's scene carries no return ticks).
+    const returnTicks = match.flag_return_steps ?? null;
+    const sceneFlags = frame.scene?.capture_the_flag ?? null;
+    if (
+      (returnTicks === null) !== (match.task_mode !== 3) ||
+      (sceneFlags !== null &&
+        ((sceneFlags.return_steps !== null &&
+          sceneFlags.return_steps !== returnTicks) ||
+          sceneFlags.flags.some(
+            (/** @type {Record<string, any>} */ flag) =>
+              flag.countdown_steps > returnTicks,
+          )))
+    ) {
+      invalid(
+        "Match summary flag return ticks do not join the Capture the Flag rules.",
+      );
     }
   }
   validateChampionStreaks(frame, semantic.oracle);
@@ -6003,14 +6233,15 @@ function exactNonemptyString(value, label) {
  * Require the bounded ASCII syntax used by scientific artifact IDs.
  *
  * `value` must be a string of 1 through 512 letters, digits, underscores, periods,
- * colons, or hyphens. Returns it unchanged or throws TypeError naming `label`.
- * No trimming, normalization, or uniqueness check occurs.
+ * colons, slashes, plus signs, or hyphens: a run's phase and pass labels are part
+ * of its IDs. Returns it unchanged or throws TypeError naming `label`. No trimming,
+ * normalization, or uniqueness check occurs.
  *
  * @param {unknown} value @param {string} label
  */
 function exactScientificId(value, label) {
   const text = exactNonemptyString(value, label);
-  if (text.length > 512 || !/^[A-Za-z0-9_.:-]+$/u.test(text)) {
+  if (text.length > 512 || !/^[A-Za-z0-9_.:/+-]+$/u.test(text)) {
     invalid(`${label} must be an exact ScientificId.`);
   }
   return text;
@@ -6835,7 +7066,7 @@ function preflightTransportPresentationIdentity(rawValue, presentationValue) {
       "replay_reference.replay_schema_version",
     );
     if (
-      ![1, 2, 3, 4].includes(reference.replay_schema_version) ||
+      ![1, 2, 3, 4, 5].includes(reference.replay_schema_version) ||
       !/^[0-9a-f]{64}$/u.test(reference.context_digest_sha256) ||
       !/^[0-9a-f]{64}$/u.test(reference.trajectory_content_digest_sha256) ||
       !/^[0-9a-f]{64}$/u.test(reference.canonical_digest_sha256) ||

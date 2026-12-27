@@ -12,7 +12,7 @@ do not train, load checkpoints, call a critic, or change simulator rules.
 
 import math
 from collections.abc import Mapping, Sequence
-from functools import partial
+from functools import partial, reduce
 from typing import Any, NamedTuple, cast
 
 import jax
@@ -34,6 +34,7 @@ from marl_battlegrounds.evaluation.policy_execution import (
     _gather_rows,  # pyright: ignore[reportPrivateUsage]
     _host_apply,  # pyright: ignore[reportPrivateUsage]
     _initial_memory,  # pyright: ignore[reportPrivateUsage]
+    _is_lane_independent,  # pyright: ignore[reportPrivateUsage]
     _jax_apply,  # pyright: ignore[reportPrivateUsage]
     _normal_output,  # pyright: ignore[reportPrivateUsage]
     _scatter_rows,  # pyright: ignore[reportPrivateUsage]
@@ -397,11 +398,25 @@ def _history_shapes(history: OpponentHistory) -> int:
     return size
 
 
-def _history_invalid(history: OpponentHistory) -> Array:
-    """Reject malformed slot ownership and counters after static shape checks.
+def _history_checks(history: OpponentHistory) -> dict[str, Array]:
+    """Name each check of malformed slot ownership and counters.
 
-    Retired copies remain valid for live games. This compiled guard never clips
-    or repairs an invalid assignment. A permanent pin requires a captured tree.
+    Parameters
+    ----------
+    history : OpponentHistory
+        Opponent history whose static shapes are already checked.
+
+    Returns
+    -------
+    dict of str to Array
+        Bool scalars, True where a check fails, keyed by the condition it
+        tests, such as ``"count != occupied slots"``. ``_history_invalid`` is
+        their OR, so an error message can name the failing ones.
+
+    Notes
+    -----
+    Retired copies remain valid for live games. A permanent pin requires a
+    captured tree. Nothing is clipped or repaired.
     """
     capacity = history.captured_ids.shape[0]
     occupied = history.captured_ids >= 0
@@ -412,22 +427,37 @@ def _history_invalid(history: OpponentHistory) -> Array:
     invalid_slot = (slots < -2) | ((slots == -2) & ~pin_ready) | (slots >= capacity)
     if capacity:
         invalid_slot |= (slots >= 0) & ~occupied[jnp.clip(slots, 0, capacity - 1)]
-    return (
-        history.error
-        | (history.count != jnp.sum(occupied))
-        | (jnp.sum(history.eligible) > max(capacity - 1, 0))
-        | jnp.any(history.eligible & ~occupied)
-        | jnp.any(history.captured_ids < -1)
-        | jnp.any(history.captured_ids >= history.next_capture_id)
-        | (history.next_capture_id < 0)
-        | (history.next_capture_id > history.capture_capacity)
-        | (history.capture_capacity < 0)
-        | (history.current_update < 0)
-        | (history.last_refresh_rounds < 0)
-        | (history.minimum_capture_rounds < 1)
-        | (history.capture_interval_rounds < 0)
-        | jnp.any(invalid_slot)
-    )
+    return {
+        "error flag": history.error,
+        "count != occupied slots": history.count != jnp.sum(occupied),
+        "eligible slots > capacity - 1": (
+            jnp.sum(history.eligible) > max(capacity - 1, 0)
+        ),
+        "eligible slot is empty": jnp.any(history.eligible & ~occupied),
+        "captured id < -1": jnp.any(history.captured_ids < -1),
+        "captured id >= next_capture_id": jnp.any(
+            history.captured_ids >= history.next_capture_id
+        ),
+        "next_capture_id < 0": history.next_capture_id < 0,
+        "next_capture_id > capture_capacity": (
+            history.next_capture_id > history.capture_capacity
+        ),
+        "capture_capacity < 0": history.capture_capacity < 0,
+        "current_update < 0": history.current_update < 0,
+        "last_refresh_rounds < 0": history.last_refresh_rounds < 0,
+        "minimum_capture_rounds < 1": history.minimum_capture_rounds < 1,
+        "capture_interval_rounds < 0": history.capture_interval_rounds < 0,
+        "lane slot invalid": jnp.any(invalid_slot),
+    }
+
+
+def _history_invalid(history: OpponentHistory) -> Array:
+    """Reject malformed slot ownership and counters after static shape checks.
+
+    True when any check of ``_history_checks`` fails. This compiled guard never
+    clips or repairs an invalid assignment.
+    """
+    return reduce(jnp.logical_or, _history_checks(history).values())
 
 
 def _keys(keys: Array, size: int) -> None:
@@ -637,7 +667,7 @@ def assign_opponents(
                     index = jax.random.randint(
                         slot_key, (), 0, jnp.maximum(jnp.sum(history.eligible), 1)
                     )
-                    slot = eligible[index]
+                    slot = eligible[index].astype(jnp.int32)
                 else:
                     slot = jax.random.categorical(slot_key, jnp.log(weights)).astype(
                         jnp.int32
@@ -1022,10 +1052,24 @@ def _frozen_lane_capacity(size: int) -> int:
     int
         ceil(size / 4), at least 1: 192 lanes at B=768. The usual 20 percent
         share of past copies fits one group; larger shares run a few groups
-        in one compiled loop. Each lane in a group reads its own weight copy,
-        so the group size, not B, sets that memory traffic.
+        in one compiled loop. Either way of running a group (every past copy
+        on the whole group, or one weight copy per lane; see
+        _WHOLE_GROUP_MAX_SLOTS) does work in proportion to the group size, not B.
     """
     return max(1, -(-size // 4))
+
+
+# The largest bank, in slots (keep_past + 1), whose past copies each play a whole
+# group of frozen lanes. That form batches one call per slot and so costs work in
+# proportion to the slot count; one weight copy per lane costs a gather per lane
+# instead. Measured on an RTX 5090, 512 games, collection seconds an update, the
+# whole-group form against the per-lane form, with 20 and 100 percent of lanes on
+# past copies: at 13 slots it was 2 and 7 percent faster for plain MAPPO and 38
+# and 62 percent faster for MIX; at 21 slots 1, 5, 32 and 52 percent faster; at
+# 41 slots plain MAPPO was 1 and 4 percent slower, while MIX's per-lane form ran
+# out of card memory. Every training run of the baselines keeps 12 past copies
+# (13 slots), so larger banks keep the per-lane form.
+_WHOLE_GROUP_MAX_SLOTS = 13
 
 
 def make_opponent_system(
@@ -1050,10 +1094,11 @@ def make_opponent_system(
         and runs the host method through HostOpponent.
 
     vectorize_lanes : bool, default=True
-        Map frozen-copy lanes with vmap. Built-in grouped models use False
-        because their grouped dot primitive lacks this extra batching rule;
-        lax.map then preserves their results. Current-weight lanes always share
-        one full-batch actor call.
+        Run frozen-copy lanes with vmap, which every built-in model supports.
+        False runs them one game at a time with lax.map, for an actor whose
+        operations have no vmap rule; it gives the same results as the vmap
+        per-lane form, much more slowly, and always uses the per-lane form.
+        Current-weight lanes always share one full-batch actor call.
 
     Returns
     -------
@@ -1066,9 +1111,17 @@ def make_opponent_system(
         batches also call it once on the full batch with current weights, with
         frozen-copy lanes (past copies and the permanent pin) marked invalid,
         unless no valid lane uses current weights;
-        then only those lanes are gathered, in groups of ceil(B / 4), mapped as
-        independent length-one calls with their own weights and written back.
-        So per-lane weight copies cover only frozen-copy lanes, not all B.
+        then only those lanes are gathered, in groups of ceil(B / 4). With no
+        permanent pin, a bank no larger than _WHOLE_GROUP_MAX_SLOTS and an actor
+        whose own apply hook was declared lane-independent (every built-in
+        learner's is), every past copy plays the whole group and each lane's
+        own copy's row is written back, so no lane reads a weight copy of its
+        own. Otherwise (a permanent pin, a larger bank, an undeclared actor, or
+        vectorize_lanes=False) each lane is an independent length-one call
+        with its own weights. The two forms batch the products differently, so
+        float outputs may differ in their last bits, on the processor as on a
+        card, and a sampled action can flip where two choices are tied to
+        within that rounding; integer memory and the draws' keys are the same.
         With a pinned System, its lanes count as current for the network, whose
         output there is discarded. Initialization selects each lane's assigned
         variables too. Learning outputs are empty and policy IDs are unreported
@@ -1252,11 +1305,40 @@ def make_opponent_system(
                 """Keep grouped primitives outside an extra vmap axis."""
                 return one(*values)
 
+            bank = history.captured_ids.shape[0]
+
+            def whole_group_rows(
+                slots: Array, prior: Tree, rows: SystemInput, keys: Array
+            ) -> SystemOutput:
+                """Apply every past copy to the whole group; keep each lane's row."""
+                # axis_size: an actor with no variables has an empty bank tree.
+                every = jax.vmap(
+                    normalized, in_axes=(0, None, None, None), axis_size=bank
+                )(history.historical_variables, prior, rows, keys)
+
+                def own(outputs: Array) -> Array:
+                    """Pick each lane's row from its own copy's outputs."""
+                    return outputs[slots, jnp.arange(capacity)]
+
+                return jax.tree.map(own, every)
+
+            # A permanent pin is no member of the bank, and a bank may be empty.
+            # Padding lanes read slot -1 (the last slot); their rows are dropped.
+            # Lanes of a named pool opponent (assignment -2) read the bank's
+            # second-to-last slot in both forms; the pool replaces their actions.
+            # An actor not declared lane-independent may look across games, so it
+            # keeps the per-lane form, where each lane runs alone.
+            whole_group = (
+                history.pinned_variables is None
+                and 0 < bank <= _WHOLE_GROUP_MAX_SLOTS
+                and _is_lane_independent(base_apply)
+            )
+
             def group(number: Array, done: SystemOutput) -> SystemOutput:
                 """Apply one group of frozen lanes and write their rows back."""
                 index = jax.lax.dynamic_slice_in_dim(order, number * capacity, capacity)
                 slots = _gather_rows(history.lane_snapshot, index, size)
-                # Padding reads a real lane's snapshot; it is dropped on write.
+                # Padding reads some real weights; its result is dropped on write.
                 slots = jnp.where(index < size, slots, -1)
                 rows = cast(SystemInput, _gather_rows(inputs, index, size))
                 values = (
@@ -1265,12 +1347,12 @@ def make_opponent_system(
                     rows._replace(valid=rows.valid & (index < size)),
                     _gather_rows(keys, index, size),
                 )
-                result = cast(
-                    SystemOutput,
-                    jax.vmap(one)(*values)
-                    if vectorize_lanes
-                    else jax.lax.map(row, values),
-                )
+                if not vectorize_lanes:
+                    result = cast(SystemOutput, jax.lax.map(row, values))
+                elif whole_group:
+                    result = whole_group_rows(*values)
+                else:
+                    result = jax.vmap(one)(*values)
                 return SystemOutput(
                     ActorAction(
                         *(

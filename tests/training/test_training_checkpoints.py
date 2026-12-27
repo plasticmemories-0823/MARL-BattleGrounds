@@ -46,6 +46,12 @@ actor-only warm-start checks. Grouped learner state restores exactly at update
 zero for PPO, QMIX and PQN; these cases do not claim trained-state equivalence.
 Artifact relocation keeps historical exposure only with the same checked receipt
 and exact inference registration. Changed or missing receipts do not bypass checks.
+A carry saved before the reward component totals restores without migration. A
+reward's carry_steps counter is saved with the carry: a nonzero counter restores
+exactly into a template whose counter is zero, as a resume does. Boundary
+finiteness and value-normalization admission run per-leaf without compiling a
+monolithic graph over large frozen pools, while still rejecting NaN, Inf, and
+invalid normalization statistics.
 """
 
 from __future__ import annotations
@@ -69,6 +75,7 @@ import pytest
 
 import marl_battlegrounds.training.checkpoints as checkpoints
 import marl_battlegrounds.training.collection as collection_module
+from marl_battlegrounds._compiler_options import outer_jit_compiler_options
 from marl_battlegrounds._method_loading import load_method
 from marl_battlegrounds.baselines import ppo
 from marl_battlegrounds.baselines.ppo import (
@@ -90,7 +97,6 @@ from marl_battlegrounds.evaluation.run_writer import RunWriter
 from marl_battlegrounds.training import make_training_schedule, prepare_training_content
 from marl_battlegrounds.training._compilation import (
     execution_identity,
-    training_compiler_options,
 )
 from marl_battlegrounds.training._content import (
     PreparedTrainingContent,
@@ -412,7 +418,7 @@ def test_pinned_share_is_saved_and_a_missing_key_restores_at_default(
     )
     _equal(state, restored.state)
     expected["config"] = {**config, "pinned_opponent_share": 0.1}
-    with pytest.raises(ValueError, match="execution metadata differs"):
+    with pytest.raises(ValueError, match="execution metadata differs for 'config'"):
         restore_checkpoint(
             historical, collection, state, expected_metadata=expected, ppo=PPO
         )
@@ -1009,6 +1015,34 @@ def test_learner_scale_load_and_config_mismatch_before_restore(
     assert not (tmp_path / "checkpoint_recovery.json").exists()
 
 
+def test_a_critic_view_mismatch_names_its_setting_before_restore(
+    context: Context, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collection, state = context
+    metadata = _metadata()
+    writer = _writer(tmp_path, collection, metadata)
+    try:
+        path = save_checkpoint(
+            tmp_path, collection, state, metadata=metadata, writer=writer, ppo=PPO
+        )
+    finally:
+        if writer is not None:
+            writer.close()
+
+    def forbidden_restore(*args: object, **kwargs: object) -> None:
+        pytest.fail("A critic mismatch must reject before restoring arrays")
+
+    monkeypatch.setattr(checkpoints, "_restore_arrays", forbidden_restore)
+    with pytest.raises(ValueError, match="agent_specific_state differs from PPO"):
+        restore_checkpoint(
+            path,
+            collection,
+            state,
+            expected_metadata=_expected(metadata),
+            ppo=replace(PPO, agent_specific_state=True),
+        )
+
+
 @pytest.mark.parametrize(
     "mutation", ["file", "metadata", "config", "schema", "unsafe", "unexpected"]
 )
@@ -1081,8 +1115,11 @@ def test_changed_execution_rejects_before_array_restore_or_writer_recovery(
             monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_autotune_level=0")
         else:
             stack.enter_context(
-                jax.threefry_partitionable(
-                    not cast(Any, jax.config).jax_threefry_partitionable
+                cast(
+                    Any,
+                    jax.threefry_partitionable(
+                        not cast(Any, jax.config).jax_threefry_partitionable
+                    ),
                 )
             )
         if refresh_expected:
@@ -1235,7 +1272,7 @@ def test_complete_update_and_next_partial_block_reproduce_after_disk_restore(
         Any,
         jax.jit(
             partial(update_learner, ppo=PPO),
-            compiler_options=training_compiler_options(),
+            compiler_options=outer_jit_compiler_options(),
         ),
     )
     try:
@@ -1510,7 +1547,7 @@ def test_variants_resume_partial_updates_and_load_only_actor_arrays(
         Any,
         jax.jit(
             partial(update_learner, ppo=ppo, method=method),
-            compiler_options=training_compiler_options(),
+            compiler_options=outer_jit_compiler_options(),
         ),
     )
     writer = _writer(tmp_path, collection, metadata)
@@ -1789,7 +1826,7 @@ def test_actor_templates_cache_only_abstract_selected_method_leaves() -> None:
             for shape, other in changed
         )
         assert len(changed) == (5 if method == "pqn_vdn" else 1)
-    for schema in (0, 3, True):
+    for schema in (0, 3, 4, True):
         with pytest.raises(ValueError, match="actor_input_schema"):
             checkpoints._actor_template("mappo", schema)  # pyright: ignore[reportPrivateUsage]
 
@@ -2355,8 +2392,10 @@ def test_pre_component_carry_payload_restores_without_migration(
         )
         state = state._replace(carry=carry)
     assert state.carry.reward_totals == ()
-    historical_type = namedtuple("HistoricalTrainingCarry", state.carry._fields[:-1])  # pyright: ignore[reportUntypedNamedTuple]
-    old_state = state._replace(carry=historical_type(*state.carry[:-1]))
+    # A carry saved before the component totals lacks them and every later field.
+    old_fields = state.carry._fields[: state.carry._fields.index("reward_totals")]
+    historical_type = namedtuple("HistoricalTrainingCarry", old_fields)  # pyright: ignore[reportUntypedNamedTuple]
+    old_state = state._replace(carry=historical_type(*state.carry[: len(old_fields)]))
     assert checkpoints._layout(old_state) == checkpoints._layout(state)  # pyright: ignore[reportPrivateUsage]
     original_payload = checkpoints._state_payload  # pyright: ignore[reportPrivateUsage]
     _equal(original_payload(old_state), original_payload(state))
@@ -2389,6 +2428,55 @@ def test_pre_component_carry_payload_restores_without_migration(
     assert "component_keys" not in details["collection"].get("reward_identity", {})
     assert details["actor_digest"] == tree_digest(state.carry.history.current_variables)
     assert _files(tmp_path) == before
+
+
+def test_a_held_flag_counter_survives_save_and_restore(
+    context: Context, tmp_path: Path
+) -> None:
+    from marl_battlegrounds.core.types import EnvState
+    from marl_battlegrounds.environment import TrainingFacts
+
+    def reward(
+        before: EnvState,
+        facts: TrainingFacts,
+        after: EnvState,
+        progress: jax.Array,
+        *,
+        carry_steps: jax.Array,
+    ) -> jax.Array:
+        return jnp.zeros(10, jnp.float32)
+
+    collection, state = context
+    collection, carry = collection_module.change_training_reward(
+        collection,
+        state.carry,
+        shaping=collection.shaping,
+        shaping_mode=collection.shaping_mode,
+        discount=float(state.carry.discount),
+        coefficient=float(state.carry.coefficient),
+        reward=reward,
+        reward_identity={"reference": "tests:carry_steps"},
+    )
+    # Game 0's Team A carrier has held the flag 3 ticks; the template's counter
+    # stays at zero, so only the saved value can bring the 3 back.
+    template = state._replace(carry=carry)
+    assert isinstance(carry.carry_steps, jax.Array)
+    held = carry.carry_steps.at[0].set(jnp.asarray([3, 0], jnp.int32))
+    state = state._replace(carry=carry._replace(carry_steps=held))
+    metadata = _metadata()
+    writer = _writer(tmp_path, collection, metadata)
+    try:
+        path = save_checkpoint(
+            tmp_path, collection, state, metadata=metadata, writer=writer, ppo=PPO
+        )
+    finally:
+        if writer is not None:
+            writer.close()
+    restored = restore_checkpoint(
+        path, collection, template, expected_metadata=_expected(metadata), ppo=PPO
+    )
+    np.testing.assert_array_equal(restored.state.carry.carry_steps, held)
+    _equal(restored.state, state)
 
 
 def test_undrained_component_window_restores_with_saved_shape(
@@ -2427,7 +2515,7 @@ def test_undrained_component_window_restores_with_saved_shape(
         Any,
         jax.jit(
             partial(update_learner, ppo=PPO, method="ff_ippo"),
-            compiler_options=training_compiler_options(),
+            compiler_options=outer_jit_compiler_options(),
         ),
     )
     carry, rollout = collect_training_rollout(collection, state.carry, length=2)
@@ -2510,3 +2598,58 @@ def test_undrained_component_window_restores_with_saved_shape(
                     method="ff_ippo",
                 )
         assert _files(tmp_path) == before
+
+
+def test_saved_boundary_valid_checks_finiteness_and_value_norm() -> None:
+    from typing import NamedTuple
+
+    from marl_battlegrounds.baselines.ppo import ValueNormState
+    from marl_battlegrounds.training.learner import (
+        _all_inexact_finite,  # pyright: ignore[reportPrivateUsage]
+        _saved_boundary_valid,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    assert not hasattr(_all_inexact_finite, "lower")
+    assert not hasattr(_saved_boundary_valid, "lower")
+
+    class _DummyCarry(NamedTuple):
+        pinned_opponent: tuple[()] = ()
+        partner_values: tuple[()] = ()
+        frozen_host_values: tuple[()] = ()
+
+    class _DummyState(NamedTuple):
+        data: dict[str, jax.Array]
+        value_norm: ValueNormState | None
+        carry: _DummyCarry = _DummyCarry()
+
+    good_norm = ValueNormState(
+        running_mean=jnp.float32(0.5),
+        running_mean_sq=jnp.float32(1.0),
+        debiasing_term=jnp.float32(0.25),
+    )
+    zero_norm = ValueNormState(
+        running_mean=jnp.float32(0.0),
+        running_mean_sq=jnp.float32(0.0),
+        debiasing_term=jnp.float32(0.0),
+    )
+    ok_tree = {"w": jnp.ones((4, 4), dtype=jnp.float32), "i": jnp.int32(3)}
+    assert _all_inexact_finite(ok_tree) is True
+    nan_tree = {"w": jnp.array([1.0, jnp.nan], dtype=jnp.float32)}
+    inf_tree = {"w": jnp.array([1.0, jnp.inf], dtype=jnp.float32)}
+    assert _all_inexact_finite(nan_tree) is False
+    assert _all_inexact_finite(inf_tree) is False
+
+    assert _saved_boundary_valid(_DummyState(ok_tree, None)) is True  # type: ignore[arg-type]
+    assert _saved_boundary_valid(_DummyState(ok_tree, good_norm)) is True  # type: ignore[arg-type]
+    assert _saved_boundary_valid(_DummyState(ok_tree, zero_norm)) is True  # type: ignore[arg-type]
+
+    bad_norms = (
+        ValueNormState(jnp.float32(0.0), jnp.float32(-1e-3), jnp.float32(0.5)),
+        ValueNormState(jnp.float32(0.0), jnp.float32(1.0), jnp.float32(-0.1)),
+        ValueNormState(jnp.float32(0.0), jnp.float32(1.0), jnp.float32(1.1)),
+        ValueNormState(jnp.float32(0.1), jnp.float32(0.0), jnp.float32(0.0)),
+        ValueNormState(jnp.float32(0.0), jnp.float32(0.1), jnp.float32(0.0)),
+    )
+    for bad_norm in bad_norms:
+        assert _saved_boundary_valid(_DummyState(ok_tree, bad_norm)) is False  # type: ignore[arg-type]
+    assert _saved_boundary_valid(_DummyState(nan_tree, good_norm)) is False  # type: ignore[arg-type]

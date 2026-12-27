@@ -6,8 +6,13 @@ Launching is a separate explicit action. The
 detached supervisor owns process logs and exit status; the ordinary trainer
 still owns learning, its run lock and scientific completion. Status reads files
 and /proc only. Shared clock, locking and detached-process helpers also serve
-declared studies without changing their inherited environment. This module
-starts no device when imported.
+declared studies without changing their inherited environment. It also owns the
+persistent JAX compile cache settings: a declared cache folder, and the shared
+per-user default that package commands and study workers turn on when the
+caller chose no cache (default_compilation_cache). When a study's workers
+share a GPU, it asks NVIDIA's MPS control utility whether a daemon answers and
+warns when none does (warn_without_mps). This module starts no device when
+imported.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -28,11 +34,17 @@ import tarfile
 import tempfile
 import time
 import traceback
+import warnings
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, cast
 
+from marl_battlegrounds._compiler_options import (
+    autotune_cache_path,
+    autotune_cache_sha256,
+    autotune_dump_path,
+)
 from marl_battlegrounds.training._run_io import (
     atomic_json,
     process_identity,
@@ -404,12 +416,16 @@ def resource_environment(
     entry also sets XLA_PYTHON_CLIENT_PREALLOCATE=false unless the caller set
     that flag, so a worker takes GPU memory as it needs it instead of JAX's
     default 75% up front, and its recorded memory is real use. Optional
-    memory_fraction replaces JAX's allocator fraction, which still caps the
-    allocator without preallocation; other inherited flags,
-    Python paths and provider settings stay unchanged. compilation_cache, when
-    set, selects an enabled persistent JAX cache that also keeps programs that
-    compile in under a second (JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0).
-    No directory or backend opens.
+    memory_fraction sets JAX's allocator fraction, XLA_CLIENT_MEM_FRACTION,
+    which still caps the allocator without preallocation, and drops the
+    deprecated XLA_PYTHON_CLIENT_MEM_FRACTION, which JAX refuses beside it;
+    other inherited flags, Python paths and provider settings stay unchanged.
+    compilation_cache, when
+    set, selects an enabled persistent JAX cache with _cache_settings: it also
+    keeps programs that compile in under a second, and its entries hold no
+    folder path, so they stay valid when copied or moved. None leaves the
+    inherited cache settings alone; study workers add the shared default later
+    (default_compilation_cache). No directory or backend opens.
     Call before importing numerical modules. Return a new complete environment.
     """
     environment = dict(os.environ)
@@ -425,16 +441,159 @@ def resource_environment(
                     "The platform allocator ignores memory_fraction; "
                     "use JAX's default allocator"
                 )
-            environment["XLA_PYTHON_CLIENT_MEM_FRACTION"] = str(
-                device["memory_fraction"]
-            )
+            environment.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
+            environment["XLA_CLIENT_MEM_FRACTION"] = str(device["memory_fraction"])
     if compilation_cache is not None:
-        environment["JAX_COMPILATION_CACHE_DIR"] = compilation_cache
-        environment["JAX_ENABLE_COMPILATION_CACHE"] = "true"
-        # Keep the hundreds of small setup programs too; each is under the
-        # default 1 s threshold, and together they cost 10-12 s per start.
-        environment["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
+        xla_flags = environment.get("XLA_FLAGS", "")
+        if autotune_cache_path(xla_flags) is not None or (
+            autotune_dump_path(xla_flags) is None
+        ):
+            environment.update(_cache_settings(compilation_cache, xla_flags=xla_flags))
     return environment
+
+
+def _cache_settings(
+    folder: str | Path,
+    *,
+    keep_fast_programs: bool = True,
+    xla_flags: str = "",
+) -> dict[str, str]:
+    """Return the environment settings of one enabled persistent JAX cache.
+
+    folder is the cache directory; it is not created here (JAX creates it on
+    the first write). When ``xla_flags`` loads an autotune table via
+    ``--xla_load_autotune_cache_from=<path>``, the directory appends an
+    ``autotune-<sha256[:12]>`` subfolder so re-dumping a table to the same path
+    never serves compiled binaries built from the previous table. A caller that
+    sets ``JAX_COMPILATION_CACHE_DIR`` directly in its own environment bypasses
+    this helper and owns clearing or isolating that folder when dumping or
+    replacing an autotune table. The settings
+    turn off XLA's own caches inside the folder
+    (JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES=none): by default JAX writes the
+    folder's path into the compile options, so the path enters every entry's
+    key and a copied or moved cache never hits. Our training and evaluation
+    programs do not need XLA's autotune cache, because each whole compiled
+    program is cached. keep_fast_programs (default True) also keeps programs
+    that compile in under a second, because the hundreds of small setup
+    programs together cost 10-12 s a start on a card
+    (JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0); False leaves JAX's own
+    one-second threshold.
+    """
+    target = Path(folder)
+    cache_path = autotune_cache_path(xla_flags)
+    if cache_path is not None:
+        target = target / f"autotune-{autotune_cache_sha256(cache_path)[:12]}"
+    settings = {
+        "JAX_COMPILATION_CACHE_DIR": str(target),
+        "JAX_ENABLE_COMPILATION_CACHE": "true",
+        "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+    }
+    if keep_fast_programs:
+        settings["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
+    return settings
+
+
+def _processor_identity() -> str:
+    """Name this machine's processor features as 12 hexadecimal digits.
+
+    Hashes the feature line of /proc/cpuinfo ("flags" on x86, "Features" on
+    ARM), or the machine and processor names where that file is missing. JAX's
+    cache key does not hold the processor's features, so the default cache keeps
+    one subfolder per identity: a processor program compiled for one machine is
+    never loaded on another that may lack an instruction it uses. Reads one file;
+    never raises.
+    """
+    features = ""
+    with (
+        suppress(OSError),
+        open("/proc/cpuinfo", encoding="utf-8", errors="replace") as stream,
+    ):
+        features = next(
+            (line for line in stream if line.startswith(("flags", "Features"))),
+            "",
+        )
+    features = features or f"{platform.machine()} {platform.processor()}"
+    return hashlib.sha256(features.encode()).hexdigest()[:12]
+
+
+def default_compilation_cache(environment: Mapping[str, str]) -> dict[str, str]:
+    """Return the settings that turn on the shared per-user JAX compile cache.
+
+    Package commands (``python -m marl_battlegrounds``) and study workers apply
+    the result to os.environ before JAX is imported, so a new process reuses the
+    programs that earlier processes compiled instead of compiling them again.
+    A detached package run gets it too: its supervisor (``_launch supervise``)
+    clears every inherited JAX setting and starts the trainer as
+    ``python -m marl_battlegrounds train``, which applies the default.
+    Two training seeds compile the same programs, so every seed after the first
+    finds them all in the cache.
+
+    Parameters
+    ----------
+    environment : mapping of str to str
+        The environment to read, usually os.environ. It is not changed.
+
+    Returns
+    -------
+    dict[str, str]
+        The settings to add, from _cache_settings with JAX's own one-second
+        threshold, for the folder
+        ``$XDG_CACHE_HOME/marl-battlegrounds/jax-compilation-cache/ID``, or
+        ``~/.cache/marl-battlegrounds/jax-compilation-cache/ID`` when
+        XDG_CACHE_HOME is unset or not an absolute path; ID names this
+        machine's processor features (_processor_identity), with an
+        ``autotune-<sha256[:12]>`` subfolder appended when ``XLA_FLAGS`` loads
+        a saved autotune table. Empty when the caller already chose:
+        JAX_COMPILATION_CACHE_DIR or JAX_ENABLE_COMPILATION_CACHE is set (for
+        example ``JAX_ENABLE_COMPILATION_CACHE=false`` turns the default off),
+        when ``XLA_FLAGS`` dumps an autotune table without loading one (so
+        cached binaries never skip dumping), or when no home folder can be
+        found. A setting the caller already has, such as
+        JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS, is kept and left out of the
+        result.
+
+    Notes
+    -----
+    No folder is created; /proc/cpuinfo is read once. JAX writes each entry
+    once, in place, keyed by the program, the jaxlib version, the platform and
+    its version, the device kind, XLA_FLAGS and the compile options, so
+    different cards, installs and flags get separate entries. The key does not
+    hold the processor's features, hence the per-processor subfolder. JAX's
+    one-second threshold keeps the slow card programs (a training run's first
+    block compiles for about 86 s) and skips almost every processor program,
+    because loading a cached processor program prints a long feature-mismatch
+    error line from XLA on some processors even on the machine that wrote it
+    (2 lines against 220 for a two-game evaluation). A failed read or write,
+    for example a full disk or a file quota, only warns, and that program
+    compiles again; results never change. An entry cut short when its process
+    was killed while writing it stays, since JAX never writes an entry twice,
+    so its program compiles every time, until the folder is deleted. The
+    folder grows without a size limit (JAX's size limit, which needs the
+    filelock package, is not set); delete it at any time to start empty.
+    """
+    if (
+        "JAX_COMPILATION_CACHE_DIR" in environment
+        or "JAX_ENABLE_COMPILATION_CACHE" in environment
+    ):
+        return {}
+    xla_flags = environment.get("XLA_FLAGS", "")
+    if autotune_cache_path(xla_flags) is None and autotune_dump_path(xla_flags):
+        return {}
+    base = environment.get("XDG_CACHE_HOME", "")
+    if not os.path.isabs(base):
+        try:
+            base = str(Path.home() / ".cache")
+        except RuntimeError:
+            return {}
+    settings = _cache_settings(
+        Path(base)
+        / "marl-battlegrounds"
+        / "jax-compilation-cache"
+        / _processor_identity(),
+        keep_fast_programs=False,
+        xla_flags=xla_flags,
+    )
+    return {key: value for key, value in settings.items() if key not in environment}
 
 
 def missing_resource_devices(resources: Record | None) -> list[str]:
@@ -505,6 +664,82 @@ def check_resource_devices(resources: Record | None) -> None:
         raise ValueError(f"Declared GPU devices are unavailable: {sorted(missing)}")
 
 
+def warn_without_mps(resources: Record | None, missing: Sequence[str] = ()) -> None:
+    """Warn once when runs will share a GPU and no MPS daemon answers.
+
+    Parameters
+    ----------
+    resources : dict or None
+        A declaration already checked by resource_settings, or None. Only a GPU
+        entry with max_workers above one leads to the check; otherwise nothing
+        runs and nothing is printed.
+    missing : sequence of str, default=()
+        GPU UUIDs missing at start (missing_resource_devices). Their entries
+        run nothing, so they never lead to the check.
+
+    Warns
+    -----
+    UserWarning
+        "No MPS daemon answered, so these runs will take turns on the card;
+        start one in this environment with `nvidia-cuda-mps-control -d`.",
+        followed by the pipe folder that
+        was checked and what NVIDIA's control utility said, cut to its first
+        200 characters (or that it is missing, could not run or did not answer
+        within 10 seconds).
+
+    Notes
+    -----
+    Several workers on one card run side by side only under NVIDIA's
+    multi-process service (MPS); without it they take turns. The control
+    utility (nvidia-cuda-mps-control, which comes with the driver) is asked
+    for its server list in this process's environment, which workers inherit,
+    so it reaches the daemon of the same CUDA_MPS_PIPE_DIRECTORY (NVIDIA's
+    default, /tmp/nvidia-mps, when unset). The check matters because a CUDA
+    process that cannot reach a daemon "continues to run as it normally would
+    without MPS" (NVIDIA's MPS guide), with no message. NVIDIA documents no exit
+    status for the utility; with a daemon running, its get_server_list exits 0
+    even before any MPS server has started, and without one it prints "Cannot
+    find MPS control daemon process" and exits 1. It only warns: the study runs
+    either way. Starts or stops no daemon and opens no device.
+    """
+    if resources is None or not any(
+        row["device"] not in ("cpu", *missing) and row["max_workers"] > 1
+        for row in resources["devices"]
+    ):
+        return
+    folder = os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "/tmp/nvidia-mps")
+    try:
+        completed = subprocess.run(
+            ["nvidia-cuda-mps-control"],
+            input="get_server_list\n",
+            timeout=10,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+    except FileNotFoundError:
+        problem = (
+            "nvidia-cuda-mps-control, which comes with NVIDIA's driver, is missing"
+        )
+    except subprocess.TimeoutExpired:
+        problem = "the control utility did not answer within 10 seconds"
+    except OSError as error:
+        problem = f"the control utility could not run ({error.strerror or error})"
+    else:
+        if completed.returncode == 0:
+            return
+        said = " ".join((completed.stdout + completed.stderr).split())[:200]
+        said = said or "no output"
+        problem = f"the control utility said: {said}"
+    warnings.warn(
+        "No MPS daemon answered, so these runs will take turns on the card; start "
+        "one in this environment with `nvidia-cuda-mps-control -d`. "
+        f"(Pipe folder {folder!r}: {problem}.)",
+        # Point at the researcher's own call, outside this package.
+        skip_file_prefixes=(os.path.dirname(os.path.dirname(__file__)),),
+    )
+
+
 def resource_facts(environment: Mapping[str, str]) -> Record:
     """Record actual startup overrides without recording secrets or unrelated env.
 
@@ -517,12 +752,14 @@ def resource_facts(environment: Mapping[str, str]) -> Record:
         for key in (
             "CUDA_VISIBLE_DEVICES",
             "JAX_PLATFORMS",
+            "XLA_CLIENT_MEM_FRACTION",
             "XLA_PYTHON_CLIENT_MEM_FRACTION",
             "XLA_PYTHON_CLIENT_PREALLOCATE",
             "XLA_PYTHON_CLIENT_ALLOCATOR",
             "JAX_COMPILATION_CACHE_DIR",
             "JAX_ENABLE_COMPILATION_CACHE",
             "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES",
         )
     }
 
@@ -547,9 +784,9 @@ def _environment(
         Optional JAX allocator fraction in (0, 1]. None leaves JAX's default.
         Preallocation remains off. This is a pool limit, not a memory forecast.
     compilation_cache : Path or None, optional
-        Absolute directory for JAX's persistent compilation cache. The cache
-        also keeps programs that compile in under a second
-        (JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0). None drops inherited
+        Absolute directory for JAX's persistent compilation cache, set with
+        _cache_settings: the cache also keeps programs that compile in under a
+        second, and its entries hold no folder path. None drops inherited
         cache settings. This helper does not create the directory.
 
     Returns
@@ -589,11 +826,9 @@ def _environment(
     if gpu_uuid is not None:
         env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
     if memory_fraction is not None:
-        env["XLA_PYTHON_CLIENT_MEM_FRACTION"] = str(float(memory_fraction))
+        env["XLA_CLIENT_MEM_FRACTION"] = str(float(memory_fraction))
     if compilation_cache is not None:
-        env["JAX_COMPILATION_CACHE_DIR"] = str(compilation_cache)
-        env["JAX_ENABLE_COMPILATION_CACHE"] = "true"
-        env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "0"
+        env.update(_cache_settings(compilation_cache))
     return env
 
 

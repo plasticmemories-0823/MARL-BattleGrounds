@@ -7,7 +7,8 @@ tournament), and a module:function factory
 into the Policy or System it returns. Complete learner folders use the same
 actor-only loader. Malformed folders, empty or unknown references and wrong
 factory return types fail; a released model typed without its organization
-fails with the full name suggested, its @ step kept. A factory's own error
+fails with the full name suggested, its @ step kept. A training run's folder is
+refused with the advice to choose one of its models. A factory's own error
 keeps its type. The CLI factory branch calls the same factory loader,
 load_factory, and wraps every error with its cause kept.
 pinned_opponent_evidence records the built-in Random team as installed with no
@@ -28,7 +29,7 @@ from the schema-1 template, and checks: schema_1_actor_input reproduces the
 recorded 19-column inputs and features bit for bit; the rebuilt weights with
 the default hooks give the recorded registration IDs; Systems built with
 actor_input_schema=1 give the recorded actions exactly and their learning
-outputs and final memory within rtol 1e-5 and atol 1e-6; their registration IDs
+outputs and final memory within rtol 1e-5 and atol 5e-5; their registration IDs
 are new and pinned; on the centred banks the schema-2 flag reads lane 0 Team A
 as left while the schema-1 flag keeps the old reading, right; and the schema-1
 encoding equals the schema-2 encoding with flat feature 1128 (the depth)
@@ -486,12 +487,17 @@ def test_schema_1_systems_reproduce_their_pre_red_zone_outputs(
                         (f"{prefix}/memory{path}", leaf)
                         for path, leaf in _named_leaves(memory)
                     ]
+                # Float rounding differs between JAX versions and processors, since
+                # XLA compiles for the host processor. With JAX 0.10.1 and 0.12.1,
+                # the largest atol any value needs at rtol 1e-5 is 9.4e-6 (QMIX's
+                # final memory with scale-1.0 inputs), so 5e-5 leaves about five
+                # times that. A misloaded weight moves outputs by about 1.
                 for name, leaf in floats:
                     np.testing.assert_allclose(
                         np.asarray(leaf),
                         expected[name],
                         rtol=1e-5,
-                        atol=1e-6,
+                        atol=5e-5,
                         err_msg=name,
                     )
                     compared.add(name)
@@ -634,3 +640,14 @@ def test_artifact_cache_reuses_equivalent_paths_but_rejects_link_aliases(
 
 def test_public_method_loader_is_the_existing_shared_owner() -> None:
     assert marl_bgs.load_method is load_method
+
+
+def test_a_run_folder_given_as_a_model_says_what_to_choose(tmp_path: Path) -> None:
+    (tmp_path / "run_details.json").write_text("{}")
+    with pytest.raises(ValueError, match=r"actor_details\.json$"):
+        load_method(str(tmp_path))
+    (tmp_path / "status.json").write_text("{}")
+    with pytest.raises(ValueError, match="This is a run folder: choose a model"):
+        load_method(str(tmp_path))
+    with pytest.raises(ValueError, match=r"missing: .*absent"):
+        load_method(str(tmp_path / "absent"))

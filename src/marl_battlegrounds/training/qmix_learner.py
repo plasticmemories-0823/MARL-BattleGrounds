@@ -23,7 +23,7 @@ Requires the training extra.
 """
 
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any, NamedTuple, cast
 
@@ -43,8 +43,8 @@ except ImportError as error:
 
 import numpy as np
 
+from marl_battlegrounds._task_settings import TaskName
 from marl_battlegrounds.baselines.actions import (
-    NUM_ACTIONS,
     categorical_action_mask,
     encode_actions,
     mirror_action_indices,
@@ -58,6 +58,7 @@ from marl_battlegrounds.baselines.inputs import (
     encode_actor_inputs,
     spawn_frame_flag,
     team_obstacle_partners,
+    training_state_schema,
 )
 from marl_battlegrounds.baselines.ppo import (
     _actor_groups,  # pyright: ignore[reportPrivateUsage]
@@ -123,7 +124,9 @@ from marl_battlegrounds.training.learner import (
     _array,  # pyright: ignore[reportPrivateUsage]
     _cond,  # pyright: ignore[reportPrivateUsage]
     _finite,  # pyright: ignore[reportPrivateUsage]
+    _saved_numbers_valid,  # pyright: ignore[reportPrivateUsage]
     _summary,  # pyright: ignore[reportPrivateUsage]
+    team_actions_legal,
 )
 from marl_battlegrounds.training.opponents import (
     SnapshotEvent,
@@ -347,33 +350,29 @@ def _insert_rollout(
     """Append the real prefix of one collected block, one round at a time.
 
     rollout has static capacity T and a dynamic real prefix
-    ``rollout.real_steps``. Round t is added only when ``t < real_steps``, so
-    padding rows are never stored and the final successor observation is not a
-    row. Each add writes one row per game at the ring index and advances it.
-    Pure JAX; the caller keeps the input replay for rollback.
+    ``rollout.real_steps``. One loop adds rounds 0 to ``real_steps - 1`` in
+    order, so padding rows are never stored and the final successor observation
+    is not a row. The count is bounded to [0, T] here because the boundary
+    check that rejects a count outside it runs after this insert. Each add
+    writes one row per game at the ring index and advances it. The compiled
+    program holds one add for any T. Pure JAX; the caller keeps the input
+    replay for rollback.
     """
-    buffer = _replay_buffer(qmix, rollout.transitions.valid.shape[1])
+    capacity, num_envs = rollout.transitions.valid.shape[:2]
+    buffer = _replay_buffer(qmix, num_envs)
     rows = _replay_rows(rollout.transitions)
-    for index in range(rollout.transitions.valid.shape[0]):
 
-        def one(value: Array, step: int = index) -> Array:
-            """Select round `step` as a (B, 1, ...) Flashbax batch."""
+    def add(step: Array, state: ReplayState) -> ReplayState:
+        """Write round ``step``'s row for every game and advance the index."""
+
+        def one(value: Array) -> Array:
+            """Select round ``step`` as a (B, 1, ...) Flashbax batch."""
             return value[step][:, None]
 
-        row = cast(QMIXReplayRow, jax.tree.map(one, rows))
+        return cast(ReplayState, buffer.add(state, jax.tree.map(one, rows)))
 
-        def add(state: ReplayState, values: QMIXReplayRow = row) -> ReplayState:
-            """Write this round's row for every game and advance the index."""
-            return cast(ReplayState, buffer.add(state, values))
-
-        def keep(state: ReplayState) -> ReplayState:
-            """Leave the replay unchanged for a padding round."""
-            return state
-
-        replay = cast(
-            ReplayState, jax.lax.cond(index < rollout.real_steps, add, keep, replay)
-        )
-    return replay
+    rounds = jnp.minimum(rollout.real_steps, capacity)
+    return cast(ReplayState, jax.lax.fori_loop(0, rounds, add, replay))
 
 
 def _replay_ready(replay: ReplayState, qmix: QMIXConfig) -> Array:
@@ -710,10 +709,11 @@ def init_qmix_learner(
     capture_interval_rounds: int = 0,
     opponent_population: Mapping[str, System | Policy | str] | None = None,
     opponent_selection: Mapping[str, float] | Sequence[str] | None = None,
-    learner_slots: tuple[int, ...] | None = None,
+    learner_slots: tuple[int, ...] | Mapping[tuple[int, ...], float] | None = None,
     partner_population: Mapping[str, System | Policy | str] | None = None,
     partner_selection: Mapping[str, float] | Sequence[str] | None = None,
     qmix: QMIXConfig = DEFAULT_QMIX_CONFIG,
+    task: TaskName = "tdm",
 ) -> tuple[TrainingCollection, QMIXLearnerState]:
     """Initialize one untrained QMIX learner and its verified collection setup.
 
@@ -741,6 +741,13 @@ def init_qmix_learner(
         Nonnegative finite weight, checked by the shaping owner.
     shaping_mode : {"potential", "score_delta"}, default="potential"
         Fixed shaping method, used when shaping is enabled.
+    reward : RewardFunction or None, default=None
+        Optional custom per-step reward callable forwarded to
+        ``init_training_collection``. None keeps the environment's native task
+        reward.
+    reward_identity : dict of (str, object) or None, default=None
+        Optional serializable identity metadata for ``reward`` recorded on
+        checkpoints and collection descriptors.
     metrics : {"priority", "none"}, default="priority"
         Collection metrics mode.
     recording : bool, default=False
@@ -762,11 +769,16 @@ def init_qmix_learner(
         Forwarded to init_training_collection; None keeps the existing recipe.
         Open member resources around setup and training, as public train does.
 
-    learner_slots : tuple[int, ...] or None, default=None
-        Physical Team A slots trained by this learner. None owns all slots.
+    learner_slots : tuple[int, ...] or mapping or None, default=None
+        Physical Team A slots trained by this learner, or a mapping from slot
+        subsets to shares, drawn per game. None owns all slots.
     partner_population, partner_selection : mapping, sequence or None
         Frozen named partners and their future-game shares or repeating order.
         Forwarded to init_training_collection with learner_slots.
+    task : str, default="tdm"
+        The run's mode name, as TrainConfig.task holds it. The mixer's state
+        width follows its training-state schema (920 features for "tdm", 973
+        for other modes), and the collection keeps the task.
 
     Returns
     -------
@@ -800,7 +812,9 @@ def init_qmix_learner(
         raise ValueError("QMIX optimizer counts for this budget exceed int32")
     root = jax.random.key(seed, impl="threefry2x32")
     initialized = initialize_qmix(
-        jax.random.fold_in(root, QMIX_MODEL_INITIALIZATION_TAG), qmix
+        jax.random.fold_in(root, QMIX_MODEL_INITIALIZATION_TAG),
+        qmix,
+        training_state_schema=training_state_schema(task),
     )
     if initial_actor is not None:
         from marl_battlegrounds.training.checkpoints import initial_actor_variables
@@ -844,8 +858,8 @@ def init_qmix_learner(
         learner_slots=learner_slots,
         partner_population=partner_population,
         partner_selection=partner_selection,
-        vectorize_opponent_lanes=qmix.parameter_sharing == "all",
         actor_variables_at_step=QMIXExploration(qmix.eps_min, qmix.eps_decay, games),
+        task=task,
     )
     state = QMIXLearnerState(
         carry,
@@ -981,20 +995,6 @@ def _boundary_valid(
     )
 
 
-def _behavior_valid(rollout: TrainingRollout) -> Array:
-    """Check that every real Team A action is a legal categorical choice."""
-    rows = rollout.transitions
-    native = ActorAction(*(head[..., :TEAM_SLOTS] for head in rows.actions))
-    indices = encode_actions(native)
-    in_range = (indices >= 0) & (indices < NUM_ACTIONS)
-    legal = jnp.take_along_axis(
-        categorical_action_mask(rows.action_mask),
-        jnp.clip(indices, 0, NUM_ACTIONS - 1)[..., None],
-        axis=-1,
-    )[..., 0]
-    return jnp.all(jnp.where(rows.valid[..., None], in_range & legal, True))
-
-
 def _sequence_valid(sample: QMIXReplayRow) -> Array:
     """Check a sample's rows follow one another in each game's real order.
 
@@ -1047,8 +1047,8 @@ def _step_counts(
 
 
 def _epoch_sum(value: Array) -> Array:
-    """Sum one per-epoch count over the leading epoch axis."""
-    return jnp.sum(value, axis=0)
+    """Sum one per-epoch int32 count over the leading epoch axis, kept int32."""
+    return jnp.sum(value, axis=0, dtype=jnp.int32)
 
 
 def _absent_counts(bank: int, opponent_rows: int) -> QMIXSampledCounts:
@@ -1252,7 +1252,7 @@ def update_qmix_learner(
             ~_finite(rollout.transitions),
             LEARNER_ERROR_NONFINITE_BATCH,
             jnp.where(
-                _behavior_valid(rollout), LEARNER_ERROR_NONE, LEARNER_ERROR_ACTION
+                team_actions_legal(rollout), LEARNER_ERROR_NONE, LEARNER_ERROR_ACTION
             ),
         ).astype(jnp.int32)
 
@@ -1426,17 +1426,18 @@ def update_qmix_learner(
 
 
 @lru_cache(maxsize=16)
-def _qmix_spec(qmix: QMIXConfig) -> QMIXTrainState:
-    """Trace initialize_qmix once per config for shape-only leaf specs."""
+def _qmix_spec(qmix: QMIXConfig, training_state_schema: int) -> QMIXTrainState:
+    """Trace initialize_qmix once per config and training-state schema for specs.
+
+    The schema sets the mixer's state width. Only shapes and dtypes are kept;
+    nothing is initialized.
+    """
 
     def build(key: Array) -> QMIXTrainState:
-        """Initialize with this config; only shapes are kept."""
-        return initialize_qmix(key, qmix)
+        """Initialize with this config and schema; only shapes are kept."""
+        return initialize_qmix(key, qmix, training_state_schema=training_state_schema)
 
     return cast(QMIXTrainState, jax.eval_shape(build, jax.random.key(0)))
-
-
-_saved_boundary_valid = cast(Callable[[QMIXLearnerState], Array], jax.jit(_finite))
 
 
 def _epsilon_matches(value: float, rounds: int, games: int, qmix: QMIXConfig) -> bool:
@@ -1491,11 +1492,8 @@ def validate_qmix_learner(
     the clock at its round count. A child reads its declared future rule from
     collection.schedule.continuation['learner']; inherited slots keep the
     verified parent rates. With hard updates, targets must equal the
-    online networks at count 0 and when a block's last step was a copy step.
-    Grouped actor targets are checked for groups whose local optimizer count
-    proves they were present at every step, or have never updated. Other groups
-    may retain an older target because absent groups do not move. The mixer
-    keeps its exact global-clock check.
+    online networks at count 0 and when a block's last step was a copy step,
+    for every actor group, present in that step's batch or not.
     Because a block takes epochs steps, the second case needs a copy step to
     land at the end of a block; with the defaults (4 epochs, period 200) it
     never does, so after the first block wrong targets pass this check. The
@@ -1574,7 +1572,7 @@ def validate_qmix_learner(
     ):
         raise ValueError("QMIX replay layout is incompatible")
     numerical = _train_state(state)
-    template = _qmix_spec(qmix)
+    template = _qmix_spec(qmix, collection.training_state_schema)
     if jax.tree.structure(numerical) != jax.tree.structure(template):
         raise ValueError("QMIX network or optimizer structure is incompatible")
     for actual, expected in zip(
@@ -1592,7 +1590,7 @@ def validate_qmix_learner(
             )
             if not valid_count:
                 raise ValueError("QMIX optimizer count differs from completed updates")
-    if not bool(_saved_boundary_valid(state)):
+    if not _saved_numbers_valid(state):
         raise ValueError("QMIX learner contains nonfinite values")
 
     def epsilon_matches(value: float, at_round: int) -> bool:
@@ -1638,27 +1636,10 @@ def validate_qmix_learner(
         qmix.hard_update and (updates - 1) % qmix.update_period == 0
     )
     if copied:
-        pairs = (
-            (numerical.target_q, numerical.online_q),
-            (numerical.target_mixer, numerical.online_mixer),
-        )
-        for index, (target, online) in enumerate(pairs):
-            copied_groups = None
-            if qmix.parameter_sharing != "all" and index == 0:
-                count = next(
-                    leaf
-                    for leaf in jax.tree.leaves(state.opt_state[0])
-                    if jnp.issubdtype(leaf.dtype, jnp.integer)
-                )
-                local_counts = np.asarray(count)
-                copied_groups = (local_counts == updates) | (local_counts == 0)
-            for a, b in zip(
-                jax.tree.leaves(target), jax.tree.leaves(online), strict=True
-            ):
-                left, right = np.asarray(a), np.asarray(b)
-                if copied_groups is not None:
-                    left, right = left[copied_groups], right[copied_groups]
-                if not np.array_equal(left, right):
-                    raise ValueError(
-                        "QMIX targets differ from online at a copy boundary"
-                    )
+        targets = (numerical.target_q, numerical.target_mixer)
+        online = (numerical.online_q, numerical.online_mixer)
+        for left, right in zip(
+            jax.tree.leaves(targets), jax.tree.leaves(online), strict=True
+        ):
+            if not np.array_equal(np.asarray(left), np.asarray(right)):
+                raise ValueError("QMIX targets differ from online at a copy boundary")

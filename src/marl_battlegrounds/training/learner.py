@@ -17,21 +17,40 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from marl_battlegrounds._task_settings import TaskName
 from marl_battlegrounds.baselines.actions import (
     NUM_ACTIONS,
     categorical_action_mask,
     encode_actions,
 )
+from marl_battlegrounds.baselines.agent_models.config import AgentModelConfig
+from marl_battlegrounds.baselines.agent_models.hosts import (
+    ModelMemory,
+    final_model_output,
+    init_model,
+    init_tail,
+    join_variables,
+    joined_sizes,
+    make_agent_model,
+    make_model_ppo_system,
+    model_batch,
+    model_metric_names,
+    model_spec,
+    split_variables,
+    update_model,
+)
+from marl_battlegrounds.baselines.agent_models.interface import JoinedSizes
 from marl_battlegrounds.baselines.config import (
     DEFAULT_PPO_CONFIG,
     PPOConfig,
     validate_ppo_batch_size,
 )
 from marl_battlegrounds.baselines.inputs import (
-    TRAINING_STATE_FEATURE_SIZE,
+    TRAINING_STATE_FEATURE_SIZES,
     encode_actor_inputs,
     spawn_frame_flag,
     team_obstacle_partners,
+    training_state_schema,
 )
 from marl_battlegrounds.baselines.ppo import (
     HIDDEN_SIZE,
@@ -42,9 +61,11 @@ from marl_battlegrounds.baselines.ppo import (
     PPOTrainState,
     RecurrentValueNet,
     ValueNormState,
+    _actor_groups,  # pyright: ignore[reportPrivateUsage]
     _check_value_norm,  # pyright: ignore[reportPrivateUsage]
     _critic_network_values,  # pyright: ignore[reportPrivateUsage]
     _denormalize_values,  # pyright: ignore[reportPrivateUsage]
+    _model_blocks,  # pyright: ignore[reportPrivateUsage]
     _owned_ppo_batch,  # pyright: ignore[reportPrivateUsage]
     initialize_ppo,
     is_recurrent_method,
@@ -54,6 +75,10 @@ from marl_battlegrounds.baselines.ppo import (
     validate_ppo_method,
 )
 from marl_battlegrounds.core.types import (
+    AGENT_FEATURE_CLASS_ID,
+    NUM_MOVE_ACTIONS,
+    NUM_TARGET_ACTIONS,
+    NUM_ULTIMATE_ACTIONS,
     TASK_MODE_OUTCOME_DRAW,
     TASK_MODE_OUTCOME_TEAM_A_WIN,
     TASK_MODE_OUTCOME_TEAM_B_WIN,
@@ -88,6 +113,9 @@ from marl_battlegrounds.training.collection import (
     init_training_collection,
     learner_memory,
 )
+from marl_battlegrounds.training.config import (
+    _check_happo_rosters,  # pyright: ignore[reportPrivateUsage]
+)
 from marl_battlegrounds.training.curriculum import TrainingSchedule
 from marl_battlegrounds.training.opponents import (
     SnapshotEvent,
@@ -101,6 +129,9 @@ type Tree = Any
 LEARNER_KEY_SCHEMA_VERSION = 1
 MODEL_INITIALIZATION_TAG = 0x4D415050
 SHUFFLE_ROOT_TAG = 0x50504F55
+AGENT_MODEL_INITIALIZATION_TAG = 0x414D4F44
+AGENT_MODEL_SHUFFLE_TAG = 0x414D5348
+AGENT_MODEL_BOOTSTRAP_TAG = 0x414D4253
 
 LEARNER_ERROR_NONE = 0
 LEARNER_ERROR_COLLECTION = 1
@@ -140,6 +171,9 @@ class LearnerState(NamedTuple):
     value_norm : ValueNormState or None
         Three shared critic statistics when enabled, otherwise None. They belong
         to the accepted update boundary and roll back with all other learner state.
+    model_state : PyTree, default=()
+        Optional partner-modeling training state (``ModelTrainState`` for
+        POAM/MIX), or ``()`` when disabled.
 
     Notes
     -----
@@ -157,6 +191,7 @@ class LearnerState(NamedTuple):
     failed: Array
     failure_reason: Array
     value_norm: ValueNormState | None = None
+    model_state: Tree = ()
 
 
 class UpdateSummary(NamedTuple):
@@ -226,7 +261,9 @@ class UpdateResult(NamedTuple):
     metrics is PPOMetrics with (epochs,minibatches) leaves. failed/reason mirror
     the returned LearnerState. snapshot is the existing fixed SnapshotEvent;
     its created flag describes a history capture, not whether learning occurred.
-    summary contains unrepeated experience sums/counts. Absent updates use zero
+    summary contains unrepeated experience sums/counts. model_metrics holds
+    optional scalar training diagnostics returned by an active agent model
+    (empty dict when none is active). Absent updates use zero
     metric/summary payloads and an absent snapshot. Report these measurements as
     missing when performed is False. All branches retain identical JAX structure.
     """
@@ -237,6 +274,7 @@ class UpdateResult(NamedTuple):
     failure_reason: Array
     snapshot: SnapshotEvent
     summary: UpdateSummary
+    model_metrics: dict[str, Array] = {}  # noqa: RUF012 - never changed in place
 
 
 def _cond[T](predicate: Array, yes: Callable[[None], T], no: Callable[[None], T]) -> T:
@@ -264,6 +302,16 @@ def _memory_shape(memory: Tree, games: int, method: str, name: str) -> None:
         raise ValueError(f"{name} must be an empty tuple for feedforward PPO")
 
 
+def _host_memory(memory: Tree) -> Tree:
+    """Return the host's own memory, without a model encoder's when there is one."""
+    return memory.host if isinstance(memory, ModelMemory) else memory
+
+
+def _host_variables(variables: Tree, agent_model: AgentModelConfig | None) -> Tree:
+    """Return the host's own actor weights, without a model encoder's."""
+    return variables if agent_model is None else split_variables(variables)[0]
+
+
 def _state_shapes(state: LearnerState, *, method: str = "mappo") -> int:
     """Check fixed learner memory/key/count shapes and return its game count.
 
@@ -273,7 +321,7 @@ def _state_shapes(state: LearnerState, *, method: str = "mappo") -> int:
     """
     games = state.carry.state.episode_id.shape[0]
     for name, memory in (
-        ("Actor memory", learner_memory(state.carry)),
+        ("Actor memory", _host_memory(learner_memory(state.carry))),
         ("Critic memory", state.critic_memory),
     ):
         _memory_shape(memory, games, method, name)
@@ -294,7 +342,12 @@ def _rollout_shapes(
     """Check static PPO rollout leaves before tracing critic or update work.
 
     Require positive output capacity, the method's critic features and the existing
-    PPOLearningOutputs record. Real-prefix length remains a numerical guard.
+    PPOLearningOutputs record, with TarMAC's (T,B,5,5) Boolean sender masks
+    for "tarmac" and none for other methods. A centralized critic's rows and
+    final state carry
+    one training-state schema's width (920 or 973), the same in both; the run's
+    own schema is checked where the learner is set up and validated.
+    Real-prefix length remains a numerical guard.
     Return (capacity, games); these are structural Python integers.
     """
     games = _state_shapes(state, method=method)
@@ -310,19 +363,22 @@ def _rollout_shapes(
     else:
         if rows.training_state is None or rollout.final_training_state is None:
             raise ValueError("MAPPO collection must enable collect_training_state")
+        width = rows.training_state.shape[-1]
+        if width not in TRAINING_STATE_FEATURE_SIZES.values():
+            raise ValueError(
+                f"training_state has {width} features, not a training-state "
+                "schema's width (920 or 973)"
+            )
         _array(
-            rows.training_state,
-            (length, games, TRAINING_STATE_FEATURE_SIZE),
-            jnp.float32,
-            "training_state",
+            rows.training_state, (length, games, width), jnp.float32, "training_state"
         )
         _array(
             rollout.final_training_state,
-            (games, TRAINING_STATE_FEATURE_SIZE),
+            (games, width),
             jnp.float32,
             "final_training_state",
         )
-    _memory_shape(rollout.initial_memory, games, method, "initial_memory")
+    _memory_shape(_host_memory(rollout.initial_memory), games, method, "initial_memory")
     _array(rollout.real_steps, (), jnp.int32, "real_steps")
     for name in ("valid", "episode_start", "ended"):
         _array(getattr(rows, name), (length, games), jnp.bool_, name)
@@ -347,10 +403,47 @@ def _rollout_shapes(
     _array(
         rows.learning_outputs.log_prob, (length, games, 5), jnp.float32, "old_log_prob"
     )
+    senders = rows.learning_outputs.sender_mask
+    if (senders is None) == (method == "tarmac"):
+        raise ValueError(
+            "TarMAC collection must return sender masks; other methods return none"
+        )
+    if senders is not None:
+        _array(senders, (length, games, 5, 5), jnp.bool_, "sender_mask")
     _array(rows.learner_update, (length, games), jnp.int32, "learner_update")
     for head in rows.actions:
         _array(head, (length, games, 10), jnp.int32, "native action")
     return length, games
+
+
+def _model_output_shapes(
+    outputs: PPOLearningOutputs, sizes: JoinedSizes | None, length: int, games: int
+) -> None:
+    """Check the model outputs a rollout's actors read against their method's sizes."""
+    expected = {
+        "model_output": None if sizes is None else sizes.actor_size,
+        "critic_output": sizes.critic_size
+        if sizes is not None and sizes.gated
+        else None,
+    }
+    for name, size in expected.items():
+        value = getattr(outputs, name)
+        if size is None:
+            if value is not None:
+                raise ValueError(f"This run's collection returns no {name}")
+        else:
+            if value is None:
+                raise ValueError(f"This run's collection must return {name}")
+            _array(value, (length, games, 5, size), jnp.float32, name)
+
+
+def _inexact_finite_checks(tree: Tree) -> list[Array]:
+    """Return one scalar on-device finite flag per inexact numerical leaf."""
+    return [
+        jnp.all(jnp.isfinite(value))
+        for value in jax.tree.leaves(tree)
+        if jnp.issubdtype(value.dtype, jnp.inexact)
+    ]
 
 
 def _finite(tree: Tree) -> Array:
@@ -359,43 +452,107 @@ def _finite(tree: Tree) -> Array:
     Integer, Boolean and key leaves need no finite check. No arrays are copied
     to the host; callers separately check their shapes and count/key contracts.
     """
-    checks = [
-        jnp.all(jnp.isfinite(value))
-        for value in jax.tree.leaves(tree)
-        if jnp.issubdtype(value.dtype, jnp.inexact)
-    ]
+    checks = _inexact_finite_checks(tree)
     return jnp.all(jnp.stack(checks)) if checks else jnp.bool_(True)
 
 
-def _valid_boundary(state: LearnerState) -> Array:
-    """Check finite leaves and possible averaging weights in one device result.
+def _all_inexact_finite(tree: Tree) -> bool:
+    """Return True when every floating-point leaf in tree is finite on the host.
 
+    Parameters
+    ----------
+    tree : PyTree
+        Learner boundary pytree, which may hold thousands of frozen opponent
+        and partner weight arrays.
+
+    Returns
+    -------
+    bool
+        True when every inexact array leaf contains only finite values.
+
+    Notes
+    -----
+    Evaluates per-leaf reductions eagerly followed by one batched host transfer
+    so save/restore boundary admission never compiles a monolithic
+    multi-thousand-node CUDA graph over frozen opponent and partner pools.
+    """
+    return all(bool(ok) for ok in jax.device_get(_inexact_finite_checks(tree)))
+
+
+def _saved_numbers_valid(state: Any) -> bool:  # noqa: ANN401 - three learners' states.
+    """Check every floating-point number a learner saves or restores, on the host.
+
+    Parameters
+    ----------
+    state : LearnerState, QMIXLearnerState or PQNLearnerState
+        Complete learner boundary, with its collection carry in ``state.carry``.
+
+    Returns
+    -------
+    bool
+        True when the frozen opponents' and partners' own variables hold no NaN and
+        every other floating-point leaf is finite.
+
+    Notes
+    -----
+    A frozen method may keep infinities in its variables on purpose: the scripted
+    teams' route tables store "no path" as an infinite walk. Training never changes
+    these variables.
+    """
+    frozen = ("pinned_opponent", "partner_values", "frozen_host_values")
+    rest = state._replace(carry=state.carry._replace(**dict.fromkeys(frozen, ())))
+    has_nan = [
+        jnp.any(jnp.isnan(value))
+        for value in jax.tree.leaves([getattr(state.carry, name) for name in frozen])
+        if jnp.issubdtype(value.dtype, jnp.inexact)
+    ]
+    return _all_inexact_finite(rest) and not any(jax.device_get(has_nan))
+
+
+def _saved_boundary_valid(state: LearnerState) -> bool:
+    """Check saved numbers and value-normalization invariants on the host.
+
+    Parameters
+    ----------
+    state : LearnerState
+        Complete PPO learner boundary to admit before saving or after loading.
+
+    Returns
+    -------
+    bool
+        True when _saved_numbers_valid accepts every number and any enabled
+        value-normalization statistics satisfy their nonnegativity and
+        zero-weight invariants.
+
+    Notes
+    -----
     Saved normalization statistics must have nonnegative mean-square and a
     weight between zero and one. Zero weight means no samples, so both sums
-    must also be zero. Shapes are checked separately before this compiled call.
+    must also be zero. Shapes are checked separately before this call.
     """
-    valid = _finite(state)
+    if not _saved_numbers_valid(state):
+        return False
     norm = state.value_norm
     if norm is not None:
-        valid &= (
-            (norm.running_mean_sq >= 0)
-            & (norm.debiasing_term >= 0)
-            & (norm.debiasing_term <= 1)
-            & (
-                (norm.debiasing_term > 0)
-                | ((norm.running_mean == 0) & (norm.running_mean_sq == 0))
-            )
+        mean, mean_sq, weight = jax.device_get(
+            (norm.running_mean, norm.running_mean_sq, norm.debiasing_term)
         )
-    return valid
+        m_val, ms_val, w_val = float(mean), float(mean_sq), float(weight)
+        if not (
+            ms_val >= 0.0
+            and 0.0 <= w_val <= 1.0
+            and (w_val > 0.0 or (m_val == 0.0 and ms_val == 0.0))
+        ):
+            return False
+    return True
 
 
-_saved_boundary_valid = cast(Callable[[LearnerState], Array], jax.jit(_valid_boundary))
-
-
-def _ppo_state(state: LearnerState) -> PPOTrainState:
-    """Borrow the single current actor tree for one temporary numerical update."""
+def _ppo_state(
+    state: LearnerState, ppo: PPOConfig = DEFAULT_PPO_CONFIG
+) -> PPOTrainState:
+    """Borrow the current actor/critic trees for one temporary PPO update."""
     return PPOTrainState(
-        state.carry.history.current_variables,
+        _host_variables(state.carry.history.current_variables, ppo.agent_model),
         state.critic_params,
         state.actor_opt_state,
         state.critic_opt_state,
@@ -404,17 +561,19 @@ def _ppo_state(state: LearnerState) -> PPOTrainState:
 
 
 @lru_cache(maxsize=16)
-def _ppo_spec(ppo: PPOConfig, method: str = "mappo") -> PPOTrainState:
-    """Trace the known initializer once per static config to obtain safe leaf specs.
-
-    This host helper executes no network initialization or optimizer step. The
-    cached tree contains only shapes/dtypes, not weights or experiment arrays.
-    The cache includes method, which defaults to recurrent MAPPO.
-    """
+def _ppo_spec(ppo: PPOConfig, method: str, training_state_schema: int) -> PPOTrainState:
+    """Trace the known initializer once per static config to obtain safe leaf specs."""
     return cast(
         PPOTrainState,
         jax.eval_shape(
-            partial(initialize_ppo, config=ppo, method=method), jax.random.key(0)
+            partial(
+                initialize_ppo,
+                config=ppo,
+                method=method,
+                training_state_schema=training_state_schema,
+                joined_sizes=joined_sizes(ppo.agent_model),
+            ),
+            jax.random.key(0),
         ),
     )
 
@@ -442,9 +601,10 @@ def init_learner(
     capture_interval_rounds: int = 0,
     opponent_population: Mapping[str, System | Policy | str] | None = None,
     opponent_selection: Mapping[str, float] | Sequence[str] | None = None,
-    learner_slots: tuple[int, ...] | None = None,
+    learner_slots: tuple[int, ...] | Mapping[tuple[int, ...], float] | None = None,
     partner_population: Mapping[str, System | Policy | str] | None = None,
     partner_selection: Mapping[str, float] | Sequence[str] | None = None,
+    task: TaskName = "tdm",
 ) -> tuple[TrainingCollection, LearnerState]:
     """Initialize one untrained PPO learner and its verified collection setup.
 
@@ -463,7 +623,8 @@ def init_learner(
         default's frame is "left".
         Counters and per-minibatch sample counts must fit int32 for the
         complete scheduled run.
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo"}, default="mappo"
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac"}, \
+default="mappo"
         Static actor/critic choice. IPPO uses only local critic inputs and omits
         physical-state collection. Feedforward methods keep empty actor/critic
         memory and require T*B, rather than B, divisible by groups*minibatches.
@@ -516,11 +677,16 @@ def init_learner(
         Forwarded to init_training_collection; None keeps the existing recipe.
         Open member resources around setup and training, as public train does.
 
-    learner_slots : tuple[int, ...] or None, default=None
-        Physical Team A slots trained by this learner. None owns all slots.
+    learner_slots : tuple[int, ...] or mapping or None, default=None
+        Physical Team A slots trained by this learner, or a mapping from slot
+        subsets to shares, drawn per game. None owns all slots.
     partner_population, partner_selection : mapping, sequence or None
         Frozen named partners and their future-game shares or repeating order.
         Forwarded to init_training_collection with learner_slots.
+    task : str, default="tdm"
+        The run's mode name, as TrainConfig.task holds it. A centralized
+        critic's input width follows its training-state schema (920 features
+        for "tdm", 973 for other modes), and the collection keeps the task.
 
     Returns
     -------
@@ -532,7 +698,9 @@ def init_learner(
     ------
     TypeError, ValueError
         Setup types, batch divisibility, counter capacity, verified content or
-        the existing collection/shaping input contracts are invalid.
+        the existing collection/shaping input contracts are invalid, or method is
+        "happo" with parameter_sharing "class" and one of the schedule's "system"
+        rosters repeats a class, whose second agent would never train.
 
     Notes
     -----
@@ -548,6 +716,7 @@ def init_learner(
         raise TypeError("Learner seed must be a Python integer")
     games = schedule.num_envs
     method = validate_ppo_method(method)
+    _check_happo_rosters(method, ppo, schedule.curriculum)
     validate_ppo_batch_size(games, ppo, method=method)
     updates = (
         int(schedule.arrays.total_rounds) + ppo.rollout_length - 1
@@ -559,8 +728,20 @@ def init_learner(
         raise ValueError("Learner optimizer or block sample counts exceed int32")
     root = jax.random.key(seed, impl="threefry2x32")
     initialized = initialize_ppo(
-        jax.random.fold_in(root, MODEL_INITIALIZATION_TAG), ppo, method=method
+        jax.random.fold_in(root, MODEL_INITIALIZATION_TAG),
+        ppo,
+        method=method,
+        training_state_schema=training_state_schema(task),
+        joined_sizes=joined_sizes(ppo.agent_model),
     )
+    if ppo.agent_model is not None and initial_actor is not None:
+        raise ValueError("An agent model cannot start from an initial actor's weights")
+    if (
+        ppo.hypermarl is not None
+        and ppo.hypermarl.enabled
+        and initial_actor is not None
+    ):
+        raise ValueError("HyperMARL cannot start from an initial actor's weights")
     if initial_actor is not None:
         from marl_battlegrounds.training.checkpoints import initial_actor_variables
 
@@ -569,16 +750,31 @@ def init_learner(
                 initial_actor, initialized.actor_params
             )
         )
-    actor = make_ppo_system(
-        initialized.actor_params,
-        method=method,
-        input_scale=ppo.input_scale,
-        spawn_frame=ppo.spawn_frame,
-        parameter_sharing=ppo.parameter_sharing,
-    )
+    actor_variables = initialized.actor_params
+    model_state: Tree = ()
+    if ppo.agent_model is None:
+        actor = make_ppo_system(
+            actor_variables,
+            method=method,
+            input_scale=ppo.input_scale,
+            spawn_frame=ppo.spawn_frame,
+            parameter_sharing=ppo.parameter_sharing,
+            messages=ppo.messages,
+            hypermarl=ppo.hypermarl,
+        )
+    else:
+        encoder, model_state = init_model(
+            jax.random.fold_in(root, AGENT_MODEL_INITIALIZATION_TAG),
+            make_agent_model(ppo.agent_model),
+            budget=schedule.arrays.total_rounds,
+        )
+        actor_variables = join_variables(actor_variables, encoder)
+        actor = make_model_ppo_system(
+            actor_variables, config=ppo, agent_model=ppo.agent_model, method=method
+        )
     collection, carry = init_training_collection(
         actor,
-        initialized.actor_params,
+        actor_variables,
         schedule=schedule,
         seed=seed,
         prepared=prepared,
@@ -602,7 +798,7 @@ def init_learner(
         learner_slots=learner_slots,
         partner_population=partner_population,
         partner_selection=partner_selection,
-        vectorize_opponent_lanes=ppo.parameter_sharing == "all",
+        task=task,
     )
     state = LearnerState(
         carry,
@@ -617,13 +813,22 @@ def init_learner(
         jnp.bool_(False),
         jnp.int32(LEARNER_ERROR_NONE),
         initialized.value_norm,
+        model_state._replace(
+            tail=init_tail(
+                make_agent_model(ppo.agent_model),
+                carry.observations,
+                (games, 5),
+            )
+        )
+        if ppo.agent_model is not None
+        else model_state,
     )
     _state_shapes(state, method=method)
     state = _place_training_state(state, sharding=state.carry.root_key.sharding)
     return collection, state
 
 
-def _local_critic_network_values(
+def _actor_view_critic_values(
     params: Tree,
     memory: Tree,
     observations: Observations,
@@ -633,30 +838,30 @@ def _local_critic_network_values(
     *,
     ppo: PPOConfig,
     method: str,
+    training_state: Array | None = None,
+    model_output: Array | None = None,
 ) -> tuple[Tree, Array]:
-    """Stream local critic values without expanding a complete actor rollout.
-
-    observations and action_mask contain compact (T,B) Team A decision rows;
-    episode_start/valid are bool (T,B). params holds only local critic weights
-    and memory is its independent float32 (B,5,128) carry, or () for ff_ippo.
-    method selects ippo or ff_ippo. ppo fixes the actor's
-    scale and world/left frame, also used by this local critic. Return final
-    carry and raw float32 (T,B,5) network predictions. Expand at most one time
-    row's (B,5,F) permitted inputs; skip all-invalid rows and preserve their
-    carry. No privileged physical features, actor carry or extra actor call
-    enters this pure scan. Array shape/information contracts are preconditions.
-    """
+    """Stream critic values that read each actor's own view, one time row at a time."""
     games = valid.shape[1]
+    active_hyper = (
+        ppo.hypermarl if (ppo.hypermarl is not None and ppo.hypermarl.enabled) else None
+    )
 
     def row(
-        carry: Tree, data: tuple[Observations, ActionMask, Array, Array]
+        carry: Tree,
+        data: tuple[Observations, ActionMask, Array, Array, Array | None, Array | None],
     ) -> tuple[Tree, Array]:
-        """Read a real decision row with independent local critic memory."""
-        compact, mask, starts, present = data
+        """Read a real decision row with independent critic memory."""
+        compact, mask, starts, present, physical, output = data
 
         def apply(_: None) -> tuple[Tree, Array]:
             """Expand only this row's permitted inputs and apply its saved frame."""
             actors = jax.vmap(build_team_actor_input, in_axes=(0, None))(compact, 0)
+            class_ids = (
+                _actor_groups(actors, "class")[None]
+                if active_hyper is not None
+                else None
+            )
             if ppo.spawn_frame != "world":
                 actors, _frame_mask = mirror_team_view(
                     actors,
@@ -665,20 +870,30 @@ def _local_critic_network_values(
                     obstacle_partners=team_obstacle_partners(actors),
                 )
             features = encode_actor_inputs(actors)
+            critic, own = (features, None) if physical is None else (physical, features)
             live = jnp.broadcast_to(present[:, None], (games, 5))
             if is_recurrent_method(method):
                 resets = jnp.broadcast_to(starts[:, None], (games, 5))
                 after, values = cast(
                     tuple[Array, Array],
-                    RecurrentValueNet(input_scale=ppo.input_scale).apply(
-                        params, carry, features[None], resets[None], live[None]
+                    RecurrentValueNet(
+                        input_scale=ppo.input_scale, hypermarl=active_hyper
+                    ).apply(
+                        params,
+                        carry,
+                        critic[None],
+                        resets[None],
+                        live[None],
+                        None if own is None else own[None],
+                        _model_blocks(None if output is None else output[None]),
+                        class_ids=class_ids,
                     ),
                 )
                 return after, jnp.where(live, values[0], 0.0)
             values = cast(
                 Array,
                 FeedForwardValueNet(input_scale=ppo.input_scale).apply(
-                    params, features
+                    params, critic, own, _model_blocks(output)
                 ),
             )
             return (), jnp.where(live, values, 0.0)
@@ -689,26 +904,104 @@ def _local_critic_network_values(
             lambda _: (carry, jnp.zeros((games, 5), jnp.float32)),
         )
 
-    return jax.lax.scan(row, memory, (observations, action_mask, episode_start, valid))
+    return jax.lax.scan(
+        row,
+        memory,
+        (
+            observations,
+            action_mask,
+            episode_start,
+            valid,
+            training_state,
+            model_output,
+        ),
+    )
 
 
 def _feedforward_physical_values(
-    params: Tree, features: Array, valid: Array, *, input_scale: float
+    params: Tree,
+    features: Array,
+    valid: Array,
+    *,
+    input_scale: float,
+    model_output: Array | None = None,
 ) -> tuple[tuple[()], Array]:
-    """Value each physical game row once and share its value across five actors.
-
-    params is a feedforward MAPPO critic tree; features is float32 (T,B,920),
-    valid is bool (T,B) and input_scale is the saved positive multiplier.
-    Return empty memory and float32 (T,B,5) raw network predictions, zero on
-    invalid rows. This has no recurrent calculation or hidden state. Sharing
-    the result avoids five identical network applications to the same game.
-    Shapes and finite inputs are preconditions; this pure call supports jit.
-    """
+    """Value each physical game row, once a game or once per actor with a model."""
     values = cast(
-        Array, FeedForwardValueNet(input_scale=input_scale).apply(params, features)
+        Array,
+        FeedForwardValueNet(input_scale=input_scale).apply(
+            params, features, joined=_model_blocks(model_output)
+        ),
     )
-    values = jnp.where(valid, values, 0.0)
-    return (), jnp.broadcast_to(values[..., None], (*values.shape, 5))
+    if model_output is None:
+        values = jnp.broadcast_to(values[..., None], (*values.shape, 5))
+    return (), jnp.where(valid[..., None], values, 0.0)
+
+
+def _first_critic_memory(
+    state: LearnerState, rollout: TrainingRollout, method: str
+) -> Tree:
+    """Return critic memory before a rollout (zeroed where the first row starts)."""
+    if not is_recurrent_method(method):
+        return ()
+    rows = rollout.transitions
+    reset = (rows.valid[0] & rows.episode_start[0])[:, None, None]
+    return jnp.where(reset, 0.0, state.critic_memory)
+
+
+def _team_class_ids(observations: Observations) -> Array:
+    """Extract int32 ``(..., 5)`` Team A class indices ``0..4`` from observations."""
+    raw = observations.observation.self_features[..., :5, AGENT_FEATURE_CLASS_ID]
+    return jnp.clip(raw.astype(jnp.int32) - 1, 0, 4)
+
+
+def _sequence_values(
+    state: LearnerState,
+    rollout: TrainingRollout,
+    ppo: PPOConfig,
+    method: str,
+    outputs: Array | None,
+) -> tuple[Tree, Array]:
+    """Value a rollout's steps with the critic held in ``state``."""
+    rows = rollout.transitions
+    memory = _first_critic_memory(state, rollout, method)
+    active_hyper = (
+        ppo.hypermarl if (ppo.hypermarl is not None and ppo.hypermarl.enabled) else None
+    )
+    if uses_local_critic(method) or ppo.agent_specific_state:
+        return _actor_view_critic_values(
+            state.critic_params,
+            memory,
+            rows.observations,
+            rows.action_mask,
+            rows.episode_start,
+            rows.valid,
+            ppo=ppo,
+            method=method,
+            training_state=rows.training_state,
+            model_output=outputs,
+        )
+    if is_recurrent_method(method):
+        return _critic_network_values(
+            state.critic_params,
+            cast(Array, memory),
+            cast(Array, rows.training_state),
+            rows.episode_start,
+            rows.valid,
+            input_scale=ppo.input_scale,
+            joined=_model_blocks(outputs),
+            hypermarl=active_hyper,
+            class_ids=_team_class_ids(rows.observations)
+            if active_hyper is not None
+            else None,
+        )
+    return _feedforward_physical_values(
+        state.critic_params,
+        cast(Array, rows.training_state),
+        rows.valid,
+        input_scale=ppo.input_scale,
+        model_output=outputs,
+    )
 
 
 def build_ppo_batch(
@@ -717,6 +1010,7 @@ def build_ppo_batch(
     *,
     ppo: PPOConfig = DEFAULT_PPO_CONFIG,
     method: str = "mappo",
+    final_output: Array | None = None,
 ) -> tuple[PPOBatch, Tree]:
     """Pair same-call behavior with fixed pre-update critic values and memory.
 
@@ -731,10 +1025,20 @@ def build_ppo_batch(
         same-epoch fields must obey the existing collector contract.
     ppo : PPOConfig, default=DEFAULT_PPO_CONFIG
         Original learner settings. The critic uses its fixed input scale for
-        both sequence values and the final bootstrap value.
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo"}, default="mappo"
+        both sequence values and the final bootstrap value. With
+        critic_use_uncontrolled, partners' active rows keep their rewards and
+        bootstrap values for the critic.
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac"}, \
+default="mappo"
         Static initialized method. IPPO reconstructs only permitted local inputs,
-        using the actor's saved frame and the critic's independent memory.
+        using the actor's saved frame and the critic's independent memory. A
+        centralized-critic method with ppo.agent_specific_state reconstructs
+        the same inputs and gives each critic row its own beside the physical
+        view.
+    final_output : Array or None, default=None
+        Optional float32 (B,5,D) detached agent-model encoder output at the
+        post-rollout bootstrap boundary when ``ppo.agent_model`` is active.
+        None when no agent model is configured.
 
     Returns
     -------
@@ -745,6 +1049,8 @@ def build_ppo_batch(
         First-row start lanes have zero temporary initial actor/critic memory;
         continuing/dead lanes preserve it. Old values and final values use the
         same supplied critic. Padding values and terminal bootstraps are zero.
+        A current-action oracle rollout's stored handed rows pass through
+        unchanged as the batch's handed field, None otherwise.
 
     Raises
     ------
@@ -761,57 +1067,42 @@ def build_ppo_batch(
     _check_value_norm(state.value_norm, ppo.value_normalization)
     rows = rollout.transitions
     physical = rows.training_state
+    # Rows whose rewards and bootstrap values train the critic: the learner's
+    # own, or every active teammate's with ppo.critic_use_uncontrolled.
     owned = (
         rows.active
-        if rows.learner_active is None
+        if rows.learner_active is None or ppo.critic_use_uncontrolled
         else rows.active & rows.learner_active
     )
     final_owned = (
         rollout.final_active
-        if rollout.final_learner_active is None
+        if rollout.final_learner_active is None or ppo.critic_use_uncontrolled
         else rollout.final_active & rollout.final_learner_active
     )
     reset = (rows.valid[0] & rows.episode_start[0])[:, None, None]
     actor_memory = (
-        jnp.where(reset, 0.0, rollout.initial_memory)
+        jnp.where(reset, 0.0, _host_memory(rollout.initial_memory))
         if is_recurrent_method(method)
         else ()
     )
-    critic_memory = (
-        jnp.where(reset, 0.0, state.critic_memory)
-        if is_recurrent_method(method)
-        else ()
+    critic_memory = _first_critic_memory(state, rollout, method)
+
+    # Critics that read each actor's own view (IPPO's local critic, or an
+    # agent-specific MAPPO critic) stream it one time row at a time.
+    actor_view = uses_local_critic(method) or ppo.agent_specific_state
+    active_hyper = (
+        ppo.hypermarl if (ppo.hypermarl is not None and ppo.hypermarl.enabled) else None
     )
+    model_outputs = rows.learning_outputs.model_output
+    if (model_outputs is None) != (final_output is None):
+        raise ValueError("An agent model's rollout and final outputs go together")
+    outputs = rows.learning_outputs.critic_output
+    if outputs is None:
+        outputs = model_outputs
 
     def values(_: None) -> tuple[Tree, Array, Array]:
         """Read the sequence and value its successor without retaining that carry."""
-        if uses_local_critic(method):
-            memory, old = _local_critic_network_values(
-                state.critic_params,
-                critic_memory,
-                rows.observations,
-                rows.action_mask,
-                rows.episode_start,
-                rows.valid,
-                ppo=ppo,
-                method=method,
-            )
-        elif is_recurrent_method(method):
-            memory, old = _critic_network_values(
-                state.critic_params,
-                cast(Array, critic_memory),
-                cast(Array, physical),
-                rows.episode_start,
-                rows.valid,
-                input_scale=ppo.input_scale,
-            )
-        else:
-            memory, old = _feedforward_physical_values(
-                state.critic_params,
-                cast(Array, physical),
-                rows.valid,
-                input_scale=ppo.input_scale,
-            )
+        memory, old = _sequence_values(state, rollout, ppo, method, outputs)
         continues = ~rollout.final_ended
 
         def bootstrap(_: None) -> Array:
@@ -821,8 +1112,9 @@ def build_ppo_batch(
                 """Wrap the true successor as one compact time row."""
                 return value[None]
 
-            if uses_local_critic(method):
-                _unused_memory, final = _local_critic_network_values(
+            last_output = None if final_output is None else final_output[None]
+            if actor_view:
+                _unused_memory, final = _actor_view_critic_values(
                     state.critic_params,
                     memory,
                     jax.tree.map(time_axis, rollout.final_observations),
@@ -831,6 +1123,10 @@ def build_ppo_batch(
                     continues[None],
                     ppo=ppo,
                     method=method,
+                    training_state=jax.tree.map(
+                        time_axis, rollout.final_training_state
+                    ),
+                    model_output=last_output,
                 )
             elif is_recurrent_method(method):
                 _unused_memory, final = _critic_network_values(
@@ -840,6 +1136,13 @@ def build_ppo_batch(
                     jnp.zeros((1, games), jnp.bool_),
                     continues[None],
                     input_scale=ppo.input_scale,
+                    joined=_model_blocks(last_output),
+                    hypermarl=active_hyper,
+                    class_ids=_team_class_ids(
+                        jax.tree.map(time_axis, rollout.final_observations)
+                    )
+                    if active_hyper is not None
+                    else None,
                 )
             else:
                 _unused_memory, final = _feedforward_physical_values(
@@ -847,6 +1150,7 @@ def build_ppo_batch(
                     cast(Array, rollout.final_training_state)[None],
                     continues[None],
                     input_scale=ppo.input_scale,
+                    model_output=last_output,
                 )
             return jnp.where(continues[:, None] & final_owned, final[0], 0.0)
 
@@ -903,8 +1207,14 @@ def build_ppo_batch(
         critic_memory,
         old_normalized_values,
         rows.learner_active,
+        rows.learning_outputs.sender_mask,
+        handed=rows.handed,
+        model_output=model_outputs,
+        critic_output=rows.learning_outputs.critic_output,
     )
-    return _owned_ppo_batch(batch), memory
+    return _owned_ppo_batch(
+        batch, critic_use_uncontrolled=ppo.critic_use_uncontrolled
+    ), memory
 
 
 def _absent_result(state: LearnerState, ppo: PPOConfig) -> UpdateResult:
@@ -919,6 +1229,10 @@ def _absent_result(state: LearnerState, ppo: PPOConfig) -> UpdateResult:
             floats,
             counts,
             counts,
+            floats,
+            floats,
+            floats,
+            floats,
             floats,
             floats,
             floats,
@@ -960,7 +1274,17 @@ def _absent_result(state: LearnerState, ppo: PPOConfig) -> UpdateResult:
             jnp.zeros(state.carry.progress.opponent_steps.shape[0], jnp.int32),
             jnp.zeros(state.carry.progress.opponent_steps.shape[0], jnp.int32),
         ),
+        _absent_model_metrics(ppo),
     )
+
+
+def _absent_model_metrics(ppo: PPOConfig) -> dict[str, Array]:
+    """Return zero-filled agent-model metrics matching update shapes."""
+    if ppo.agent_model is not None:
+        model = make_agent_model(ppo.agent_model)
+        steps = (model.epochs(ppo.epochs), model.minibatches(ppo.minibatches))
+        return dict.fromkeys(model_metric_names(model), jnp.zeros(steps, jnp.float32))
+    return {}
 
 
 def _reject(
@@ -972,6 +1296,17 @@ def _reject(
         failure_reason=jnp.where(state.failed, state.failure_reason, reason),
     )
     return failed, _absent_result(failed, ppo)
+
+
+def _same_memory(first: Tree, second: Tree) -> Array:
+    """Return whether two memory pytrees hold equal values in every leaf."""
+
+    def same(a: Array, b: Array) -> Array:
+        return jnp.all(a == b)
+
+    return jax.tree.reduce(
+        jnp.logical_and, jax.tree.map(same, first, second), jnp.bool_(True)
+    )
 
 
 def _boundary_valid(
@@ -997,7 +1332,7 @@ def _boundary_valid(
         & jnp.all(
             jnp.where(rows.valid, rows.learner_update == state.completed_updates, True)
         )
-        & jnp.all(rollout.initial_memory == learner_memory(prior))
+        & _same_memory(rollout.initial_memory, learner_memory(prior))
         & jnp.all(rollout.final_ended == collected.state.done.done)
     )
 
@@ -1032,6 +1367,52 @@ def _behavior_valid(rollout: TrainingRollout) -> Array:
     )
 
 
+def team_actions_legal(rollout: TrainingRollout) -> Array:
+    """Check that every real Team A action the learner chose is a legal choice.
+
+    Parameters
+    ----------
+    rollout : TrainingRollout
+        One collected chunk of C rows and B games. Its transitions hold both teams'
+        submitted actions, (C, B, 10), and Team A's masks, (C, B, 5, ...).
+
+    Returns
+    -------
+    Array
+        One bool, shape (). With fixed teammates (learner_active is not None) only
+        the learner's own active slots count, because a teammate's choice trains
+        nothing. Without them all five slots do. Padding rows, where valid is False,
+        never count; a game that restarts inside the chunk goes on counting.
+
+    Raises
+    ------
+    TypeError, ValueError
+        The action or mask arrays do not have the shapes above or are not integer
+        actions and boolean masks.
+
+    Notes
+    -----
+    QMIX, PQN-VDN and PQN-IQL use it; PPO also checks its saved choices. Pure JAX.
+    """
+    rows = rollout.transitions
+    native = ActorAction(*(head[..., :5] for head in rows.actions))
+    indices = encode_actions(native)
+    # Each head by itself: a head out of range can still encode to a legal index.
+    in_range = jnp.ones(indices.shape, jnp.bool_)
+    sizes = (NUM_MOVE_ACTIONS, NUM_TARGET_ACTIONS, NUM_ULTIMATE_ACTIONS)
+    for head, size in zip(native, sizes, strict=True):
+        in_range &= (head >= 0) & (head < size)
+    legal = jnp.take_along_axis(
+        categorical_action_mask(rows.action_mask),
+        jnp.clip(indices, 0, NUM_ACTIONS - 1)[..., None],
+        axis=-1,
+    )[..., 0]
+    checked = rows.valid[..., None]
+    if rows.learner_active is not None:
+        checked = checked & rows.active & rows.learner_active
+    return jnp.all(jnp.where(checked, in_range & legal, True))
+
+
 def _source_rows(carry: TrainingCarry) -> int:
     """Read the fixed source-bank row count without transferring its arrays."""
     assert carry.tracking.source_configs is not None
@@ -1045,6 +1426,7 @@ def _summary(
     *,
     ppo_epochs: int | None = None,
     source_rows: int = 0,
+    critic_use_uncontrolled: bool = False,
 ) -> UpdateSummary:
     """Reduce only real transition rows to compact unrepeated learning-log facts.
 
@@ -1052,8 +1434,10 @@ def _summary(
     every nonempty PQN-VDN block (initial chunks and rejections included).
     PPO supplies its epoch count and bank size to count the exact masks used by
     update_ppo: valid owned active rows for values, also alive for policy loss.
-    Every accepted epoch visits every eligible row once. Other callers omit both
-    arguments and incur no grouped PPO reduction or output arrays.
+    PPO also passes its critic_use_uncontrolled setting, which counts every
+    valid active row for values, as update_ppo does. Every accepted epoch
+    visits every eligible row once. Other callers omit these arguments and
+    incur no grouped PPO reduction or output arrays.
     """
     rows = rollout.transitions
     owned = (
@@ -1062,6 +1446,7 @@ def _summary(
         else rows.active & rows.learner_active
     )
     active = rows.valid[..., None] & owned
+    scored = rows.valid[..., None] & rows.active if critic_use_uncontrolled else active
     completed = rows.valid & rows.ended
     stages = jnp.where(completed, rows.episode_stage, 0).reshape(-1)
 
@@ -1127,9 +1512,9 @@ def _summary(
         else jnp.sum(jnp.where(active, rows.custom_rewards, 0.0)),
         member_sum(jnp.where(completed, rows.episode_length, 0)),
         used_counts(active & rows.alive, rows.source_index, source_rows),
-        used_counts(active, rows.source_index, source_rows),
+        used_counts(scored, rows.source_index, source_rows),
         used_counts(active & rows.alive, member_ids, opponent_rows),
-        used_counts(active, member_ids, opponent_rows),
+        used_counts(scored, member_ids, opponent_rows),
     )
 
 
@@ -1159,7 +1544,8 @@ def update_learner(
     ppo : PPOConfig, default=DEFAULT_PPO_CONFIG
         Same static settings used at initialization. Capture these in the jit
         wrapper; changing ordinary state/data values does not make them static.
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo"}, default="mappo"
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac"}, \
+default="mappo"
         Same static method used at initialization. Keep it in the compiled
         wrapper; it is not stored as a dynamic learner-state leaf.
 
@@ -1193,6 +1579,12 @@ def update_learner(
     length, games = _rollout_shapes(state, rollout, method=method)
     if length != ppo.rollout_length:
         raise ValueError("PPO needs T=rollout_length")
+    _model_output_shapes(
+        cast(PPOLearningOutputs, rollout.transitions.learning_outputs),
+        joined_sizes(ppo.agent_model),
+        length,
+        games,
+    )
     validate_ppo_batch_size(games, ppo, method=method)
     if collected.state.episode_id.shape != (games,):
         raise ValueError("Collected boundary must retain the learner batch")
@@ -1208,7 +1600,26 @@ def update_learner(
 
     def nonempty(_: None) -> tuple[LearnerState, UpdateResult]:
         """Build fixed old-value data and conditionally accept the update."""
-        batch, memory = build_ppo_batch(state, rollout, ppo=ppo, method=method)
+        batch, memory = build_ppo_batch(
+            state,
+            rollout,
+            ppo=ppo,
+            method=method,
+            final_output=None
+            if ppo.agent_model is None
+            else final_model_output(
+                state.carry.history.current_variables,
+                learner_memory(collected).model,
+                rollout,
+                ppo,
+                ppo.agent_model,
+                method,
+                jax.random.fold_in(
+                    jax.random.fold_in(state.shuffle_root, AGENT_MODEL_BOOTSTRAP_TAG),
+                    state.completed_updates + jnp.int32(1),
+                ),
+            ),
+        )
         batch_reason = jnp.where(
             ~_finite((batch, memory)),
             LEARNER_ERROR_NONFINITE_BATCH,
@@ -1221,18 +1632,43 @@ def update_learner(
             """Apply the existing PPO once; publish only a finite complete candidate."""
             index = state.completed_updates + jnp.int32(1)
             updated, metrics = update_ppo(
-                _ppo_state(state),
+                _ppo_state(state, ppo),
                 batch,
                 jax.random.fold_in(state.shuffle_root, index),
                 ppo,
                 method=method,
             )
+            actor_variables, model_state = updated.actor_params, state.model_state
+            model_metrics: dict[str, Array] = {}
+            model_values: Tree = ()
+            if ppo.agent_model is not None:
+                encoder, model_state, model_metrics = update_model(
+                    make_agent_model(ppo.agent_model),
+                    split_variables(state.carry.history.current_variables)[1],
+                    state.model_state,
+                    model_batch(rollout),
+                    jax.random.fold_in(
+                        jax.random.fold_in(state.shuffle_root, AGENT_MODEL_SHUFFLE_TAG),
+                        index,
+                    ),
+                    ppo,
+                    progress=jnp.minimum(
+                        jnp.float32(collected.progress.rounds)
+                        / jnp.float32(state.model_state.budget),
+                        1.0,
+                    ),
+                    values=lambda joined: _sequence_values(
+                        state, rollout, ppo, method, joined
+                    )[1],
+                )
+                actor_variables = join_variables(actor_variables, encoder)
+                model_values = (encoder, model_state)
 
             def publish(_: None) -> tuple[LearnerState, UpdateResult]:
                 """Publish actor variables without changing either team's memory."""
                 history, event = refresh_opponents(
                     collected.history,
-                    updated.actor_params,
+                    actor_variables,
                     completed_rounds=collected.progress.rounds,
                     update_index=index,
                     schedule=collected.schedule,
@@ -1248,6 +1684,7 @@ def update_learner(
                     jnp.bool_(False),
                     jnp.int32(LEARNER_ERROR_NONE),
                     updated.value_norm,
+                    model_state,
                 )
                 result = UpdateResult(
                     jnp.bool_(True),
@@ -1261,7 +1698,9 @@ def update_learner(
                         collected.history.capture_capacity,
                         ppo_epochs=ppo.epochs,
                         source_rows=_source_rows(collected),
+                        critic_use_uncontrolled=ppo.critic_use_uncontrolled,
                     ),
+                    model_metrics,
                 )
                 return _cond(
                     history.error,
@@ -1270,7 +1709,7 @@ def update_learner(
                 )
 
             return _cond(
-                _finite((updated, metrics)),
+                _finite((updated, metrics, model_values, model_metrics)),
                 publish,
                 lambda _: _reject(
                     state, jnp.int32(LEARNER_ERROR_NONFINITE_UPDATE), ppo
@@ -1316,9 +1755,11 @@ def validate_learner(
         Fully restored numerical boundary, including initialization at update 0.
     ppo : PPOConfig, default=DEFAULT_PPO_CONFIG
         Original static learner settings; optimizer/network shapes must agree.
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo"}, default="mappo"
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac"}, \
+default="mappo"
         Original static method; memory, critic payload and model shapes must
-        match. Never infer it from actor shapes, which MAPPO and IPPO share.
+        match. Never infer it from actor shapes, which MAPPO and IPPO share. A
+        centralized critic's input width follows collection.training_state_schema.
     recheck_installed_content : bool, default=True
         Python bool. True reruns installed-content preflight, as restore requires.
         Checkpoint saves use False to reuse the immutable descriptor verified
@@ -1369,8 +1810,23 @@ def validate_learner(
         jax.random.key_data(state.shuffle_root), jax.random.key_data(expected_key)
     ):
         raise ValueError("Learner shuffle key does not match the run root")
-    numerical = _ppo_state(state)
-    spec = _ppo_spec(ppo, method)
+    numerical: Tree = _ppo_state(state, ppo)
+    spec: Tree = _ppo_spec(ppo, method, collection.training_state_schema)
+    if ppo.agent_model is not None:
+        encoder = split_variables(history.current_variables)[1]
+        numerical = (numerical, (encoder, state.model_state))
+        encoder_spec, model_state = model_spec(ppo.agent_model)
+        tail = jax.eval_shape(
+            partial(
+                init_tail,
+                make_agent_model(ppo.agent_model),
+                memory_shape=(games, 5),
+            ),
+            state.carry.observations,
+        )
+        spec = (spec, (encoder_spec, model_state._replace(tail=tail)))
+    elif state.model_state != ():
+        raise ValueError("Learner holds model_state that its PPO settings lack")
     if jax.tree.structure(numerical) != jax.tree.structure(spec):
         raise ValueError("Learner network or optimizer structure is incompatible")
     for actual, expected in zip(
@@ -1378,8 +1834,8 @@ def validate_learner(
     ):
         _array(actual, expected.shape, expected.dtype, "Learner network/optimizer leaf")
     # Save/restore admission checks the whole numerical boundary, including
-    # frozen opponents and game/observation state, in one device reduction.
-    if not bool(_saved_boundary_valid(state)):
+    # frozen opponents and game/observation state, via eager per-leaf reductions.
+    if not _saved_boundary_valid(state):
         raise ValueError(
             "Learner contains nonfinite values or invalid normalization statistics"
         )

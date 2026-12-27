@@ -121,8 +121,15 @@ def build_tournament_schedule(
     if isinstance(policies, str) or not all(map(valid_policy_name, policies)):
         raise ValueError("Policies must have nonempty string identities")
     names = tuple(sorted(policies))
-    if len(names) < 2 or len(set(names)) != len(names):
+    if len(names) < 2:
         raise ValueError("A tournament needs at least two distinct policies")
+    shared = sorted({name for name in names if names.count(name) > 1})
+    if shared:
+        raise ValueError(
+            f"Two entrants have the same name: {shared[0]!r}. Name them yourself: "
+            'pass {"run 1": "path/to/one", "run 2": "path/to/two"} instead of a list, '
+            "in Python or as the entrants of a field file"
+        )
     if any(
         isinstance(map_id, bool)
         or not isinstance(map_id, Integral)
@@ -139,7 +146,10 @@ def build_tournament_schedule(
         or episodes_per_pair <= 0
         or episodes_per_pair % (2 * len(map_ids))
     ):
-        raise ValueError("episodes_per_pair must be divisible by twice the map count")
+        raise ValueError(
+            "games_per_opponent must be a positive multiple of twice the map count, "
+            f"{2 * len(map_ids)} here; got {episodes_per_pair}"
+        )
     match_count = len(names) * (len(names) - 1) // 2 * episodes_per_pair
     if match_count > 2**31 - 1:
         raise ValueError("Tournament episode IDs exceed the positive int32 domain")

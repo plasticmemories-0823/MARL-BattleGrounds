@@ -21,7 +21,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from graphlib import CycleError, TopologicalSorter
@@ -42,6 +42,30 @@ if TYPE_CHECKING:
 
 _BUFFER_BYTES = 1024 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+# The source files every environment manifest lists, and the three sets a
+# manifest may hold. Core's objective rules arrived with Capture the Flag and its
+# two movement solver files with the solver kernel, so manifests recorded earlier
+# lack them; any other set is refused.
+_ENVIRONMENT_SOURCE_PATHS = frozenset(
+    {
+        "core/__init__.py",
+        "core/axis_mappings.py",
+        "core/combat.py",
+        "core/config.py",
+        "core/env.py",
+        "core/geometry.py",
+        "core/types.py",
+        "tasks.py",
+    }
+)
+_SOURCE_PATH_SETS = frozenset(
+    {
+        _ENVIRONMENT_SOURCE_PATHS,
+        _ENVIRONMENT_SOURCE_PATHS | {"core/objectives.py"},
+        _ENVIRONMENT_SOURCE_PATHS
+        | {"core/_lane_solver.py", "core/_solver_kernel.py", "core/objectives.py"},
+    }
+)
 _PAYLOAD_ROLES = frozenset({"model", "outcomes_priority", "full_report", "replay"})
 _METADATA_ROLES = frozenset(
     {
@@ -123,8 +147,12 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _make_cache_directory(path: Path) -> None:
-    """Create missing cache parents and durably publish each new directory entry."""
+def _make_cache_directory(path: Path, cache_dir: Path) -> None:
+    """Create path's missing folders and durably publish each new directory entry.
+
+    path is cache_dir or a folder inside it. A folder above cache_dir that this
+    user may not list is not synchronized. Every other error is raised.
+    """
     missing: list[Path] = []
     current = path
     while not current.exists():
@@ -132,7 +160,11 @@ def _make_cache_directory(path: Path) -> None:
         current = current.parent
     for directory in reversed(missing):
         directory.mkdir(exist_ok=True)
-        _sync_directory(directory.parent)
+        try:
+            _sync_directory(directory.parent)
+        except PermissionError:
+            if directory.parent.is_relative_to(cache_dir):
+                raise
 
 
 def _asset_descriptor(
@@ -494,6 +526,7 @@ def _download_asset(
 
     Returns downloaded bytes. Hash/length errors leave no complete cache entry.
     Uses bounded reads and only HTTP(S); no archives, code imports or retries.
+    A folder above the cache that this user may not list is not synchronized.
     approval, when supplied by the CLI, limits each transfer to its inspected
     digest, size and URL before creating files and again before the request.
     """
@@ -504,7 +537,7 @@ def _download_asset(
     if approval is not None:
         approval.check(descriptor, claim=True)
     directory = verifier.cache_dir / "sha256"
-    _make_cache_directory(directory)
+    _make_cache_directory(directory, verifier.cache_dir)
     if not directory.resolve().is_relative_to(verifier.cache_dir):
         raise ValueError("Tournament cache directory escapes its declared root")
     destination = directory / descriptor["sha256"]
@@ -527,7 +560,9 @@ def _download_asset(
         size,
     )
     _sync_directory(verifier.cache_dir)
-    _sync_directory(verifier.cache_dir.parent)
+    # The cache may sit in a shared folder that this user may not list.
+    with suppress(PermissionError):
+        _sync_directory(verifier.cache_dir.parent)
     return size
 
 
@@ -1062,7 +1097,11 @@ def duplicate_controller_id(
     controller descriptors are compared by ``controller_content_identity`` by the
     resolver. No factory, initializer or action callback runs here.
     """
-    from marl_battlegrounds.evaluation.policy_execution import Policy, System, policy
+    from marl_battlegrounds.evaluation.policy_execution import (
+        Policy,
+        System,
+        builtin_controller_apply,
+    )
 
     def known_policy(value: Mapping[str, Any]) -> dict[str, Any] | None:
         """Keep only complete built-in behavior facts and numerical ownership."""
@@ -1093,7 +1132,7 @@ def duplicate_controller_id(
             expected = registrations[participant["entrant_id"]]
             if (
                 descriptor["kind"] == "builtin"
-                and method.apply is policy(descriptor["name"]).apply
+                and method.apply is builtin_controller_apply(descriptor["name"])
                 and expected.get("kind") == "policy"
                 and all(
                     actual.get(field) is not None
@@ -1204,7 +1243,8 @@ def load_tournament_controller(
     """Load and freeze one declared competitor, then verify its actual evidence.
 
     Builtins use the existing registry. Factories take no arguments. Version-2
-    references use the shared built-in/factory/actor-folder/model loader. Bundle
+    references use the shared built-in/factory/actor-folder/model loader, then take
+    the name the field gave them, if any; the other evidence is checked as usual. Bundle
     loaders receive a read-only asset-ID-to-path mapping. Factories are trusted
     installed code and may have their own effects; exceptions propagate without
     retries. Construction stays on the calling thread. Researchers own provider
@@ -1213,12 +1253,16 @@ def load_tournament_controller(
     address), which load_method fetches into Hugging Face's standard cache when
     it is not cached yet.
     """
+    from marl_battlegrounds.evaluation.policy_execution import (
+        without_deprecated_policy_warnings,
+    )
     from marl_battlegrounds.evaluation.system_evaluation import freeze_evaluation_method
 
     controller = participant["controller"]
     kind = controller["kind"]
     if kind == "builtin":
-        method = freeze_evaluation_method(controller["name"])
+        with without_deprecated_policy_warnings():
+            method = freeze_evaluation_method(controller["name"])
     elif kind == "factory":
         method = freeze_evaluation_method(
             cast("System | Policy", _installed_callable(controller["factory"])())
@@ -1228,7 +1272,9 @@ def load_tournament_controller(
             raise ValueError("Reference controllers need descriptor version 2")
         from marl_battlegrounds._method_loading import load_method
 
-        method = freeze_evaluation_method(load_method(controller["reference"]))
+        with without_deprecated_policy_warnings():
+            method = load_method(controller["reference"])
+        method = freeze_evaluation_method(method, controller.get("name"))
     elif kind == "bundle":
         paths = verifier.require(controller["asset_ids"])
         method = freeze_evaluation_method(
@@ -1321,10 +1367,14 @@ def verify_tournament_environment(
 
     config is the resolved tournament descriptor. The shared verifier checks its
     source manifest and inference lock assets. Both need supported format-1
-    structures, exact ordered paths, hashes and versions. When execution is True,
-    the current installed Core/task bytes, Python and declared distributions must
-    match. False validates recorded evidence without requiring a simulation
-    runtime: complete reuse reads games produced by that recorded environment.
+    structures, exact ordered paths, hashes and versions. The manifest lists
+    Core's seven files and tasks.py, plus core/objectives.py when the recorded
+    install had it (manifests from before Capture the Flag do not), plus
+    core/_lane_solver.py and core/_solver_kernel.py when it had both. When
+    execution is True, the current installed Core/task bytes, Python and
+    declared distributions must match. False validates recorded evidence
+    without requiring a simulation runtime: complete reuse reads games produced
+    by that recorded environment.
 
     Missing/changed assets or incompatible evidence raise ValueError. This never
     imports JAX, queries devices, executes a factory or alters a run. Unknown
@@ -1369,16 +1419,7 @@ def verify_tournament_environment(
         ):
             raise ValueError("Environment source path leaves Core/task ownership")
         paths.append(path)
-    if paths != sorted(set(paths)) or set(paths) != {
-        "core/__init__.py",
-        "core/axis_mappings.py",
-        "core/combat.py",
-        "core/config.py",
-        "core/env.py",
-        "core/geometry.py",
-        "core/types.py",
-        "tasks.py",
-    }:
+    if paths != sorted(set(paths)) or frozenset(paths) not in _SOURCE_PATH_SETS:
         raise ValueError(
             "Environment source paths must be complete, unique and ordered"
         )

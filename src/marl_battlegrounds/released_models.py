@@ -286,7 +286,7 @@ def _local_path_findings(name: str, data: bytes) -> list[str]:
     list of str
         One plain-English finding per distinct item, in first-seen order, such
         as ``"a folder on this computer: /home/sam/runs/opponent"`` or
-        ``"a GPU id: GPU-6b11a0c4-..."``. Empty when the file is clean. A
+        ``"a GPU id: GPU-00000000-..."``. Empty when the file is clean. A
         finding names what was found, so only show it to that computer's owner.
 
     Notes
@@ -708,8 +708,14 @@ def _hub_file(repo: str, filename: str, commit: str, *, reference: str) -> Path:
             f"`{_prefetch_hint(reference)}` on a machine with network access first"
         ) from error
     except errors.EntryNotFoundError as error:
+        advice = (
+            ". Only repositories of portable model files load by name; the "
+            "repository's card shows how to load any other"
+            if filename == "steps.csv"
+            else ""
+        )
         raise ValueError(
-            f"{reference!r}: {repo} has no file {filename} at commit {commit}"
+            f"{reference!r}: {repo} has no file {filename} at commit {commit}{advice}"
         ) from error
     except errors.RevisionNotFoundError as error:
         raise ValueError(f"{reference!r}: {repo} has no commit {commit}") from error

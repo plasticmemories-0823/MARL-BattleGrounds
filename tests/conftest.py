@@ -9,18 +9,30 @@ next test comes from another file, or none follows, first clear the finished
 file's own functools caches and JAX's compiled programs; tests in one file keep
 sharing theirs. Objects that exist after collection are frozen once, so each
 garbage collection skips the imported modules and collected items. This never
-imports JAX and changes no test or assertion.
+imports JAX and changes no test or assertion. It also turns JAX's persistent
+compile cache off for the test process and every process it starts, unless
+JAX_ENABLE_COMPILATION_CACHE is already set: package commands and study workers
+otherwise turn on a shared per-user cache, and a test must neither write into
+the user's cache nor reuse programs another run compiled. Tests that declare a
+cache folder still turn it on for their own workers. It also clears inherited
+HTTP(S) proxy variables before every test so offline loopback tests never route
+through an external proxy. It lets the tests and every process they start play the two
+game modes that are not released yet; test_unreleased_modes.py turns that off again.
 """
 
 from __future__ import annotations
 
 import ctypes
 import gc
+import os
 import sys
 from collections.abc import Callable, Generator
 from types import ModuleType
 
 import pytest
+
+os.environ.setdefault("JAX_ENABLE_COMPILATION_CACHE", "false")
+os.environ.setdefault("_MARL_BGS_TEST_UNRELEASED_MODES", "1")
 
 
 def _find_malloc_trim() -> Callable[[int], int] | None:
@@ -68,3 +80,16 @@ def pytest_runtest_protocol(
     if _MALLOC_TRIM is not None:
         _MALLOC_TRIM(0)
     return result
+
+
+@pytest.fixture(autouse=True)
+def clear_inherited_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ):
+        monkeypatch.delenv(name, raising=False)

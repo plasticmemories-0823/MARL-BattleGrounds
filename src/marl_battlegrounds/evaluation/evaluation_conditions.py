@@ -2,7 +2,8 @@
 
 The evaluator uses these host helpers for new schedules and saved-first resume.
 Saved-first options (option, and red_zone_depth_option for the Red Zone depth),
-exact configurations, source banks, pair claims and capture selections have one
+exact configurations, source banks, map evidence (map_layout), pair claims and
+capture selections have one
 owner here, and so does the refusal to resume a pass saved before the Red Zone
 rule (refuse_pass_saved_before_red_zone). No helper runs a method, advances a
 game, opens a writer or changes a saved file. Numerical execution remains in the
@@ -26,22 +27,28 @@ import jax.numpy as jnp
 import numpy as np
 
 from marl_battlegrounds._config_checks import run_config_check
-from marl_battlegrounds.core.config import validate_env_config
+from marl_battlegrounds._task_settings import DEFAULT_RED_ZONE_DEPTHS, TaskName
+from marl_battlegrounds.core.config import (
+    neutral_objective_fields,
+    validate_env_config,
+)
 from marl_battlegrounds.core.types import EnvConfig, ResolvedAgentProfile
 from marl_battlegrounds.evaluation.run_writer import (
+    _config_bytes_key,
+    _ConfigBytesKey,
+    _remember_verification,
     configuration_content_identity,
     configuration_identity,
 )
 from marl_battlegrounds.tasks import (
-    CANONICAL_TDM_EVALUATION_MAP_IDS,
-    DEFAULT_TDM_RED_ZONE_DEPTH,
     AgentClassName,
     canonical_tournament_rosters,
-    list_tdm_maps,
+    maps_for_task,
     spawn_locations_for_source,
 )
 
 if TYPE_CHECKING:
+    from marl_battlegrounds.evaluation._recording.map_identity import MapLayout
     from marl_battlegrounds.evaluation.evaluate import EpisodeSpec
     from marl_battlegrounds.evaluation.run_writer import RunWriter
 
@@ -136,7 +143,10 @@ def option(
 
 
 def red_zone_depth_option(
-    value: float | Omitted, saved: Mapping[str, object] | None
+    value: float | Omitted,
+    saved: Mapping[str, object] | None,
+    *,
+    task: TaskName = "tdm",
 ) -> float:
     """Resolve the red_zone_depth option of evaluate or run_tournament.
 
@@ -149,11 +159,15 @@ def red_zone_depth_option(
     saved : Mapping[str, object] or None
         The selected saved pass's scientific options (they hold
         "red_zone_depth" when saved with the rule), or None for a new pass.
+    task : TaskName, default="tdm"
+        The pass's task. Capture the Flag has no Red Zone, so under ``"ctf"``
+        a supplied value must be exactly 0.0 and the default is 0.0.
 
     Returns
     -------
     float
-        Omitted: DEFAULT_TDM_RED_ZONE_DEPTH (5.0) for a new pass, the saved
+        Omitted: the task's default (DEFAULT_RED_ZONE_DEPTHS: 5.0 in TDM, 0.0
+        in CTF) for a new pass, the saved
         depth on resume, or 0.0 when saved has no "red_zone_depth" (a
         completed tournament run saved before the Red Zone rule; evaluate
         refuses to resume such a pass before it gets here). Supplied: the
@@ -170,7 +184,9 @@ def red_zone_depth_option(
         A supplied value has a different float32 value from the saved depth
         (0.0 when saved has no "red_zone_depth"): "red_zone_depth differs
         from the saved evaluation conditions". The float32 bytes are
-        compared, so -0.0 differs from a saved 0.0.
+        compared, so -0.0 differs from a saved 0.0. Under ``"ctf"``, a
+        supplied value other than exactly 0.0 (-0.0 included): "red_zone_depth
+        is a Team Deathmatch rule; ctf takes only 0.0".
 
     Notes
     -----
@@ -183,6 +199,10 @@ def red_zone_depth_option(
             raise TypeError(
                 f"red_zone_depth must be a Python float, not {type(value).__name__}"
             )
+        if task == "ctf" and not same_float32(value, 0.0):
+            raise ValueError(
+                "red_zone_depth is a Team Deathmatch rule; ctf takes only 0.0"
+            )
         if saved is not None:
             recorded = saved.get("red_zone_depth", 0.0)
             if type(recorded) is float:
@@ -194,7 +214,9 @@ def red_zone_depth_option(
                 value = recorded
     return cast(
         float,
-        option(value, saved, "red_zone_depth", DEFAULT_TDM_RED_ZONE_DEPTH, missing=0.0),
+        option(
+            value, saved, "red_zone_depth", DEFAULT_RED_ZONE_DEPTHS[task], missing=0.0
+        ),
     )
 
 
@@ -279,12 +301,14 @@ def restore_config(content: Mapping[str, Any], *, validate: bool = True) -> EnvC
     ----------
     content : Mapping[str, Any]
         Saved configuration content in the existing configuration-identity
-        JSON layout. Its key set must equal EnvConfig's fields exactly (13
-        keys), or equal them minus team_deathmatch_red_zone_depth (12 keys).
-        The 12-key form is content saved before the Red Zone rule; it is
-        restored at depth 0.0, its original one-point scoring. Its
-        agent_profile must be a mapping with exactly ResolvedAgentProfile's
-        fields.
+        JSON layout. Its key set must be one of three: every EnvConfig field;
+        every field except the Capture the Flag and King of the Hills settings
+        (13 keys), the content of a Team Deathmatch or neutral config, whose
+        objective settings are restored neutral (neutral_objective_fields); or
+        those 13 minus team_deathmatch_red_zone_depth (12 keys), content saved
+        before the Red Zone rule, also restored at depth 0.0, its original
+        one-point scoring. Its agent_profile must be a mapping with exactly
+        ResolvedAgentProfile's fields.
     validate : bool, default=True
         True also checks physical validity with validate_env_config.
         Source-only evidence may use False when its unused banks need not be
@@ -298,7 +322,8 @@ def restore_config(content: Mapping[str, Any], *, validate: bool = True) -> EnvC
         config dtypes: active_mask is bool; team_ids, class_ids,
         out_of_combat_delay_steps and team_respawn_wave_period_step_count are
         int32; the other roster arrays, obstacles and team_spawn_pad_positions
-        are float32. Scalar rules stay Python values. content is not changed.
+        are float32; each objective array takes its neutral value's dtype.
+        Scalar rules stay Python values. content is not changed.
 
     Raises
     ------
@@ -321,9 +346,12 @@ def restore_config(content: Mapping[str, Any], *, validate: bool = True) -> EnvC
     content against its recorded identity; to do that too, use
     restore_recorded_config.
     """
+    objective = neutral_objective_fields(EnvConfig)
     fields = set(EnvConfig._fields)
-    if set(content) == fields - {_RED_ZONE_DEPTH_FIELD}:
+    if set(content) == fields - objective.keys() - {_RED_ZONE_DEPTH_FIELD}:
         content = {**content, _RED_ZONE_DEPTH_FIELD: 0.0}
+    if set(content) == fields - objective.keys():
+        content = {**content, **objective}
     elif set(content) != fields:
         raise ValueError("saved configuration fields do not match EnvConfig")
     profile = content["agent_profile"]
@@ -352,6 +380,9 @@ def restore_config(content: Mapping[str, Any], *, validate: bool = True) -> EnvC
     data["team_respawn_wave_period_step_count"] = jnp.asarray(
         data["team_respawn_wave_period_step_count"], dtype=jnp.int32
     )
+    for name, neutral_value in objective.items():
+        if isinstance(neutral_value, jax.Array):
+            data[name] = jnp.asarray(data[name], dtype=neutral_value.dtype)
     config = EnvConfig(**data)
     if validate:
         run_config_check(validate_env_config, config)
@@ -404,8 +435,7 @@ def restore_recorded_config(
     Parameters
     ----------
     content : Mapping[str, Any]
-        Saved configuration content: current (13 keys) or recorded before the
-        Red Zone rule (12 keys).
+        Saved configuration content in any key set restore_config accepts.
     identifier : str
         The SHA-256 identity recorded beside the content.
     validate : bool, default=True
@@ -473,12 +503,17 @@ def capture_ids(
     return tuple(i for i in episode_ids if i in selected)
 
 
-def default_maps(phase: str) -> tuple[int, ...]:
-    """Select new-pass maps only for the two supported automatic phase labels."""
-    if phase == "validation":
-        return tuple(row.map_id for row in list_tdm_maps() if row.split == "validation")
-    if phase == "evaluation":
-        return CANONICAL_TDM_EVALUATION_MAP_IDS
+def default_maps(phase: str, task: TaskName = "tdm") -> tuple[int, ...]:
+    """Select a new pass's automatic maps from the task's own listing.
+
+    phase "validation" returns the listing's validation maps and "evaluation"
+    its test maps, in ID order: 42-46 and 47-51 in both "tdm" and "ctf"
+    today (TDM's test maps are CANONICAL_TDM_EVALUATION_MAP_IDS). Any other
+    phase raises ValueError, naming it; task must be a task name. Host-only.
+    """
+    split = {"validation": "validation", "evaluation": "test"}.get(phase)
+    if split is not None:
+        return tuple(row.map_id for row in maps_for_task(task) if row.split == split)
     raise ValueError(
         'Automatic maps require phase="validation" or phase="evaluation". '
         f"Supply maps explicitly for custom phase {phase!r}."
@@ -490,6 +525,72 @@ def roster_default(
 ) -> tuple[AgentClassName, ...]:
     """Return supplied ordered classes or this team's canonical setup roster."""
     return tuple(value) if value is not None else canonical_tournament_rosters()[team]
+
+
+def map_layout(config: EnvConfig, pads: object) -> MapLayout:
+    """Read a config's mode and map geometry for map evidence.
+
+    Parameters
+    ----------
+    config : EnvConfig
+        One scalar config; its task_mode, map_width, map_height and obstacles
+        are read.
+    pads : array-like
+        The (2, N, 2) spawn banks to record, Team A first, in world units:
+        the config's own, or for an exchanged game its source's.
+
+    Returns
+    -------
+    MapLayout
+        The mode as an int and the geometry as Python floats of their float32
+        values, which is how recorded geometry is compared
+        (map_identity.registered_map_metadata). The mode picks the map registry:
+        a Capture the Flag config gets Capture the Flag's map names.
+
+    Notes
+    -----
+    Host-only; reads device values once. No rule is read.
+    """
+    from marl_battlegrounds.evaluation._recording.map_identity import MapLayout
+
+    return MapLayout(
+        int(config.task_mode),
+        float(config.map_width),
+        float(config.map_height),
+        tuple(
+            tuple(float(x) for x in row)
+            for row in np.asarray(config.obstacles, np.float32)
+        ),
+        tuple(
+            tuple(tuple(float(x) for x in pad) for pad in bank)
+            for bank in np.asarray(pads, np.float32)
+        ),
+    )
+
+
+# The spawn choice spawn_locations_for_source found for two matching configs, by
+# their exact content. A tournament asks about the same few maps in every matchup.
+# Only matches are kept, and only the last few hundred (_remember_verification).
+_SPAWN_CHOICES: dict[tuple[_ConfigBytesKey, _ConfigBytesKey, bool], int] = {}
+
+
+def _spawn_choice(resolved: EnvConfig, source: EnvConfig) -> int:
+    """Return which spawn order of source gives resolved, or refuse the pair.
+
+    0 is the source's order, 1 the exchanged one and -1 a source whose exchange
+    changes nothing. Raise ValueError when resolved matches neither order. Host-only.
+    """
+    first, second = _config_bytes_key(resolved), _config_bytes_key(source)
+    x64 = bool(cast(Any, jax.config).jax_enable_x64)
+    pair = None if first is None or second is None else (first, second, x64)
+    if pair is not None and pair in _SPAWN_CHOICES:
+        return _SPAWN_CHOICES[pair]
+    matched, selected = jax.device_get(spawn_locations_for_source(resolved, source))
+    if not bool(matched):
+        raise ValueError("resolved configuration differs from its declared source")
+    if pair is not None:
+        _remember_verification(_SPAWN_CHOICES, pair, int(selected))
+    return int(selected)
 
 
 def prepare_schedule(
@@ -553,15 +654,16 @@ def prepare_schedule(
     A comparison needs two exact games and explicit equal seeds. Only
     unambiguous source-bank pairs without authored starts earn verified credit
     ("verified_spawn_pair"); other comparisons are "custom". Map evidence
-    compares map geometry only; the V2 resolved config records any Red Zone
-    depth, so every depth passes that check. Host-only: each distinct live
-    config is hashed once, and source checks read device values to the host.
+    checks the config's own mode's registry and map geometry (map_layout), so
+    every rule and Red Zone depth passes that check. Host-only: each distinct
+    live config is hashed once. Source checks read device values to the host, and
+    a match is remembered by the exact content of both configs.
     """
     records: dict[str, dict[str, object]] = {}
     cached: dict[int, str] = {}
     comparisons: dict[str, list[int]] = {}
     declarations: dict[int, dict[str, object]] = {}
-    relationships: dict[tuple[int, int], tuple[bool, int]] = {}
+    relationships: dict[tuple[int, int], int] = {}
     map_keys: dict[tuple[int, str], list[dict[str, Any]]] = {}
 
     def remember(config: EnvConfig) -> str:
@@ -581,16 +683,9 @@ def prepare_schedule(
             source_id = remember(spec.source_config)
             pair = (id(spec.env_config), id(spec.source_config))
             if pair not in relationships:
-                matched, selected = jax.device_get(
-                    spawn_locations_for_source(spec.env_config, spec.source_config)
-                )
-                relationships[pair] = bool(matched), int(selected)
-            matches, choice = relationships[pair]
-            if not bool(matches):
-                raise ValueError(
-                    "resolved configuration differs from its declared source"
-                )
-            reported = int(choice) if int(choice) >= 0 else None
+                relationships[pair] = _spawn_choice(spec.env_config, spec.source_config)
+            choice = relationships[pair]
+            reported = choice if choice >= 0 else None
         if spec.spawn_locations is not None:
             if (
                 isinstance(spec.spawn_locations, bool)
@@ -648,27 +743,17 @@ def prepare_schedule(
                 _snapshot_map_metadata,
                 registered_map_metadata,
             )
-            from marl_battlegrounds.evaluation.catalog import (
-                build_resolved_env_config_v2,
-            )
 
-            # V2 records any Red Zone depth; only the map geometry is compared.
-            actual = build_resolved_env_config_v2(spec.env_config)
-            source_pads = (
+            # An exchanged game's map is its source's: the same obstacles and
+            # the source's own pad order.
+            source_geometry = map_layout(
+                spec.env_config,
                 spec.env_config.team_spawn_pad_positions
                 if spec.source_config is None
-                else spec.source_config.team_spawn_pad_positions
-            )
-            source_geometry = actual.model_copy(
-                update={
-                    "team_spawn_pad_positions": tuple(
-                        tuple(tuple(float(x) for x in pad) for pad in bank)
-                        for bank in np.asarray(source_pads)
-                    )
-                }
+                else spec.source_config.team_spawn_pad_positions,
             )
             map_rows = (
-                registered_map_metadata(spec.map_id, source_geometry)  # pyright: ignore[reportArgumentType]
+                registered_map_metadata(spec.map_id, source_geometry)
                 if registered_maps is None or spec.map_id not in registered_maps
                 else _snapshot_map_metadata(
                     spec.map_id, source_geometry, registered_maps[spec.map_id]
@@ -761,13 +846,12 @@ def prepare_source_choices(
     Notes
     -----
     This host setup helper changes only the caller's temporary dictionaries
-    and opens no files. Map evidence uses the V2 resolved config, which records
-    any Red Zone depth.
+    and opens no files. Map evidence checks the config's own mode's registry
+    and map geometry (map_layout), so any Red Zone depth passes that check.
     """
     from marl_battlegrounds.evaluation._recording.map_identity import (
         registered_map_metadata,
     )
-    from marl_battlegrounds.evaluation.catalog import build_resolved_env_config_v2
 
     evidence = {
         (row["map_id"], row["source_config_id"]): row.get("map_metadata", [])
@@ -790,7 +874,10 @@ def prepare_source_choices(
                     row.model_dump(mode="json")
                     for row in registered_map_metadata(
                         source.map_id,
-                        build_resolved_env_config_v2(source.env_config),  # pyright: ignore[reportArgumentType]
+                        map_layout(
+                            source.env_config,
+                            source.env_config.team_spawn_pad_positions,
+                        ),
                     )
                 ]
             )

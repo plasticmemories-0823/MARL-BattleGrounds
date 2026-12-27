@@ -3,13 +3,16 @@
 reset creates an ordinary pad-based start. step accepts actions using the
 paired current mask, resolves simultaneous effects and movement phases, then
 returns the successor state with matching decision inputs and transition facts.
+observe builds the same observation and action mask from any current state.
 initialize_scenario_state is the separate host-validated authored-start path.
 
 Core owns action acceptance, observations, health/status/death/respawn rules,
 task rewards and event facts. Geometry and combat catalogs remain shared
-authorities in their own modules. Policies, native environment batching,
-episode scheduling, logging, metrics collection and persistence live outside
-this module. Numerical entry points do not auto-reset terminal states."""
+authorities in their own modules, and the objective rules (Capture the Flag's
+flags, King of the Hills' hills) live in core/objectives.py, which step calls.
+Policies, native environment batching, episode scheduling, logging, metrics
+collection and persistence live outside this module. Numerical entry points do
+not auto-reset terminal states."""
 
 from typing import NamedTuple, cast
 
@@ -79,13 +82,26 @@ from marl_battlegrounds.core.geometry import (
     project_charge_endpoints_with_geometry,
     project_movement_with_geometry,
 )
+from marl_battlegrounds.core.objectives import (
+    CaptureTheFlagFlagUpdate,
+    KingOfTheHillsHillUpdate,
+    update_capture_the_flag_flags,
+    update_king_of_the_hills_hills,
+)
 from marl_battlegrounds.core.types import (
     AGENT_FEATURE_IS_ENEMY,
+    CONTEXT_FEATURE_ACTIVE_OBJECTIVE_COUNT,
     CONTEXT_FEATURE_ALLY_TEAM_SIZE,
+    CONTEXT_FEATURE_CTF_ALLY_SCORE,
+    CONTEXT_FEATURE_CTF_ENEMY_SCORE,
+    CONTEXT_FEATURE_CTF_SCORE_THRESHOLD,
     CONTEXT_FEATURE_CURRENT_TIMESTEP,
     CONTEXT_FEATURE_ENEMY_TEAM_SIZE,
     CONTEXT_FEATURE_IS_CTF,
     CONTEXT_FEATURE_IS_TDM,
+    CONTEXT_FEATURE_KOTH_ALLY_SCORE,
+    CONTEXT_FEATURE_KOTH_ENEMY_SCORE,
+    CONTEXT_FEATURE_KOTH_SCORE_THRESHOLD,
     CONTEXT_FEATURE_MAP_HEIGHT,
     CONTEXT_FEATURE_TDM_ALLY_SCORE,
     CONTEXT_FEATURE_TDM_ENEMY_SCORE,
@@ -96,6 +112,7 @@ from marl_battlegrounds.core.types import (
     MAGE_CLASS_ID,
     MAX_AGENT_SLOTS,
     MAX_AGENTS_PER_TEAM,
+    MAX_HILL_SLOTS,
     MAX_OBJECTIVE_SLOTS,
     MAX_OBSTACLE_SLOTS,
     MOVE_STAY,
@@ -108,7 +125,22 @@ from marl_battlegrounds.core.types import (
     NUM_TASKS,
     NUM_TEAMS,
     NUM_ULTIMATE_ACTIONS,
+    OBJECTIVE_FEATURE_EMPTY_HILL_STEPS_UNTIL_OWNERSHIP_LOST,
+    OBJECTIVE_FEATURE_HILL_IS_CONTESTED,
+    OBJECTIVE_FEATURE_INTERACTION_DISTANCE,
+    OBJECTIVE_FEATURE_IS_ACTIVE,
+    OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ALLY_TEAM,
+    OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ENEMY_TEAM,
+    OBJECTIVE_FEATURE_STEPS_UNTIL_DROPPED_FLAG_AUTO_RETURNS,
+    OBJECTIVE_FEATURE_UNIT_ROW_0_IS_FLAG_CARRIER,
+    OBJECTIVE_FEATURE_UNIT_ROW_4_IS_FLAG_CARRIER,
     OBJECTIVE_FEATURES,
+    OBJECTIVE_SLOT_ALLY_FLAG,
+    OBJECTIVE_SLOT_ALLY_FLAG_HOME,
+    OBJECTIVE_SLOT_ENEMY_FLAG,
+    OBJECTIVE_SLOT_ENEMY_FLAG_HOME,
+    OBJECTIVE_SLOT_FAR_SIDE_HILL,
+    OBJECTIVE_SLOT_SPAWN_SIDE_HILL,
     OBSTACLE_FEATURES,
     PRIEST_CLASS_ID,
     REWARD_FOR_LOSING,
@@ -137,12 +169,14 @@ from marl_battlegrounds.core.types import (
     ActionAcceptanceFacts,
     ActionMask,
     AuraTransitionFacts,
+    CaptureTheFlagTransitionFacts,
     CombatTransitionFacts,
     DeathTransitionFacts,
     DoneFlags,
     EnvConfig,
     EnvState,
     Info,
+    KingOfTheHillsTransitionFacts,
     Observation,
     PhysicalTransitionFacts,
     PreviousTimestepActionObservation,
@@ -730,8 +764,12 @@ def _build_context_features(state: EnvState, config: EnvConfig) -> Array:
     CONTEXT_FEATURE_* columns. Scores and sizes use own team before opponent;
     map coordinates are not reflected. Column 19 is the configured Team
     Deathmatch Red Zone depth, the same for every configured row (0 when the
-    rule is off or the task is neutral). Reserved task/objective fields are
-    zero, as are unused observer rows. Configured dead observers retain context.
+    rule is off or outside Team Deathmatch). The objective count (column 9) and
+    the King of the Hills and Capture the Flag scores and thresholds (12-15,
+    17 and 18) are 0 here; the observation's mode branch fills its own mode's
+    (_handle_koth_task_mode_features, _handle_ctf_task_mode_features). Unused
+    observer rows are zero.
+    Configured dead observers retain context.
     """
 
     team_a_ally_team_size = jnp.sum(
@@ -1283,6 +1321,529 @@ def _build_spawn_lifecycle_observation(
     )
 
 
+def _handle_neutral_task_mode_features(
+    state: EnvState,
+    config: EnvConfig,
+    context_features: Array,
+    ally_visibility_mask: Array,
+    enemy_visibility_mask: Array,
+) -> tuple[Array, Array]:
+    """Return no objective rows and the context unchanged, for modes without objectives.
+
+    The neutral and Team Deathmatch entries of the observation's mode branch.
+    The operands match _handle_koth_task_mode_features and
+    _handle_ctf_task_mode_features, the other branches of that switch; only
+    context_features is read.
+
+    Parameters
+    ----------
+    state, config : EnvState, EnvConfig
+        Unused; present so every branch takes the same operands.
+    context_features : Array
+        Float32 (10, 20), from _build_context_features; returned unchanged.
+    ally_visibility_mask, enemy_visibility_mask : Array
+        Bool (10, 5) each; unused.
+
+    Returns
+    -------
+    tuple[Array, Array]
+        Float32 zeros (10, 8, 12) for objective_features, then
+        context_features as given.
+    """
+    del state, config, ally_visibility_mask, enemy_visibility_mask
+    objective_features = jnp.zeros(
+        shape=(MAX_AGENT_SLOTS, MAX_OBJECTIVE_SLOTS, OBJECTIVE_FEATURES),
+        dtype=jnp.float32,
+    )
+
+    return objective_features, context_features
+
+
+def _handle_koth_task_mode_features(
+    state: EnvState,
+    config: EnvConfig,
+    context_features: Array,
+    ally_visibility_mask: Array,
+    enemy_visibility_mask: Array,
+) -> tuple[Array, Array]:
+    """Build King of the Hills' hill rows 4-6 and its four context columns.
+
+    Every value is from the observer's side. Row 4 is the observer's own
+    spawn-side hill, row 5 the center hill and row 6 the far-side hill: a team
+    whose spawn bank is on the left (axis_mappings.spawn_bank_on_right False)
+    sees hill slots 0, 1 and 2 in rows 4, 5 and 6, and a team on the right
+    sees them in rows 6, 5 and 4. The side comes from the spawn pads, never
+    from x. Coordinates stay in the world frame. Rows 0-3 and 7 stay zero.
+
+    Parameters
+    ----------
+    state : EnvState
+        The snapshot being observed: each hill slot's owner (0 nobody, 1 Team
+        A, 2 Team B), contested flag and ticks left, (3,) each, and the King
+        of the Hills scores, [Team A's, Team B's].
+    config : EnvConfig
+        Hill centers and radii (radius 0 marks an unused slot), the points per
+        tick, the sweep bonus, the score threshold, the spawn pads, the map
+        width and the configured slots (agent_profile.active_mask).
+    context_features : Array
+        Float32 (10, 20) from _build_context_features. Columns 9, 12, 13 and
+        17 are written here; the rest pass through.
+    ally_visibility_mask, enemy_visibility_mask : Array
+        Bool (10, 5) each. Unused: hills are public. They keep the operands
+        the same as the other branches of the observation's mode switch.
+
+    Returns
+    -------
+    tuple[Array, Array]
+        objective_features, float32 (10, 8, 12), then context_features,
+        float32 (10, 20).
+
+    Notes
+    -----
+    - Rows 4-6, features 0-9: active 1, x, y, the radius; owned by your team
+      (4) and by the enemy team (5), the owner even while the hill is empty
+      or contested; contested (6); the points per tick (7); the sweep bonus
+      (8), 0 unless all three hill slots are used; ticks left before an empty
+      owned hill turns neutral (9). Features 10-11 stay zero. An unused hill
+      slot's row is all zero.
+    - Context: column 9 = the number of used hill slots, 12 and 13 = your and
+      their score, 17 = the score threshold.
+    - Unused observers (active_mask False) get all-zero rows and context. A
+      dead observer keeps both, because hills and scores are public.
+    """
+    del ally_visibility_mask, enemy_visibility_mask
+
+    objective_features = jnp.zeros(
+        shape=(MAX_AGENT_SLOTS, MAX_OBJECTIVE_SLOTS, OBJECTIVE_FEATURES),
+        dtype=jnp.float32,
+    )
+
+    hill_is_active_by_hill = config.king_of_the_hills_hill_radii > 0
+    spawn_bank_on_right_by_team = spawn_bank_on_right(
+        config.team_spawn_pad_positions, config.map_width
+    )
+
+    # Features 0-3 (active, x, y, radius), one row per hill slot from left to
+    # right: the order a left-side team sees. A right-side team sees it flipped.
+    features_0_to_3_with_left_spawn_bank = jnp.concatenate(
+        (
+            hill_is_active_by_hill[:, None],  # (3, 1)
+            config.king_of_the_hills_hill_positions,  # (3, 2)
+            config.king_of_the_hills_hill_radii[:, None],  # (3, 1)
+        ),
+        axis=-1,
+    )
+
+    features_0_to_3_with_right_spawn_bank = features_0_to_3_with_left_spawn_bank[::-1]
+
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,  # Row 4 is this team's own spawn-side hill.
+        OBJECTIVE_SLOT_SPAWN_SIDE_HILL : OBJECTIVE_SLOT_FAR_SIDE_HILL + 1,
+        OBJECTIVE_FEATURE_IS_ACTIVE : OBJECTIVE_FEATURE_INTERACTION_DISTANCE + 1,
+    ].set(
+        jnp.where(
+            spawn_bank_on_right_by_team[TEAM_A_ID - 1],
+            features_0_to_3_with_right_spawn_bank,
+            features_0_to_3_with_left_spawn_bank,
+        )
+    )
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,  # Row 4 is this team's own spawn-side hill.
+        OBJECTIVE_SLOT_SPAWN_SIDE_HILL : OBJECTIVE_SLOT_FAR_SIDE_HILL + 1,
+        OBJECTIVE_FEATURE_IS_ACTIVE : OBJECTIVE_FEATURE_INTERACTION_DISTANCE + 1,
+    ].set(
+        jnp.where(
+            spawn_bank_on_right_by_team[TEAM_B_ID - 1],
+            features_0_to_3_with_right_spawn_bank,
+            features_0_to_3_with_left_spawn_bank,
+        )
+    )
+
+    # Features 4-5 (owned by your team, by the enemy team), from Team A's seat.
+    features_4_to_5_team_a_view_with_left_spawn_bank = jnp.concatenate(
+        (
+            state.king_of_the_hills_hill_owners[:, None] == TEAM_A_ID,  # (3, 1)
+            state.king_of_the_hills_hill_owners[:, None] == TEAM_B_ID,  # (3, 1)
+        ),
+        axis=-1,
+    )
+    features_4_to_5_team_a_view_with_right_spawn_bank = (
+        features_4_to_5_team_a_view_with_left_spawn_bank[::-1]
+    )
+
+    # From Team B's seat the two columns swap: Team A's own hill is its enemy's.
+    features_4_to_5_team_b_view_with_left_spawn_bank = (
+        features_4_to_5_team_a_view_with_left_spawn_bank[:, ::-1]
+    )
+    features_4_to_5_team_b_view_with_right_spawn_bank = (
+        features_4_to_5_team_b_view_with_left_spawn_bank[::-1]
+    )
+
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,
+        OBJECTIVE_SLOT_SPAWN_SIDE_HILL : OBJECTIVE_SLOT_FAR_SIDE_HILL + 1,
+        OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ALLY_TEAM : OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ENEMY_TEAM  # noqa: E501
+        + 1,
+    ].set(
+        jnp.where(
+            spawn_bank_on_right_by_team[TEAM_A_ID - 1],
+            features_4_to_5_team_a_view_with_right_spawn_bank,
+            features_4_to_5_team_a_view_with_left_spawn_bank,
+        )
+    )
+
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,
+        OBJECTIVE_SLOT_SPAWN_SIDE_HILL : OBJECTIVE_SLOT_FAR_SIDE_HILL + 1,
+        OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ALLY_TEAM : OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ENEMY_TEAM  # noqa: E501
+        + 1,
+    ].set(
+        jnp.where(
+            spawn_bank_on_right_by_team[TEAM_B_ID - 1],
+            features_4_to_5_team_b_view_with_right_spawn_bank,
+            features_4_to_5_team_b_view_with_left_spawn_bank,
+        )
+    )
+
+    # Feature 8, the sweep bonus: 0 on every row unless all three slots are used.
+    three_hill_sweep_bonus_points_per_step = jnp.where(
+        jnp.all(hill_is_active_by_hill),
+        jnp.full(
+            shape=(MAX_HILL_SLOTS, 1),
+            fill_value=config.king_of_the_hills_three_hill_sweep_bonus_points_per_step,
+        ),
+        0,
+    )
+
+    features_6_to_9_with_left_spawn_bank = jnp.concatenate(
+        (
+            state.king_of_the_hills_hill_is_contested[:, None],  # (3, 1)
+            jnp.full((MAX_HILL_SLOTS, 1), config.king_of_the_hills_hill_points_per_step)
+            * hill_is_active_by_hill[
+                :, None
+            ],  # Inactive hills do not provide points per step
+            three_hill_sweep_bonus_points_per_step,  # (3, 1)
+            state.king_of_the_hills_empty_hill_ownership_countdowns[:, None],  # (3, 1)
+        ),
+        axis=-1,
+    )
+    features_6_to_9_with_right_spawn_bank = features_6_to_9_with_left_spawn_bank[::-1]
+
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,
+        OBJECTIVE_SLOT_SPAWN_SIDE_HILL : OBJECTIVE_SLOT_FAR_SIDE_HILL + 1,
+        OBJECTIVE_FEATURE_HILL_IS_CONTESTED : OBJECTIVE_FEATURE_EMPTY_HILL_STEPS_UNTIL_OWNERSHIP_LOST  # noqa: E501
+        + 1,
+    ].set(
+        jnp.where(
+            spawn_bank_on_right_by_team[TEAM_A_ID - 1],
+            features_6_to_9_with_right_spawn_bank,
+            features_6_to_9_with_left_spawn_bank,
+        )
+    )
+
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,
+        OBJECTIVE_SLOT_SPAWN_SIDE_HILL : OBJECTIVE_SLOT_FAR_SIDE_HILL + 1,
+        OBJECTIVE_FEATURE_HILL_IS_CONTESTED : OBJECTIVE_FEATURE_EMPTY_HILL_STEPS_UNTIL_OWNERSHIP_LOST  # noqa: E501
+        + 1,
+    ].set(
+        jnp.where(
+            spawn_bank_on_right_by_team[TEAM_B_ID - 1],
+            features_6_to_9_with_right_spawn_bank,
+            features_6_to_9_with_left_spawn_bank,
+        )
+    )
+
+    # Context: the number of used hill slots, the scores (yours first) and the
+    # score threshold.
+    context_features = context_features.at[
+        :, CONTEXT_FEATURE_ACTIVE_OBJECTIVE_COUNT
+    ].set(jnp.sum(hill_is_active_by_hill))
+
+    scores_by_team = state.king_of_the_hills_scores
+    context_features = context_features.at[
+        TEAM_A_START:TEAM_A_END,
+        CONTEXT_FEATURE_KOTH_ALLY_SCORE : CONTEXT_FEATURE_KOTH_ENEMY_SCORE + 1,
+    ].set(scores_by_team)
+
+    context_features = context_features.at[
+        TEAM_B_START:TEAM_B_END,
+        CONTEXT_FEATURE_KOTH_ALLY_SCORE : CONTEXT_FEATURE_KOTH_ENEMY_SCORE + 1,
+    ].set(scores_by_team[::-1])
+
+    context_features = context_features.at[:, CONTEXT_FEATURE_KOTH_SCORE_THRESHOLD].set(
+        config.king_of_the_hills_score_threshold
+    )
+
+    # Unused observers (empty slots) carry nothing. A dead observer is still
+    # configured and keeps its rows.
+
+    objective_features = jnp.where(
+        config.agent_profile.active_mask[:, None, None], objective_features, 0
+    )
+
+    context_features = jnp.where(
+        config.agent_profile.active_mask[:, None], context_features, 0
+    )
+
+    return objective_features, context_features
+
+
+def _handle_ctf_task_mode_features(
+    state: EnvState,
+    config: EnvConfig,
+    context_features: Array,
+    ally_visibility_mask: Array,
+    enemy_visibility_mask: Array,
+) -> tuple[Array, Array]:
+    """Build Capture the Flag's objective rows 0-3 and its four context columns.
+
+    Every value is from the observer's side: Team A's observers (slots 0-4)
+    see Team A's home and flag in slots 0 and 2, and Team B's observers (slots
+    5-9) see Team B's there. Coordinates stay in the world frame. Slots 4-7
+    stay zero.
+
+    Parameters
+    ----------
+    state : EnvState
+        The snapshot being observed: flag positions, carriers, dropped
+        countdowns and scores, each ordered [Team A's, Team B's].
+    config : EnvConfig
+        Flag homes, the capture and interaction distances, the capture
+        threshold and the configured slots (agent_profile.active_mask).
+    context_features : Array
+        Float32 (10, 20) from _build_context_features. Columns 9, 14, 15 and
+        18 are written here; the rest pass through.
+    ally_visibility_mask, enemy_visibility_mask : Array
+        Bool (10, 5) each, [observer, unit row]: which teammates and enemies
+        each observer sees this tick. A live observer sees itself; a dead one
+        sees nobody.
+
+    Returns
+    -------
+    tuple[Array, Array]
+        objective_features, float32 (10, 8, 12), then context_features, float32
+        (10, 20).
+
+    Notes
+    -----
+    - Slots 0-1, the homes: active 1, x, y, the capture distance, and the
+      owner in features 4-5 (your home 1, 0; the enemy home 0, 1).
+    - Slots 2-3, the flags: active 1, x, y (a carried flag is at its
+      carrier), the interaction distance; features 4-5, who holds it (at its
+      home, its own team; carried, the carrier's team; dropped, nobody);
+      feature 6, the dropped countdown; features 7-11, a one-hot of the
+      carrier's unit row, set only when the flag is carried and the observer
+      sees the carrier. Your flag's carrier is an enemy, so slot 2 uses the
+      enemy mask; the enemy flag's carrier is a teammate, so slot 3 uses the
+      ally mask. A carrier slot of -1 gives an empty one-hot.
+    - Context: column 9 = 4 slots in use, 14 and 15 = your and their
+      captures, 18 = the capture threshold.
+    - Unused observers (active_mask False) get all-zero rows and context. A
+      dead observer keeps its rows; its one-hot is empty.
+    """
+    objective_features = jnp.zeros(
+        shape=(MAX_AGENT_SLOTS, MAX_OBJECTIVE_SLOTS, OBJECTIVE_FEATURES),
+        dtype=jnp.float32,
+    )
+
+    # Homes (slots 0-1), features 0-3: built once per flag, [Team A's, Team
+    # B's]; Team B's observers take the pair reversed.
+    flag_home_positions_by_flag = config.capture_the_flag_flag_home_positions  # (2,2)
+    is_active_by_flag = jnp.ones((2, 1), dtype=jnp.bool_)
+    flag_capture_distance_by_flag = jnp.full(
+        (2, 1),
+        fill_value=config.capture_the_flag_flag_capture_distance,
+        dtype=jnp.float32,
+    )
+
+    flag_home_objective_features_0_to_3_by_flag = jnp.concat(
+        [is_active_by_flag, flag_home_positions_by_flag, flag_capture_distance_by_flag],
+        axis=-1,
+    )
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,
+        OBJECTIVE_SLOT_ALLY_FLAG_HOME : OBJECTIVE_SLOT_ENEMY_FLAG_HOME + 1,
+        OBJECTIVE_FEATURE_IS_ACTIVE : OBJECTIVE_FEATURE_INTERACTION_DISTANCE + 1,
+    ].set(flag_home_objective_features_0_to_3_by_flag)
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,
+        OBJECTIVE_SLOT_ALLY_FLAG_HOME : OBJECTIVE_SLOT_ENEMY_FLAG_HOME + 1,
+        OBJECTIVE_FEATURE_IS_ACTIVE : OBJECTIVE_FEATURE_INTERACTION_DISTANCE + 1,
+    ].set(flag_home_objective_features_0_to_3_by_flag[::-1])
+
+    # Home owners (slots 0-1, features 4-5), the same for every observer: your
+    # home is your team's (1, 0), the enemy home theirs (0, 1).
+    objective_features = objective_features.at[
+        :,
+        OBJECTIVE_SLOT_ALLY_FLAG_HOME : OBJECTIVE_SLOT_ENEMY_FLAG_HOME + 1,
+        OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ALLY_TEAM : OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ENEMY_TEAM  # noqa: E501
+        + 1,
+    ].set(jnp.asarray(([True, False], [False, True]), dtype=jnp.bool_))
+
+    # Flags (slots 2-3), features 0-3: where each flag is now, the same pattern
+    # as the homes.
+    flag_positions_by_flag = state.capture_the_flag_flag_positions  # (2,2)
+    flag_interaction_distance_by_flag = jnp.full(
+        (2, 1),
+        fill_value=config.capture_the_flag_flag_interaction_distance,
+        dtype=jnp.float32,
+    )
+
+    flag_objective_features_0_to_3_by_flag = jnp.concat(
+        [is_active_by_flag, flag_positions_by_flag, flag_interaction_distance_by_flag],
+        axis=-1,
+    )
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_IS_ACTIVE : OBJECTIVE_FEATURE_INTERACTION_DISTANCE + 1,
+    ].set(flag_objective_features_0_to_3_by_flag)
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_IS_ACTIVE : OBJECTIVE_FEATURE_INTERACTION_DISTANCE + 1,
+    ].set(flag_objective_features_0_to_3_by_flag[::-1])
+
+    # Who holds each flag (slots 2-3, features 4-5). A flag at its home is its
+    # own team's; a carried flag is the other team's, since only enemies pick
+    # a flag up; a dropped flag is nobody's. From Team A's seat, the box below
+    # is [[A's flag: Team A holds it, Team B holds it], [B's flag: the same]].
+    flag_is_at_home_base_by_flag = (
+        state.capture_the_flag_dropped_flag_countdowns == 0
+    ) & (state.capture_the_flag_flag_carrier_slots == -1)
+
+    flag_is_carried_by_flag = ~(state.capture_the_flag_flag_carrier_slots == -1)
+
+    flag_objective_features_4_to_5_by_flag = jnp.array(  # (2, 2)
+        (
+            [
+                flag_is_at_home_base_by_flag[TEAM_A_ID - 1],
+                flag_is_carried_by_flag[TEAM_A_ID - 1],
+            ],
+            [
+                flag_is_carried_by_flag[TEAM_B_ID - 1],
+                flag_is_at_home_base_by_flag[TEAM_B_ID - 1],
+            ],
+        )
+    )
+
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ALLY_TEAM : OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ENEMY_TEAM  # noqa: E501
+        + 1,
+    ].set(flag_objective_features_4_to_5_by_flag)
+
+    # Team B's observers swap both the flags (rows) and which team is "ally"
+    # (columns).
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ALLY_TEAM : OBJECTIVE_FEATURE_IS_CONTROLLED_BY_ENEMY_TEAM  # noqa: E501
+        + 1,
+    ].set(flag_objective_features_4_to_5_by_flag[::-1, ::-1])
+
+    # Ticks until a dropped flag goes home (slots 2-3, feature 6); 0 unless
+    # dropped.
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_STEPS_UNTIL_DROPPED_FLAG_AUTO_RETURNS,
+    ].set(state.capture_the_flag_dropped_flag_countdowns)
+
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_STEPS_UNTIL_DROPPED_FLAG_AUTO_RETURNS,
+    ].set(state.capture_the_flag_dropped_flag_countdowns[::-1])
+
+    # The carrier (slots 2-3, features 7-11). First the truth for every
+    # observer: a one-hot of each flag's carrier unit row (the slot modulo 5,
+    # the rows per team), kept only if the flag is carried, since -1 % 5 is 4.
+    flag_objective_candidate_features_7_to_11_by_flag = jax.nn.one_hot(
+        state.capture_the_flag_flag_carrier_slots % MAX_AGENTS_PER_TEAM,
+        MAX_AGENTS_PER_TEAM,
+    )
+
+    flag_objective_features_7_to_11_by_flag = (  # (2, 5)
+        flag_is_carried_by_flag[:, None]
+        * flag_objective_candidate_features_7_to_11_by_flag
+    )
+
+    # Then each observer keeps only the carriers it sees. Slot 2 (your flag,
+    # carried by an enemy) takes the enemy mask, slot 3 (the enemy flag,
+    # carried by a teammate) the ally mask, stacked on a slot axis: (5, 2, 5)
+    # per team. The masks are already per observer, so only the truth flips
+    # for Team B.
+    team_a_ally_visibility_mask = ally_visibility_mask[
+        TEAM_A_START:TEAM_A_END
+    ]  # (5, 5)
+    team_a_enemy_visibility_mask = enemy_visibility_mask[
+        TEAM_A_START:TEAM_A_END
+    ]  # (5, 5)
+
+    team_a_visibility_mask = jnp.stack(
+        (team_a_enemy_visibility_mask, team_a_ally_visibility_mask), axis=1
+    )
+
+    team_b_ally_visibility_mask = ally_visibility_mask[TEAM_B_START:TEAM_B_END]
+    team_b_enemy_visibility_mask = enemy_visibility_mask[TEAM_B_START:TEAM_B_END]
+
+    team_b_visibility_mask = jnp.stack(
+        (team_b_enemy_visibility_mask, team_b_ally_visibility_mask), axis=1
+    )
+
+    objective_features = objective_features.at[
+        TEAM_A_START:TEAM_A_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_UNIT_ROW_0_IS_FLAG_CARRIER : OBJECTIVE_FEATURE_UNIT_ROW_4_IS_FLAG_CARRIER  # noqa: E501
+        + 1,
+    ].set(flag_objective_features_7_to_11_by_flag * team_a_visibility_mask)
+
+    objective_features = objective_features.at[
+        TEAM_B_START:TEAM_B_END,
+        OBJECTIVE_SLOT_ALLY_FLAG : OBJECTIVE_SLOT_ENEMY_FLAG + 1,
+        OBJECTIVE_FEATURE_UNIT_ROW_0_IS_FLAG_CARRIER : OBJECTIVE_FEATURE_UNIT_ROW_4_IS_FLAG_CARRIER  # noqa: E501
+        + 1,
+    ].set(flag_objective_features_7_to_11_by_flag[::-1] * team_b_visibility_mask)
+
+    # Context: 4 objective slots in use, the captures (yours first) and the
+    # capture threshold.
+    context_features = context_features.at[
+        :, CONTEXT_FEATURE_ACTIVE_OBJECTIVE_COUNT
+    ].set(4)
+
+    scores_by_team = state.capture_the_flag_scores
+    context_features = context_features.at[
+        TEAM_A_START:TEAM_A_END,
+        CONTEXT_FEATURE_CTF_ALLY_SCORE : CONTEXT_FEATURE_CTF_ENEMY_SCORE + 1,
+    ].set(scores_by_team)
+
+    context_features = context_features.at[
+        TEAM_B_START:TEAM_B_END,
+        CONTEXT_FEATURE_CTF_ALLY_SCORE : CONTEXT_FEATURE_CTF_ENEMY_SCORE + 1,
+    ].set(scores_by_team[::-1])
+
+    context_features = context_features.at[:, CONTEXT_FEATURE_CTF_SCORE_THRESHOLD].set(
+        config.capture_the_flag_score_threshold
+    )
+
+    # Unused observers (empty slots) carry nothing. A dead observer is still
+    # configured and keeps its rows.
+
+    objective_features = jnp.where(
+        config.agent_profile.active_mask[:, None, None], objective_features, 0
+    )
+
+    context_features = jnp.where(
+        config.agent_profile.active_mask[:, None], context_features, 0
+    )
+
+    return objective_features, context_features
+
+
 def _build_observation_and_action_mask(
     state: EnvState, config: EnvConfig
 ) -> tuple[Observation, ActionMask]:
@@ -1294,6 +1855,12 @@ def _build_observation_and_action_mask(
     is broadcast to every observer. Previous actions remain a separate family
     and use current actor visibility. Reuse pair distances and aura values
     within this construction so the returned input and mask agree in time.
+    The objective rows and each mode's own context columns come from one
+    branch per task mode (lax.switch on config.task_mode), given the same
+    visibility masks: Capture the Flag's fills rows 0-3 and columns 9, 14, 15
+    and 18, King of the Hills' fills rows 4-6 and columns 9, 12, 13 and 17,
+    and the neutral and Team Deathmatch branch adds nothing, so Team
+    Deathmatch's compiled program contains neither objective mode's work.
     """
     global_visibility_mask, global_pairwise_distances = (
         _build_global_visibility_mask_and_distances(state, config)
@@ -1354,15 +1921,33 @@ def _build_observation_and_action_mask(
 
     spawn_lifecycle_observation = _build_spawn_lifecycle_observation(state, config)
 
+    # Handle objective features and update context features based on task mode
+    branches = [
+        _handle_neutral_task_mode_features,
+        _handle_neutral_task_mode_features,  # TDM
+        _handle_koth_task_mode_features,  # KOTH
+        _handle_ctf_task_mode_features,
+    ]
+
+    objective_features, context_features = cast(
+        tuple[Array, Array],
+        jax.lax.switch(
+            config.task_mode,
+            branches,
+            state,
+            config,
+            context_features,
+            ally_visibility_mask,
+            enemy_visibility_mask,
+        ),
+    )
+
     current_observation = Observation(
         self_features=self_features,
         ally_unit_features=ally_features,
         enemy_unit_features=enemy_features,
         map_obstacle_features=map_obstacle_features,
-        objective_features=jnp.zeros(
-            shape=(MAX_AGENT_SLOTS, MAX_OBJECTIVE_SLOTS, OBJECTIVE_FEATURES),
-            dtype=jnp.float32,
-        ),
+        objective_features=objective_features,
         context_features=context_features,
         ally_visibility_mask=ally_visibility_mask,
         enemy_visibility_mask=enemy_visibility_mask,
@@ -3050,6 +3635,56 @@ def _build_death_transition_facts(
     )
 
 
+def build_reset_capture_the_flag_facts() -> CaptureTheFlagTransitionFacts:
+    """Return the neutral Capture the Flag fact record.
+
+    Returns
+    -------
+    CaptureTheFlagTransitionFacts
+        Every agent and team field False and outcome TASK_MODE_OUTCOME_ONGOING
+        (0), as new JAX arrays with one game's shapes: the record of a tick
+        with no Capture the Flag event, of every other mode, and of a record
+        with no transition.
+
+    Notes
+    -----
+    Takes no arguments, so host readers can build it without a state.
+    """
+    return CaptureTheFlagTransitionFacts(
+        flag_was_picked_up_by_agent=jnp.zeros((MAX_AGENT_SLOTS,), jnp.bool_),
+        flag_was_dropped_by_agent=jnp.zeros((MAX_AGENT_SLOTS,), jnp.bool_),
+        ally_flag_was_returned_by_agent=jnp.zeros((MAX_AGENT_SLOTS,), jnp.bool_),
+        enemy_flag_was_captured_by_agent=jnp.zeros((MAX_AGENT_SLOTS,), jnp.bool_),
+        flag_was_automatically_returned_by_team=jnp.zeros((NUM_TEAMS,), jnp.bool_),
+        outcome=jnp.asarray(TASK_MODE_OUTCOME_ONGOING, dtype=jnp.int32),
+    )
+
+
+def build_reset_king_of_the_hills_facts() -> KingOfTheHillsTransitionFacts:
+    """Return the neutral King of the Hills fact record.
+
+    Returns
+    -------
+    KingOfTheHillsTransitionFacts
+        Nobody on any hill, no owners, no points and outcome
+        TASK_MODE_OUTCOME_ONGOING (0), as new JAX arrays with one game's
+        shapes: the record of every other mode and of a record with no
+        transition.
+
+    Notes
+    -----
+    Takes no arguments, so host readers can build it without a state.
+    """
+    return KingOfTheHillsTransitionFacts(
+        is_on_hill_by_agent_by_hill=jnp.zeros(
+            (MAX_AGENT_SLOTS, MAX_HILL_SLOTS), jnp.bool_
+        ),
+        hill_owners=jnp.zeros((MAX_HILL_SLOTS,), jnp.int32),
+        points_scored_by_team=jnp.zeros((NUM_TEAMS,), jnp.int32),
+        outcome=jnp.asarray(TASK_MODE_OUTCOME_ONGOING, dtype=jnp.int32),
+    )
+
+
 def build_canonical_no_transition_info_object(initial_state: EnvState) -> Info:
     """Build neutral diagnostic facts for initialization or fixed-storage padding.
 
@@ -3179,6 +3814,9 @@ def build_canonical_no_transition_info_object(initial_state: EnvState) -> Info:
         outcome=jnp.asarray(TASK_MODE_OUTCOME_ONGOING, dtype=jnp.int32)
     )
 
+    reset_capture_the_flag_facts = build_reset_capture_the_flag_facts()
+    reset_king_of_the_hills_facts = build_reset_king_of_the_hills_facts()
+
     reset_transition_facts = TransitionFacts(
         has_transition=jnp.asarray(False),
         transition_start_step_count=jnp.asarray(-1, dtype=jnp.int32),
@@ -3192,6 +3830,8 @@ def build_canonical_no_transition_info_object(initial_state: EnvState) -> Info:
         aura_facts=reset_aura_facts,
         status_lifecycle_facts=reset_status_lifecycle_facts,
         team_deathmatch_facts=reset_team_deathmatch_facts,
+        capture_the_flag_facts=reset_capture_the_flag_facts,
+        king_of_the_hills_facts=reset_king_of_the_hills_facts,
     )
 
     return Info(transition_facts=reset_transition_facts)
@@ -3520,25 +4160,137 @@ def _handle_no_task_outcome_and_rewards(
 def _handle_capture_the_flag_outcome_and_rewards(
     next_state: EnvState, config: EnvConfig
 ) -> tuple[Reward, DoneFlags, Array]:
-    """Keep the reserved Capture the Flag branch structurally compatible.
+    """Resolve Capture the Flag completion from successor scores and step count.
 
-    next_state and config are passed to the shared neutral-output helper.
-    Return its zero Reward, horizon-only DoneFlags and zero outcomes (4,).
-    Host validation rejects this mode; this branch is not implemented CTF play.
+    next_state and config describe one game after this tick's flag rules.
+    Return Reward with float32 (10,) values, DoneFlags with bool scalars, then
+    int32 outcomes (4,) with only the Capture the Flag entry set. A team whose
+    capture count reaches capture_the_flag_score_threshold wins and terminates
+    the game. The horizon truncates on the tick where next_state.step_count
+    reaches max_steps, and a truncated game without a winner draws. A capture
+    on the last tick wins, with both done flags True. Configured winner/loser
+    slots receive +1/-1 even when dead; ongoing, draw and unused slots get
+    zero. The caller must stop at done; this helper does not suppress repeated
+    calls on an already-complete state or latch a one-time reward.
     """
-    return _canonical_no_outcome_and_rewards(next_state, config)
+
+    # Each team's capture count after this tick, [Team A, Team B].
+    capture_the_flag_scores_by_team = next_state.capture_the_flag_scores
+
+    # A team wins on reaching the threshold. Scores never pass it: a tick adds
+    # at most 1, the state validators keep scores at or below it, and the
+    # caller stops the game at done (Core itself does not stop it).
+    victory_by_team = (
+        capture_the_flag_scores_by_team == config.capture_the_flag_score_threshold
+    )
+    terminated = victory_by_team.any()
+
+    # The time limit: true on the last tick, when the count of ticks played
+    # reaches max_steps.
+    truncated = next_state.step_count >= config.max_steps
+    done_flags = DoneFlags(terminated, truncated)
+
+    # At most one team wins on a tick: a capture needs the capturing team's own
+    # flag home, so the other team cannot be carrying it to capture too. A draw
+    # is a timeout without a winner, so exactly one of the four below is true.
+    team_a_wins = victory_by_team[TEAM_A_ID - 1]
+    team_b_wins = victory_by_team[TEAM_B_ID - 1]
+    task_is_ongoing = ~(terminated | truncated)
+    draw = truncated & ~(team_a_wins | team_b_wins)
+
+    # In outcome-code order: ongoing 0, Team A win 1, Team B win 2, draw 3.
+    branches = [
+        _handle_task_rewards_ongoing,
+        _handle_task_rewards_team_a_win,
+        _handle_task_rewards_team_b_win,
+        _handle_task_rewards_draw,
+    ]
+
+    # argmax gives the index of the one true entry, which is its outcome code.
+    capture_the_flag_outcomes = jnp.array(
+        (task_is_ongoing, team_a_wins, team_b_wins, draw)
+    )
+    outcome_index = jnp.argmax(capture_the_flag_outcomes)
+
+    rewards = cast(Reward, jax.lax.switch(outcome_index, branches, config))
+
+    # One entry per mode; only Capture the Flag's is set.
+    outcomes_by_task = (
+        jnp.zeros(NUM_TASKS + 1, dtype=jnp.int32).at[TASK_MODE_CTF].set(outcome_index)
+    )
+
+    return (rewards, done_flags, outcomes_by_task)
 
 
 def _handle_king_of_the_hill_outcome_and_rewards(
     next_state: EnvState, config: EnvConfig
 ) -> tuple[Reward, DoneFlags, Array]:
-    """Keep the reserved King of the Hill branch structurally compatible.
+    """Resolve King of the Hills completion from successor scores and step count.
 
-    next_state and config are passed to the shared neutral-output helper.
-    Return its zero Reward, horizon-only DoneFlags and zero outcomes (4,).
-    Host validation rejects this mode; this branch is not implemented KOTH play.
+    next_state and config describe one game after this tick's hill rules.
+    Return Reward with float32 (10,) values, DoneFlags with bool scalars, then
+    int32 outcomes (4,) with only the King of the Hills entry set. Team
+    Deathmatch's rules apply to king_of_the_hills_scores. The game terminates
+    on the tick either team reaches king_of_the_hills_score_threshold, and a
+    team at or above it with the higher score wins. A tick can add several
+    points to each team, so both can reach it on one tick: then the higher
+    score wins and equal scores draw. The horizon truncates on the tick where
+    next_state.step_count reaches max_steps, and a truncated game without a
+    winner draws, whatever the scores. Configured winner/loser slots receive
+    +1/-1 even when dead; ongoing, draw and unused slots get zero. The caller
+    must stop at done; this helper does not suppress repeated calls on an
+    already-complete state or latch a one-time reward.
     """
-    return _canonical_no_outcome_and_rewards(next_state, config)
+    # Each team's score after this tick's points, [Team A, Team B].
+    king_of_the_hills_scores_by_team = next_state.king_of_the_hills_scores
+
+    # Unlike Capture the Flag's, scores can pass the threshold, so >= not ==.
+    victory_by_team = (
+        king_of_the_hills_scores_by_team >= config.king_of_the_hills_score_threshold
+    )
+    terminated = victory_by_team.any()
+
+    # The time limit: true on the last tick, when the count of ticks played
+    # reaches max_steps.
+    truncated = next_state.step_count >= config.max_steps
+    done_flags = DoneFlags(terminated, truncated)
+
+    team_a_win_difference = (
+        king_of_the_hills_scores_by_team[TEAM_A_ID - 1]
+        - king_of_the_hills_scores_by_team[TEAM_B_ID - 1]
+    )
+
+    # Both teams can reach the threshold on one tick, so the higher score wins.
+    # Exactly one of the four below is true.
+    team_a_wins = victory_by_team[TEAM_A_ID - 1] & (team_a_win_difference > 0)
+    team_b_wins = victory_by_team[TEAM_B_ID - 1] & (team_a_win_difference < 0)
+    task_is_ongoing = ~(terminated | truncated)
+    # A draw is a game that ended, either way, with no winner: equal scores at
+    # the threshold, or the time limit without a winner.
+    draw = ~task_is_ongoing & ~(team_a_wins | team_b_wins)
+
+    # In outcome-code order: ongoing 0, Team A win 1, Team B win 2, draw 3.
+    branches = [
+        _handle_task_rewards_ongoing,
+        _handle_task_rewards_team_a_win,
+        _handle_task_rewards_team_b_win,
+        _handle_task_rewards_draw,
+    ]
+
+    # argmax gives the index of the one true entry, which is its outcome code.
+    king_of_the_hill_outcomes = jnp.array(
+        (task_is_ongoing, team_a_wins, team_b_wins, draw)
+    )
+    outcome_index = jnp.argmax(king_of_the_hill_outcomes)
+
+    rewards = cast(Reward, jax.lax.switch(outcome_index, branches, config))
+
+    # One entry per mode; only King of the Hills' is set.
+    outcomes_by_task = (
+        jnp.zeros(NUM_TASKS + 1, dtype=jnp.int32).at[TASK_MODE_KOTH].set(outcome_index)
+    )
+
+    return (rewards, done_flags, outcomes_by_task)
 
 
 def _handle_task_rewards_ongoing(config: EnvConfig) -> Reward:
@@ -3659,6 +4411,53 @@ def _not_team_deathmatch(
     return jnp.zeros((NUM_TEAMS,), dtype=jnp.int32)
 
 
+def _not_capture_the_flag(
+    current_state: EnvState,
+    config: EnvConfig,
+    next_agent_positions: Array,
+    is_newly_dead_by_recipient: Array,
+) -> CaptureTheFlagFlagUpdate:
+    """Keep the flags as they are, for every mode but Capture the Flag.
+
+    Returns current_state's three flag fields and Capture the Flag scores
+    unchanged, with neutral flag facts (build_reset_capture_the_flag_facts).
+    The four operands match update_capture_the_flag_flags, the other branch of
+    step's mode branch; only current_state is read.
+    """
+    del config, next_agent_positions, is_newly_dead_by_recipient
+
+    return CaptureTheFlagFlagUpdate(
+        next_capture_the_flag_flag_positions_by_flag=current_state.capture_the_flag_flag_positions,
+        next_capture_the_flag_flag_carrier_slots_by_flag=current_state.capture_the_flag_flag_carrier_slots,
+        next_capture_the_flag_dropped_flag_countdowns_by_flag=current_state.capture_the_flag_dropped_flag_countdowns,
+        next_capture_the_flag_scores_by_team=current_state.capture_the_flag_scores,
+        capture_the_flag_facts=build_reset_capture_the_flag_facts(),
+    )
+
+
+def _not_king_of_the_hills(
+    current_state: EnvState,
+    config: EnvConfig,
+    next_agent_positions: Array,
+) -> KingOfTheHillsHillUpdate:
+    """Keep the hills as they are, for every mode but King of the Hills.
+
+    Returns current_state's three hill fields and King of the Hills scores
+    unchanged, with neutral hill facts (build_reset_king_of_the_hills_facts).
+    The three operands match update_king_of_the_hills_hills, the other branch
+    of step's mode branch; only current_state is read.
+    """
+    del config, next_agent_positions
+
+    return KingOfTheHillsHillUpdate(
+        next_king_of_the_hills_hill_owners_by_hill=current_state.king_of_the_hills_hill_owners,
+        next_king_of_the_hills_empty_hill_ownership_countdowns_by_hill=current_state.king_of_the_hills_empty_hill_ownership_countdowns,
+        next_king_of_the_hills_hill_is_contested_by_hill=current_state.king_of_the_hills_hill_is_contested,
+        next_king_of_the_hills_scores_by_team=current_state.king_of_the_hills_scores,
+        king_of_the_hills_facts=build_reset_king_of_the_hills_facts(),
+    )
+
+
 # Public ---
 
 
@@ -3776,7 +4575,9 @@ def reset(
         mask; and neutral no-transition facts. Configured agents start alive
         at their ordered pads with full health. Cooldowns, statuses, shields,
         combat delays and history are zero. Each team clock starts at period
-        minus one. Unused state rows are zero and inactive.
+        minus one. Unused state rows are zero and inactive. Capture the Flag
+        flags start at their homes with no carrier; every other objective
+        field starts at zero, and outside Capture the Flag the flags too.
 
     Notes
     -----
@@ -3810,6 +4611,22 @@ def reset(
 
     initial_state = EnvState(
         team_deathmatch_scores=jnp.zeros((NUM_TEAMS,), dtype=jnp.int32),
+        capture_the_flag_scores=jnp.zeros((NUM_TEAMS,), dtype=jnp.int32),
+        king_of_the_hills_scores=jnp.zeros((NUM_TEAMS,), dtype=jnp.int32),
+        capture_the_flag_flag_positions=config.capture_the_flag_flag_home_positions,
+        capture_the_flag_flag_carrier_slots=jnp.full(
+            (NUM_TEAMS,), fill_value=-1, dtype=jnp.int32
+        ),
+        capture_the_flag_dropped_flag_countdowns=jnp.zeros(
+            (NUM_TEAMS,), dtype=jnp.int32
+        ),
+        king_of_the_hills_hill_is_contested=jnp.zeros(
+            (MAX_HILL_SLOTS,), dtype=jnp.bool_
+        ),
+        king_of_the_hills_hill_owners=jnp.zeros((MAX_HILL_SLOTS,), dtype=jnp.int32),
+        king_of_the_hills_empty_hill_ownership_countdowns=jnp.zeros(
+            (MAX_HILL_SLOTS,), dtype=jnp.int32
+        ),
         step_count=jnp.array(0, dtype=jnp.int32),
         agent_positions=active_team_spawn_pad_positions.astype(jnp.float32),
         alive_mask=config.agent_profile.active_mask,
@@ -3825,8 +4642,8 @@ def reset(
             (MAX_AGENT_SLOTS,), dtype=jnp.int32
         ),
         team_respawn_wave_countdowns=config.team_respawn_wave_period_step_count - 1,
-        spawn_shield_durations=jnp.zeros((MAX_AGENT_SLOTS), dtype=jnp.int32),
-        steps_until_out_of_combat=jnp.zeros((MAX_AGENT_SLOTS), dtype=jnp.int32),
+        spawn_shield_durations=jnp.zeros((MAX_AGENT_SLOTS,), dtype=jnp.int32),
+        steps_until_out_of_combat=jnp.zeros((MAX_AGENT_SLOTS,), dtype=jnp.int32),
         previous_timestep_move_actions=jnp.zeros((MAX_AGENT_SLOTS,), dtype=jnp.int32),
         previous_timestep_select_target_actions=jnp.zeros(
             (MAX_AGENT_SLOTS,), dtype=jnp.int32
@@ -3896,9 +4713,19 @@ def step(
     policy call, I/O, random draw or input mutation. Use jit/scan and an outer
     vmap for games. Stop or reset when DoneFlags.done becomes True: Core does
     not auto-reset, absorb terminal states or suppress rewards if called again.
+    In Capture the Flag, the flag rules
+    (objectives.update_capture_the_flag_flags) run after this tick's
+    deaths and before the respawn wave, from end-of-movement positions, and
+    update the flags, the Capture the Flag scores and the flag facts; every
+    other mode passes all three through unchanged. In King of the Hills, the
+    hill rules (objectives.update_king_of_the_hills_hills) run at the same
+    point and update the hills, the King of the Hills scores and the hill
+    facts; every other mode passes them through unchanged. King of the Hills
+    applies Team Deathmatch's outcome rules to its own scores: the higher score
+    at or above the threshold wins, and both teams can reach it on one tick.
     Team Deathmatch can terminate and truncate together. Threshold ties draw;
     horizon expiry without a threshold winner also draws. Each new configured
-    death gives the other team 1 point, or 2 when the victim's centre at the
+    death gives the other team 1 point, or 2 when the victim's center at the
     start of the tick (when combat resolves, before Charge and ordinary
     movement) is inside its own team's Red Zone (red_zone_death_mask). Both
     teams' points apply before the outcome is chosen; a lethally hit agent that
@@ -4077,6 +4904,35 @@ def step(
         ),
     )
 
+    # Capture the Flag's flag rules run here: after this tick's deaths, before the
+    # respawn wave moves anyone. Every other mode keeps its flags unchanged.
+    capture_the_flag_flag_update = cast(
+        CaptureTheFlagFlagUpdate,
+        jax.lax.cond(
+            config.task_mode == TASK_MODE_CTF,
+            update_capture_the_flag_flags,
+            _not_capture_the_flag,
+            current_state,
+            config,
+            next_agent_positions,
+            death_facts.is_newly_dead_by_recipient,
+        ),
+    )
+
+    # King of the Hills' hill rules run at the same point. Every other mode keeps
+    # its hills unchanged.
+    king_of_the_hills_hill_update = cast(
+        KingOfTheHillsHillUpdate,
+        jax.lax.cond(
+            config.task_mode == TASK_MODE_KOTH,
+            update_king_of_the_hills_hills,
+            _not_king_of_the_hills,
+            current_state,
+            config,
+            next_agent_positions,
+        ),
+    )
+
     # Every team clock advances independently, including an empty due wave.
     next_team_respawn_wave_countdowns = jnp.where(
         current_state.team_respawn_wave_countdowns == 0,
@@ -4128,6 +4984,16 @@ def step(
 
     next_state = EnvState(
         team_deathmatch_scores=next_team_deathmatch_scores,
+        # Capture the Flag's fields come from the flag update, and King of the
+        # Hills' fields from the hill update.
+        capture_the_flag_scores=capture_the_flag_flag_update.next_capture_the_flag_scores_by_team,
+        king_of_the_hills_scores=king_of_the_hills_hill_update.next_king_of_the_hills_scores_by_team,
+        capture_the_flag_flag_positions=capture_the_flag_flag_update.next_capture_the_flag_flag_positions_by_flag,
+        capture_the_flag_flag_carrier_slots=capture_the_flag_flag_update.next_capture_the_flag_flag_carrier_slots_by_flag,
+        capture_the_flag_dropped_flag_countdowns=capture_the_flag_flag_update.next_capture_the_flag_dropped_flag_countdowns_by_flag,
+        king_of_the_hills_hill_is_contested=king_of_the_hills_hill_update.next_king_of_the_hills_hill_is_contested_by_hill,
+        king_of_the_hills_hill_owners=king_of_the_hills_hill_update.next_king_of_the_hills_hill_owners_by_hill,
+        king_of_the_hills_empty_hill_ownership_countdowns=king_of_the_hills_hill_update.next_king_of_the_hills_empty_hill_ownership_countdowns_by_hill,
         step_count=current_state.step_count + 1,
         agent_positions=next_agent_positions,
         alive_mask=next_alive_mask,
@@ -4184,6 +5050,12 @@ def step(
         team_deathmatch_facts=TeamDeathmatchTransitionFacts(
             outcome=task_outcomes[TASK_MODE_TDM]
         ),
+        capture_the_flag_facts=capture_the_flag_flag_update.capture_the_flag_facts._replace(
+            outcome=task_outcomes[TASK_MODE_CTF]
+        ),
+        king_of_the_hills_facts=king_of_the_hills_hill_update.king_of_the_hills_facts._replace(
+            outcome=task_outcomes[TASK_MODE_KOTH]
+        ),
     )
 
     info = Info(
@@ -4191,3 +5063,29 @@ def step(
     )
 
     return (next_state, next_observation, rewards, done_flags, next_action_mask, info)
+
+
+def observe(config: EnvConfig, state: EnvState) -> tuple[Observation, ActionMask]:
+    """Build the observation and action mask of one game's current state.
+
+    Parameters
+    ----------
+    config : EnvConfig
+        The configuration the state belongs to, the one passed to reset and
+        step. Its task mode selects the objective rows and context columns.
+    state : EnvState
+        A ten-slot state returned by reset or step, or merged from them.
+
+    Returns
+    -------
+    tuple of Observation and ActionMask
+        The same observation and action mask that reset or step returned
+        with this state, bit for bit: both call this construction.
+
+    Notes
+    -----
+    This pure numerical function handles one game and supports jit and an
+    outer vmap. A caller that rebuilds observations once after merging reset
+    and stepped games may ignore the ones reset and step return.
+    """
+    return _build_observation_and_action_mask(state, config)

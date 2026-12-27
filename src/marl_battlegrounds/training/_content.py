@@ -1,12 +1,15 @@
 """Verify the built-in training split before collection or recording recovery.
 
-Preparation reads installed TDM resources and their scientific authorities once
-at host setup. The frozen binding records the finite built-in content closure;
-it admits no external datasets, replays, feedback or seed schedules. New
-bindings are version 3: they record the declared winning scores and the Team
-Deathmatch Red Zone depth every source configuration uses. Version 1 and 2
-bindings (saved before Red Zone scoring) stay readable as records, but
-prepare_training_content refuses to rebuild or resume them.
+Preparation reads one mode's installed resources and their scientific
+authorities once at host setup. The frozen binding records the finite built-in
+content closure; it admits no external datasets, replays, feedback or seed
+schedules. New Team Deathmatch bindings are version 3: they record the declared
+winning scores and the Red Zone depth every source configuration uses. Other
+modes' bindings are version 4, which adds the task and records its own maps'
+resolved config V3 identities. Version 1 and 2 bindings (saved before Red Zone
+scoring) stay readable as records, but prepare_training_content refuses to
+rebuild or resume them. read_saved_binding reads a binding saved under earlier
+Core rules that its mode's equivalent set lists as one under this code's.
 pinned_opponent_evidence records what is known about a pinned training
 opponent's own training content and controller exposure; it never refuses a
 method, and it cannot certify a researcher's undeclared outside influences. The returned
@@ -33,17 +36,16 @@ from pydantic import (
     model_validator,
 )
 
-from marl_battlegrounds._tdm_assets import (
-    MapGeometry,
-    TDMMapInfo,
-    TDMScenarioInfo,
-    asset_manifest,
-    scenario_content,
+from marl_battlegrounds._task_settings import (
+    DEFAULT_RED_ZONE_DEPTHS,
+    DEFAULT_SCORE_THRESHOLDS,
+    TaskName,
+    check_task_name,
 )
 from marl_battlegrounds.core.config import maximum_team_deathmatch_score_threshold
 from marl_battlegrounds.core.types import EnvConfig
 from marl_battlegrounds.evaluation.catalog import (
-    build_resolved_env_config_v2,
+    build_resolved_env_config,
     build_static_mechanics_catalog_v1,
 )
 from marl_battlegrounds.evaluation.models import (
@@ -57,16 +59,23 @@ from marl_battlegrounds.evaluation.recording_identity import (
     ordered_source_bank_identity,
 )
 from marl_battlegrounds.evaluation.scenario import ResolvedScenarioSpecificationV3
-from marl_battlegrounds.evaluation.tdm_scenarios import (
+from marl_battlegrounds.modes.team_deathmatch._assets import (
+    MapGeometry,
+    TDMMapInfo,
+    TDMScenarioInfo,
+    scenario_content,
+)
+from marl_battlegrounds.modes.team_deathmatch.scenarios import (
     _prepared_scenario_specification,  # pyright: ignore[reportPrivateUsage]
     build_tdm_qualification_seed_schedule,
 )
 from marl_battlegrounds.tasks import (
-    DEFAULT_TDM_RED_ZONE_DEPTH,
     _load_tdm_scenario,  # pyright: ignore[reportPrivateUsage]
     balanced_spawn_configs,
     canonical_tournament_rosters,
-    make_standard_team_deathmatch_config,
+    make_standard_config,
+    maps_for_task,
+    scenarios_for_task,
 )
 from marl_battlegrounds.training.config import (
     _validate_red_zone_depth as _validate_red_zone_depth,  # pyright: ignore[reportPrivateUsage]
@@ -83,6 +92,47 @@ _SAVED_BEFORE_RED_ZONE = (
     "Resuming that experiment needs the original source environment that "
     "created it."
 )
+# Simulator-rules identities of earlier Core code whose rules for one mode equal
+# this code's, one set per mode, so a change to one mode's rules strands no other
+# mode's runs. An entry is admitted only on that mode's evidence (its goldens or
+# the resimulation check) and holds only while that evidence passes: a Core
+# change that alters a mode's play on purpose removes the entry. Team
+# Deathmatch's entries are Season 0's Core, the last before the Capture the
+# Flag and King of the Hills fields, under which its goldens were recorded
+# (tests/environment/test_tdm_goldens.py), and each later Core that plays the
+# same goldens: the one with those fields but no flag rules yet, the one with
+# the flag rules but before the King of the Hills checks, the one with those
+# checks but before captures, the one with captures but before Capture the
+# Flag's objective rows, and the one with those rows but before King of the
+# Hills' rules. The flag rules and captures changed Capture the Flag's play, and
+# the objective rows its agents' inputs, so its first entry is the Core with
+# those rows but before King of the Hills' rules, which plays the same Capture
+# the Flag games bit for bit (the resimulation check). Both sets end with the
+# Core with King of the Hills' rules but before the GPU collision kernel, the
+# faster sight test and ``env.observe``, whose games both modes play bit for
+# bit (the goldens and the resimulation check, on the CPU). With the GPU
+# collision kernel, ``tests/core/test_gpu_solver_kernel.py`` proves the same
+# bits on the A40 and the RTX 5090; ``scripts/dev/check_gpu.sh`` runs it on any
+# other card.
+_EQUIVALENT_SIMULATOR_RULES: Mapping[TaskName, frozenset[str]] = {
+    "tdm": frozenset(
+        {
+            "a6854eb7721cfbeb027dacca1aa9205ff64a9502cca71ab4458b1b655ca1f893",
+            "6081c1fc85c3f1f231faddb04ac53e52f347b8998cd91bc40434d2ba1c5f2d74",
+            "1439a5f293e6ea97a4727c46c2ab3ee9efd95e964aabcf0dbcaea2bf7c3fc201",
+            "5f3adbfd49c1580fb88b31a60917e7a0769600d49d9a0331e11f9100577701bb",
+            "11017963813c699c49e9597f0805dc2c2236b03fc506d0a5e9ca4c30410de4f7",
+            "52e290618144a1373e9b52495f89c4892dd7a64a6100ff0930336c072a9ee408",
+            "d0263e0264fdde822289b22bec65bbda7d5342da096f0f317d561a227ff143f8",
+        }
+    ),
+    "ctf": frozenset(
+        {
+            "52e290618144a1373e9b52495f89c4892dd7a64a6100ff0930336c072a9ee408",
+            "d0263e0264fdde822289b22bec65bbda7d5342da096f0f317d561a227ff143f8",
+        }
+    ),
+}
 
 
 class _MapContent(EvaluationModel):
@@ -131,17 +181,23 @@ class TrainingContentBinding(EvaluationModel):
         (one point per kill), record resolved-env-config version 1 map
         identities and hash REQUIRED_SCHEMA_BINDINGS_V3; their saved bytes stay
         valid, but prepare_training_content no longer builds or resumes them.
-        Version 3, the only version built today, requires score_thresholds and
+        Version 3, built for Team Deathmatch, requires score_thresholds and
         red_zone_depth, records resolved-env-config version 2 map identities
-        and hashes REQUIRED_SCHEMA_BINDINGS_V4. The content use rules
-        (eligibility_version) remain version 1 throughout.
+        and hashes REQUIRED_SCHEMA_BINDINGS_V4. Version 4, built for every
+        other mode, adds task and records its own maps' resolved-env-config
+        version 3 identities; it hashes the same REQUIRED_SCHEMA_BINDINGS_V4.
+        The content use rules (eligibility_version) remain version 1
+        throughout.
     maps
-        Ordered 52 verified map records. IDs 0-41 are training, 42-46 validation,
-        and 47-51 test. Scientific layouts are distinct across all map roots.
+        Ordered 52 verified map records of the binding's mode
+        (tasks.maps_for_task). IDs 0-41 are training, 42-46 validation, and
+        47-51 test. Scientific layouts are distinct across all map roots.
         Every map configuration identity uses the binding's Red Zone depth.
     protected_scenarios
-        Ordered eight protected starts, controllers and recording-check
-        specifications. Their layouts cannot occur in training or validation.
+        The mode's ordered protected starts (tasks.scenarios_for_task): Team
+        Deathmatch's eight, Capture the Flag's none yet, with their
+        controllers and recording-check specifications. Their layouts cannot
+        occur in training or validation.
     shared_definitions
         Ordered identities for mechanics, supported schemas and executable Core
         rules. These shared dependencies are allowed in every content role.
@@ -167,6 +223,12 @@ class TrainingContentBinding(EvaluationModel):
         refused) and, when positive, a normal float32 value (Core's scalar
         rules; Core checks the map width while the bank is built). None in
         versions 1 and 2, which reject the field and omit it when saved.
+        Version 4 requires 0.0: other modes have no Red Zone.
+    task
+        The mode the content plays, a name tasks.make accepts. Version 4 must
+        state a task other than "tdm"; versions 1 to 3 are Team Deathmatch's,
+        reject the field and omit it when saved, so their bytes and digests
+        stay as they were.
 
     Notes
     -----
@@ -181,7 +243,7 @@ class TrainingContentBinding(EvaluationModel):
     schema_id: Literal["marl_battlegrounds.training_content"] = (
         "marl_battlegrounds.training_content"
     )
-    schema_version: Literal[1, 2, 3] = 1
+    schema_version: Literal[1, 2, 3, 4] = 1
     eligibility_version: Literal[1] = 1
     maps: tuple[_MapContent, ...]
     protected_scenarios: tuple[_ProtectedScenario, ...]
@@ -191,15 +253,18 @@ class TrainingContentBinding(EvaluationModel):
     canonical_digest: _Digest
     score_thresholds: tuple[int, ...] = (20,)
     red_zone_depth: float | None = None
+    task: TaskName = "tdm"
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         """Keep version-1 and version-2 serialization unchanged, with their digests.
 
         Version 1 drops score_thresholds and red_zone_depth; version 2 drops
-        red_zone_depth; version 3 writes both.
+        red_zone_depth; version 3 writes both; only version 4 writes task.
         """
         result = handler(self)
+        if self.schema_version < 4:
+            result.pop("task", None)
         if self.schema_version < 3:
             result.pop("red_zone_depth", None)
         if self.schema_version == 1:
@@ -211,20 +276,33 @@ class TrainingContentBinding(EvaluationModel):
         """Reject incomplete closure, forbidden overlap or a false record digest.
 
         Validation reads no files. Fresh preparation separately verifies current
-        resources. Version 3 must state score_thresholds and red_zone_depth, and
-        the depth must pass Core's scalar rules; versions 1 and 2 must not carry
-        a depth. Return this frozen record; raise ValueError on disagreement.
+        resources. Versions 3 and 4 must state score_thresholds and
+        red_zone_depth, and the depth must pass Core's scalar rules; versions 1
+        and 2 must not carry a depth. Version 4 must state a task other than
+        "tdm" and depth 0.0; versions 1 to 3 must not carry a task. Return this
+        frozen record; raise ValueError on disagreement.
         """
-        if self.schema_version == 3:
+        if (self.schema_version == 4) != ("task" in self.model_fields_set) or (
+            self.schema_version == 4 and self.task == "tdm"
+        ):
+            raise ValueError(
+                'Version-4 training content states a task other than "tdm"; '
+                "versions 1 to 3 are Team Deathmatch's and carry no task"
+            )
+        if self.schema_version >= 3:
             if (
                 "score_thresholds" not in self.model_fields_set
                 or self.red_zone_depth is None
             ):
                 raise ValueError(
-                    "Version-3 training content requires score_thresholds and "
-                    "red_zone_depth"
+                    f"Version-{self.schema_version} training content requires "
+                    "score_thresholds and red_zone_depth"
                 )
             _validate_red_zone_depth(self.red_zone_depth)
+            if self.schema_version == 4 and self.red_zone_depth != 0.0:
+                raise ValueError(
+                    f"Task {self.task!r} has no Red Zone; its depth must be 0.0"
+                )
         elif (
             "red_zone_depth" in self.model_fields_set or self.red_zone_depth is not None
         ):
@@ -242,12 +320,13 @@ class TrainingContentBinding(EvaluationModel):
         if tuple(row.info.map_id for row in self.maps) != tuple(range(52)):
             raise ValueError("training content requires ordered maps 0 through 51")
         if tuple(row.info.scenario_id for row in self.protected_scenarios) != tuple(
-            range(1, 9)
+            info.scenario_id for info in scenarios_for_task(self.task)
         ):
             raise ValueError(
-                "training content requires protected scenarios 1 through 8"
+                f"training content requires the protected scenarios of task "
+                f"{self.task!r}"
             )
-        configuration_version = 2 if self.schema_version == 3 else 1
+        configuration_version = {1: 1, 2: 1, 3: 2, 4: 3}[self.schema_version]
         for row in self.maps:
             expected = (
                 "training"
@@ -336,10 +415,10 @@ class TrainingContentBinding(EvaluationModel):
     def scientific_projection(self) -> dict[str, object]:
         """Return the path-independent comparison used for training resume.
 
-        Preserve resolved content, use roles, source order, controller rules,
-        seed membership and specification endpoints. Versions 2 and 3 add
-        score_thresholds; version 3 also adds red_zone_depth, so a resume at
-        another depth is incompatible. Exclude display wording, authored
+        Preserve resolved content, use roles, source order, controller rules, seed
+        membership and specification endpoints. Versions 2 to 4 add score_thresholds;
+        versions 3 and 4 also add red_zone_depth, so a resume at another depth is
+        incompatible, and version 4 adds task. Exclude display wording, authored
         paths/revisions and raw-resource packaging. No files are read.
         """
         protected: list[dict[str, object]] = []
@@ -380,8 +459,10 @@ class TrainingContentBinding(EvaluationModel):
         }
         if self.schema_version >= 2:
             result["score_thresholds"] = self.score_thresholds
-        if self.schema_version == 3:
+        if self.schema_version >= 3:
             result["red_zone_depth"] = self.red_zone_depth
+        if self.schema_version == 4:
+            result["task"] = self.task
         return result
 
 
@@ -462,38 +543,123 @@ def _scenario_root(info: TDMScenarioInfo) -> ContentAddressedIdentityV1:
     )
 
 
+def _executable_tree(source: str) -> str:
+    """Return one Python source's syntax tree without its bare strings, as text.
+
+    Every statement that is only a string is removed: module, class and
+    function docstrings, and later ones such as a NamedTuple field's docstring.
+    Such a statement does nothing when the code runs, so documentation,
+    comments and formatting never change the result, and any other edit does.
+    A source that does not parse, such as a Core file still being written,
+    gives its exact text instead, so preparation still works and any edit to
+    it still changes the result. Host-only.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    for node in ast.walk(tree):
+        for field in ("body", "orelse", "finalbody"):
+            statements = getattr(node, field, None)
+            if isinstance(statements, list):
+                statements[:] = [
+                    statement
+                    for statement in cast(list[ast.stmt], statements)
+                    if not (
+                        isinstance(statement, ast.Expr)
+                        and isinstance(statement.value, ast.Constant)
+                        and isinstance(statement.value.value, str)
+                    )
+                ]
+    return ast.dump(tree, include_attributes=False)
+
+
 def _shared_definitions() -> tuple[ContentAddressedIdentityV1, ...]:
     """Identify common rules without treating shared use as protected leakage.
 
-    Read six installed Core Python sources and remove documentation strings before
-    hashing their syntax trees. Formatting, comments and docstrings do not change
-    this executable identity. The mechanics catalog and schema versions retain
-    their existing owners. The evaluation-schemas identity hashes
-    REQUIRED_SCHEMA_BINDINGS_V4, the bindings of version 3 content; version 1
-    and 2 bindings recorded REQUIRED_SCHEMA_BINDINGS_V3 and keep those saved
-    bytes, which are never rebuilt. This finite read belongs only at setup.
+    Read every installed Core Python source (each .py file under core/, in
+    subfolders too, keyed and sorted by its path inside core/, so a new or
+    moved Core file is always covered) and hash their syntax trees without
+    bare strings (_executable_tree). Formatting, comments and docstrings, field
+    docstrings included, do not change this executable identity. The mechanics
+    catalog and schema versions retain their existing owners. The
+    evaluation-schemas identity hashes REQUIRED_SCHEMA_BINDINGS_V4, the bindings
+    of version 3 content; version 1 and 2 bindings recorded
+    REQUIRED_SCHEMA_BINDINGS_V3 and keep those saved bytes, which are never
+    rebuilt. This finite read belongs only at setup.
     """
-    bodies: dict[str, str] = {}
-    for name in ("types", "axis_mappings", "combat", "config", "geometry", "env"):
-        source = files("marl_battlegrounds").joinpath("core", f"{name}.py").read_text()
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if (
-                isinstance(
-                    node,
-                    (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef),
-                )
-                and node.body
-                and isinstance(node.body[0], ast.Expr)
-            ):
-                value = node.body[0].value
-                if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                    node.body.pop(0)
-        bodies[name] = ast.dump(tree, include_attributes=False)
+    sources: dict[str, str] = {}
+    folders = [("", files("marl_battlegrounds").joinpath("core"))]
+    while folders:
+        prefix, folder = folders.pop()
+        for item in folder.iterdir():
+            if item.is_dir():
+                folders.append((f"{prefix}{item.name}/", item))
+            elif item.name.endswith(".py"):
+                sources[f"{prefix}{item.name}"] = item.read_text()
+    bodies = {path: _executable_tree(sources[path]) for path in sorted(sources)}
     return (
         _identity("static-mechanics", {"catalog": build_static_mechanics_catalog_v1()}),
         _identity("evaluation-schemas", {"bindings": REQUIRED_SCHEMA_BINDINGS_V4}),
         _identity("simulator-rules", bodies),
+    )
+
+
+def read_saved_binding(
+    saved: TrainingContentBinding | Mapping[str, object],
+) -> TrainingContentBinding:
+    """Check a saved binding and state it under this code's equivalent Core rules.
+
+    Parameters
+    ----------
+    saved : TrainingContentBinding or Mapping[str, object]
+        A binding, or its JSON mapping, as a checkpoint or run saved it.
+
+    Returns
+    -------
+    TrainingContentBinding
+        The saved binding. When its simulator-rules identity is one that its
+        own mode's set in ``_EQUIVALENT_SIMULATOR_RULES`` lists (the binding's
+        task; versions 1 to 3 are Team Deathmatch's), that identity is replaced
+        by this code's and the record digest recomputed, so a run saved under
+        earlier, equivalent Core rules compares equal to the same content under
+        this Core. Every other field keeps its saved value.
+
+    Raises
+    ------
+    ValueError
+        The saved record fails validation, including its own digest check,
+        which runs on the saved bytes before any replacement.
+
+    Notes
+    -----
+    Host-only. Reads the Core sources once (``_shared_definitions``) only
+    when a listed identity is found. Writes no files.
+    """
+    binding = TrainingContentBinding.model_validate_json(canonical_json_bytes(saved))
+    equivalent = _EQUIVALENT_SIMULATOR_RULES[binding.task]
+    if not any(
+        row.identifier == "simulator-rules" and row.canonical_digest in equivalent
+        for row in binding.shared_definitions
+    ):
+        return binding
+    rules = next(
+        row for row in _shared_definitions() if row.identifier == "simulator-rules"
+    )
+    restated = binding.model_copy(
+        update={
+            "shared_definitions": tuple(
+                rules if row.identifier == "simulator-rules" else row
+                for row in binding.shared_definitions
+            )
+        }
+    )
+    return restated.model_copy(
+        update={
+            "canonical_digest": canonical_digest_sha256(
+                restated, exclude={"canonical_digest"}
+            )
+        }
     )
 
 
@@ -564,42 +730,54 @@ def prepare_training_content(
     expected: TrainingContentBinding | Mapping[str, object] | None = None,
     score_thresholds: tuple[int, ...] | None = None,
     red_zone_depth: float | None = None,
+    task: TaskName | None = None,
 ) -> PreparedTrainingContent:
-    """Verify built-in content and prepare canonical sources for declared scores.
+    """Verify one mode's built-in content and prepare sources for declared scores.
 
     Parameters
     ----------
     expected : TrainingContentBinding | Mapping[str, object] | None
-        Saved version 3 binding, or its JSON mapping. Defaults to a fresh
+        Saved version 3 or 4 binding, or its JSON mapping. Defaults to a fresh
         setup. Revalidate its structure and digest, then compare scientific
         content with the installed package. Historical locations and harmless
-        labels may differ. A version 1 or 2 binding (saved before Red Zone
+        labels may differ. A binding saved under Season 0's Core rules is read
+        through read_saved_binding, so it compares equal to the same content
+        under this Core. A version 1 or 2 binding (saved before Red Zone
         scoring) is refused first, before any validation or file read.
     score_thresholds : tuple[int, ...] or None, default=None
         Distinct supported positive integer winning scores, in source-bank order.
-        None uses expected.score_thresholds when resuming, otherwise (20,).
-        Each score adds maps 0..41 as a complete block. Other rules stay unchanged.
+        None uses expected.score_thresholds when resuming, otherwise the
+        task's winning score alone ((20,) for "tdm", (3,) for "ctf"). Each
+        score adds maps 0..41 as a complete block. Other rules stay unchanged.
     red_zone_depth : float or None, default=None
         Team Deathmatch Red Zone depth in map units for every map and source
         configuration. 0.0 keeps one point per kill. None uses
-        expected.red_zone_depth when resuming, otherwise
-        DEFAULT_TDM_RED_ZONE_DEPTH (5.0). A given value must be a Python float
-        that Core accepts on every installed map (finite, positive sign, a
-        normal float32 value when positive, at most the map width). A value
-        that differs from the saved depth makes a resume incompatible.
+        expected.red_zone_depth when resuming, otherwise the task's
+        DEFAULT_RED_ZONE_DEPTHS entry (5.0 for "tdm", 0.0 for "ctf", which
+        accepts only 0.0). A given value must be a Python float that Core
+        accepts on every installed map (finite, positive sign, a normal float32
+        value when positive, at most the map width). A value that differs from
+        the saved depth makes a resume incompatible.
+    task : TaskName or None, default=None
+        The mode whose maps, scenarios and configs to prepare. None uses
+        expected's task when resuming (a version 3 binding is "tdm"),
+        otherwise "tdm". "tdm" builds a version 3 binding byte for byte as
+        before; any other task builds version 4. A task that differs from the
+        saved one makes a resume incompatible.
 
     Returns
     -------
     PreparedTrainingContent
-        Current immutable version 3 binding and shared EnvConfig bank with
-        float32, int32 and Boolean leaves. Source order is threshold, then
-        map 0..41.
+        Current immutable binding (version 3 for "tdm", 4 otherwise) and
+        shared EnvConfig bank of that mode's configs, with float32, int32 and
+        Boolean leaves. Source order is threshold, then map 0..41.
 
     Raises
     ------
     TypeError
         score_thresholds or red_zone_depth has the wrong Python type.
     ValueError
+        task is unknown or its mode is not released yet (check_task_name);
         expected is a version 1 or 2 binding (the message says it was saved
         before Red Zone scoring and needs the original source environment);
         or content, split declarations, dependency evidence, the declared
@@ -627,25 +805,30 @@ def prepare_training_content(
         # A record without a version validates as version 1, so it is refused too.
         if type(version) is int and version in (1, 2):
             raise ValueError(_SAVED_BEFORE_RED_ZONE.format(version=version))
-        saved = TrainingContentBinding.model_validate_json(
-            canonical_json_bytes(expected)
-        )
+        saved = read_saved_binding(expected)
+    if task is None:
+        task = saved.task if saved is not None else "tdm"
+    check_task_name(task)
     if score_thresholds is None:
-        score_thresholds = saved.score_thresholds if saved is not None else (20,)
+        score_thresholds = (
+            saved.score_thresholds
+            if saved is not None
+            else (DEFAULT_SCORE_THRESHOLDS[task],)
+        )
     if red_zone_depth is None:
         red_zone_depth = (
             saved.red_zone_depth
             if saved is not None and saved.red_zone_depth is not None
-            else DEFAULT_TDM_RED_ZONE_DEPTH
+            else DEFAULT_RED_ZONE_DEPTHS[task]
         )
     depth = _validate_red_zone_depth(red_zone_depth)
     _validate_score_thresholds(score_thresholds, red_zone_depth=depth)
-    manifest = asset_manifest()
     team_a, team_b = canonical_tournament_rosters()
     maps: list[_MapContent] = []
     configs: list[EnvConfig] = []
-    for info in manifest.maps:
-        config = make_standard_team_deathmatch_config(
+    for info in maps_for_task(task):
+        config = make_standard_config(
+            task,
             map_id=info.map_id,
             team_a_roster=team_a,
             team_b_roster=team_b,
@@ -656,22 +839,21 @@ def prepare_training_content(
         if info.map_id < 42:
             balanced_spawn_configs(config, num_envs=2)
             configs.append(config)
+        record = build_resolved_env_config(config)
         maps.append(
             _MapContent(
                 info=info,
                 layout=layout,
                 configuration=ContentAddressedIdentityV1(
                     identifier="resolved-env-config",
-                    version=2,
-                    canonical_digest=build_resolved_env_config_v2(
-                        config
-                    ).canonical_digest_sha256,
+                    version=record.schema_version,
+                    canonical_digest=record.canonical_digest_sha256,
                 ),
             )
         )
     schedule = build_tdm_qualification_seed_schedule()
     scenarios: list[_ProtectedScenario] = []
-    for info in manifest.scenarios:
+    for info in scenarios_for_task(task):
         content = scenario_content(info)
         scenario = _load_tdm_scenario(info, content)
         specification = _prepared_scenario_specification(scenario, content, schedule)
@@ -687,17 +869,24 @@ def prepare_training_content(
                 qualification_specification=specification,
             )
         )
-    if score_thresholds != (20,):
+    if score_thresholds != (DEFAULT_SCORE_THRESHOLDS[task],):
         configs = [
-            config._replace(team_deathmatch_score_threshold=threshold)
+            make_standard_config(
+                task,
+                map_id=info.map_id,
+                team_a_roster=team_a,
+                team_b_roster=team_b,
+                score_threshold=threshold,
+                red_zone_depth=depth,
+            )
             for threshold in score_thresholds
-            for config in configs
+            for info in maps_for_task(task)[:42]
         ]
     bank = jax.tree.map(lambda *rows: jnp.stack(rows), *configs)
     bank_digest, references, _ = ordered_source_bank_identity(bank)
     payload: dict[str, object] = {
         "schema_id": "marl_battlegrounds.training_content",
-        "schema_version": 3,
+        "schema_version": 3 if task == "tdm" else 4,
         "eligibility_version": 1,
         "maps": tuple(maps),
         "protected_scenarios": tuple(scenarios),
@@ -710,6 +899,7 @@ def prepare_training_content(
         "source_configurations": tuple(references),
         "score_thresholds": score_thresholds,
         "red_zone_depth": depth,
+        **({} if task == "tdm" else {"task": task}),
     }
     binding = TrainingContentBinding.model_validate(
         {
@@ -946,10 +1136,10 @@ def pinned_opponent_evidence(
     from marl_battlegrounds.evaluation.policy_execution import (
         Policy,
         System,
+        builtin_controller_apply,
         controller_identity,
-        policy,
     )
-    from marl_battlegrounds.policies.reactive_tdm_gamma import (
+    from marl_battlegrounds.modes.team_deathmatch.bots.gamma import (
         reactive_tdm_gamma_controller_descriptor,
     )
 
@@ -973,7 +1163,7 @@ def pinned_opponent_evidence(
     elif isinstance(method, System):
         policies = method._policies  # pyright: ignore[reportPrivateUsage]
     controllers: list[str] = []
-    gamma_apply = policy("tdm-gamma").apply
+    gamma_apply = builtin_controller_apply("tdm-gamma")
     for entry in policies:
         identity = controller_identity(entry)
         if (
@@ -999,7 +1189,7 @@ def pinned_opponent_evidence(
                 canonical_digest_sha256(inherited),
             ) in pressures:
                 controllers.append(f"{inherited['policy_id']}@{inherited['version']}")
-    random_apply = policy("random").apply
+    random_apply = builtin_controller_apply("random")
     if isinstance(method, Policy) and (controllers or method.apply is random_apply):
         base: dict[str, object] = {"source": "installed"}
         base.update(

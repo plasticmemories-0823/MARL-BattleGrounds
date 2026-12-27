@@ -6,6 +6,12 @@ replay prefix analysis share these functions. Keys are static tree structure,
 values are arrays, and no host report, callback or replay buffer is retained.
 Optional collection is selected by the environment wrapper. Red Zone counts use
 Core's red_zone_death_mask, the same classifier that scores points.
+initialize_full's static task_mode argument adds a Capture the Flag game's own
+totals (_metrics/capture_the_flag.py); update_full and full_values read the mode
+back from those totals, so Team Deathmatch's totals, columns and compiled program
+stay as they are (metric_columns_for_task_mode and metric_columns_for_totals name
+each mode's list). Which list a saved file carries is metric_catalog's
+metric_schema_for_task_mode.
 """
 
 from functools import cache
@@ -27,27 +33,76 @@ from marl_battlegrounds.core.env import (
 )
 from marl_battlegrounds.core.types import (
     PRIEST_CLASS_ID,
+    TASK_MODE_CTF,
     TASK_MODE_TDM,
     ActionMask,
     EnvConfig,
     EnvState,
     Info,
 )
+from marl_battlegrounds.evaluation._metrics.capture_the_flag import (
+    capture_the_flag_data,
+    initialize_capture_the_flag,
+    update_capture_the_flag,
+)
 from marl_battlegrounds.evaluation._metrics.episode_metrics import MetricValues
 from marl_battlegrounds.evaluation.combat_metrics import combat_quantities
 from marl_battlegrounds.evaluation.metric_catalog import (
     DIRECTED_METRICS,
-    METRIC_COLUMNS,
     PRIORITY_METRIC_COLUMNS,
     RECIPIENT_PAIRS_BY_RELATION,
     STATUS_CLASS_IDS,
     STATUS_NAMES,
     ULTIMATE_CLASS_NAMES,
     ULTIMATE_TEAM_ABILITY_STEMS,
+    MetricColumn,
     MetricScope,
+    metric_columns_for_task_mode,
 )
 
 type FullTotals = dict[str, Array]
+
+_CTF_PREFIX = "capture_the_flag/"
+"""Key prefix of a Capture the Flag game's own totals inside its FullTotals."""
+
+
+def _totals_task_mode(totals: FullTotals) -> int:
+    """Return TASK_MODE_CTF when totals hold Capture the Flag totals, else TDM's.
+
+    The key set is static tree structure, so this is a Python decision made while
+    tracing; initialize_full alone decides it from its task_mode argument.
+    """
+    if any(name.startswith(_CTF_PREFIX) for name in totals):
+        return TASK_MODE_CTF
+    return TASK_MODE_TDM
+
+
+def metric_columns_for_totals(totals: FullTotals) -> tuple[MetricColumn, ...]:
+    """Return the column list full_values gives for one game's totals.
+
+    Parameters
+    ----------
+    totals : FullTotals
+        Totals from initialize_full or update_full, scalar or with leading
+        environment axes. Only their keys are read, so this works while tracing.
+
+    Returns
+    -------
+    tuple of MetricColumn
+        A Capture the Flag game's columns when initialize_full made the totals
+        with TASK_MODE_CTF, else Team Deathmatch's METRIC_COLUMNS.
+    """
+    return metric_columns_for_task_mode(_totals_task_mode(totals))
+
+
+def _capture_the_flag_totals(totals: FullTotals) -> FullTotals:
+    """Return a Capture the Flag game's own totals without their key prefix."""
+    return {
+        name.removeprefix(_CTF_PREFIX): total
+        for name, total in totals.items()
+        if name.startswith(_CTF_PREFIX)
+    }
+
 
 _COUNTER_SHAPES = {
     "deaths": (10,),
@@ -149,7 +204,9 @@ def _matrix(pairs: Array, relation: str) -> Array:
     )
 
 
-def initialize_full(config: EnvConfig, state: EnvState) -> FullTotals:
+def initialize_full(
+    config: EnvConfig, state: EnvState, *, task_mode: int = TASK_MODE_TDM
+) -> FullTotals:
     """Create compact full-metric totals for one episode's initial state.
 
     Parameters
@@ -158,6 +215,11 @@ def initialize_full(config: EnvConfig, state: EnvState) -> FullTotals:
         Exact scalar episode config with ten active-slot flags.
     state : EnvState
         Matching initial Core state, including authored deaths and Traps.
+    task_mode : int, default=TASK_MODE_TDM
+        The game's static task mode. TASK_MODE_CTF also creates the game's
+        Capture the Flag totals (initialize_capture_the_flag), under keys that
+        start with "capture_the_flag/". Other modes create none, so Team
+        Deathmatch's totals and compiled program do not change.
 
     Returns
     -------
@@ -191,6 +253,13 @@ def initialize_full(config: EnvConfig, state: EnvState) -> FullTotals:
     )
     totals["trap_periods"] = initial_traps.astype(jnp.int32)
     totals["initial_dead"] = config.agent_profile.active_mask & ~state.alive_mask
+    if task_mode == TASK_MODE_CTF:
+        totals.update(
+            {
+                _CTF_PREFIX + name: total
+                for name, total in initialize_capture_the_flag().items()
+            }
+        )
     return totals
 
 
@@ -233,7 +302,9 @@ def update_full(
     ----------
     totals : FullTotals
         FullTotals from initialize_full or the preceding update, with
-        unchanged key/leaf structure.
+        unchanged key/leaf structure. When they hold Capture the Flag totals
+        (initialize_full's TASK_MODE_CTF), those are updated too, from this
+        tick's combat quantities, computed once for both.
     config : EnvConfig
         Exact scalar episode config.
     state : EnvState
@@ -515,12 +586,25 @@ def update_full(
         delta[f"{name}_team_coverage"] = team_covered
         delta[f"{name}_team_eligible"] = team_eligible
 
-    return {
+    updated = {
         name: total
         if name == "initial_dead"
         else total + jnp.where(facts.has_transition, delta[name], 0).astype(total.dtype)
         for name, total in totals.items()
+        if not name.startswith(_CTF_PREFIX)
     }
+    if _totals_task_mode(totals) == TASK_MODE_CTF:
+        flags = update_capture_the_flag(
+            _capture_the_flag_totals(totals),
+            config,
+            state,
+            info,
+            quantities,
+            freedom_protected,
+            freedom_eligible,
+        )
+        updated.update({_CTF_PREFIX + name: total for name, total in flags.items()})
+    return updated
 
 
 def _available(value: Array) -> MetricValues:
@@ -535,7 +619,9 @@ def _ratio(numerator: Array, denominator: Array) -> MetricValues:
 
 
 def full_values(
-    totals: FullTotals, config: EnvConfig, priority: MetricValues
+    totals: FullTotals,
+    config: EnvConfig,
+    priority: MetricValues,
 ) -> MetricValues:
     """Read full metrics in fixed catalog order, reusing supplied priority values.
 
@@ -543,6 +629,9 @@ def full_values(
     ----------
     totals : FullTotals
         Scalar-episode FullTotals with its complete initialized key structure.
+        Its keys pick the column list: totals that initialize_full made with
+        TASK_MODE_CTF give a Capture the Flag game's columns, others Team
+        Deathmatch's (metric_columns_for_task_mode).
     config : EnvConfig
         Matching exact scalar config, including active classes/teams.
     priority : MetricValues
@@ -553,8 +642,8 @@ def full_values(
     -------
     MetricValues
         MetricValues with float32 values and boolean availability, each shape
-        (len(METRIC_COLUMNS),). The first len(PRIORITY_METRIC_COLUMNS) entries
-        copy priority exactly.
+        (len(metric_columns_for_task_mode(mode)),), for the totals' mode. The first
+        len(PRIORITY_METRIC_COLUMNS) entries copy priority exactly.
         Invalid entries are unavailable, not measurements of zero; consumers must
         apply valid before publishing them.
 
@@ -974,7 +1063,12 @@ def full_values(
     )
 
     _directed_values(data, stored, expanded, config)
-    return _pack_values(data, config, priority)
+    task_mode = _totals_task_mode(stored)
+    if task_mode == TASK_MODE_CTF:
+        flags = capture_the_flag_data(_capture_the_flag_totals(stored))
+        assert not flags.keys() & data.keys(), "a Capture the Flag stem repeats one"
+        data.update(flags)
+    return _pack_values(data, config, priority, task_mode)
 
 
 def _directed_values(
@@ -1162,14 +1256,18 @@ def _directed_values(
 
 
 @cache
-def _packing_groups() -> tuple[tuple[tuple[MetricScope, str], tuple[int, ...]], ...]:
+def _packing_groups(
+    task_mode: int,
+) -> tuple[tuple[tuple[MetricScope, str], tuple[int, ...]], ...]:
     """Cache fixed catalog indexes grouped by metric scope/stem.
 
-    Return immutable host tuples used during tracing. Grouped gathers avoid
-    building a separate numerical operation for every exported scalar column.
+    Return immutable host tuples used during tracing, for the static task
+    mode's column list. Grouped gathers avoid building a separate numerical
+    operation for every exported scalar column.
     """
     groups: dict[tuple[MetricScope, str], list[int]] = {}
-    for column in METRIC_COLUMNS[len(PRIORITY_METRIC_COLUMNS) :]:
+    columns = metric_columns_for_task_mode(task_mode)
+    for column in columns[len(PRIORITY_METRIC_COLUMNS) :]:
         if column.scope == "team":
             index = column.subjects[0] - 1
         elif column.scope == "team_recipient":
@@ -1183,10 +1281,11 @@ def _packing_groups() -> tuple[tuple[tuple[MetricScope, str], tuple[int, ...]], 
 
 
 @cache
-def _packing_order() -> tuple[int, ...]:
+def _packing_order(task_mode: int) -> tuple[int, ...]:
     """Cache the fixed permutation that restores catalog order after grouped gathers."""
     groups: dict[tuple[MetricScope, str], list[int]] = {}
-    for index, column in enumerate(METRIC_COLUMNS[len(PRIORITY_METRIC_COLUMNS) :]):
+    columns = metric_columns_for_task_mode(task_mode)
+    for index, column in enumerate(columns[len(PRIORITY_METRIC_COLUMNS) :]):
         groups.setdefault((column.scope, column.stem), []).append(index)
     grouped = [index for indices in groups.values() for index in indices]
     return tuple(sorted(range(len(grouped)), key=grouped.__getitem__))
@@ -1196,25 +1295,28 @@ def _pack_values(
     data: dict[tuple[MetricScope, str], MetricValues],
     config: EnvConfig,
     priority: MetricValues,
+    task_mode: int,
 ) -> MetricValues:
     """Pack grouped values and apply config-dependent availability masks.
 
-    data must contain all nonpriority scope/stem entries required by the catalog.
-    Preserve exact supplied priority values; mask inactive sources/recipients,
-    missing required classes, invalid target relationships and unavailable ratios.
-    Return one float32/bool vector pair without writing host tables.
+    data must contain all nonpriority scope/stem entries that task_mode's
+    column list needs (metric_columns_for_task_mode; a static Python int, the
+    same mode the totals were built with). Preserve exact supplied priority
+    values; mask inactive sources/recipients, missing required classes, invalid
+    target relationships and unavailable ratios. Return one float32/bool vector
+    pair in that mode's column order without writing host tables.
     """
     values: list[Array] = []
     valid: list[Array] = []
-    for key, indices in _packing_groups():
+    for key, indices in _packing_groups(task_mode):
         measurement = data[key]
         indices_array = jnp.asarray(indices)
         values.append(measurement.values.reshape(-1)[indices_array])
         valid.append(measurement.valid.reshape(-1)[indices_array])
-    order = jnp.asarray(_packing_order())
+    order = jnp.asarray(_packing_order(task_mode))
     result = jnp.concatenate(values)[order].astype(jnp.float32)
     available = jnp.concatenate(valid)[order]
-    columns = METRIC_COLUMNS[len(PRIORITY_METRIC_COLUMNS) :]
+    columns = metric_columns_for_task_mode(task_mode)[len(PRIORITY_METRIC_COLUMNS) :]
     team_scope = jnp.asarray(
         tuple(c.scope in ("team", "team_recipient") for c in columns)
     )
@@ -1259,7 +1361,11 @@ def _pack_values(
         (required_class == 0) | (classes[source] == required_class),
     )
     recipient_rescue_opportunity = jnp.asarray(
-        tuple(c.scope == "agent" and c.stem == "rescue_opportunities" for c in columns)
+        tuple(
+            c.scope == "agent"
+            and c.stem in ("rescue_opportunities", "rescue_opportunities__carrying")
+            for c in columns
+        )
     )
     available &= ~recipient_rescue_opportunity | team_classes[5, team]
     same_team = (

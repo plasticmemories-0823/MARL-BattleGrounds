@@ -40,7 +40,7 @@ in MARL-BGs.
 
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple, cast
 
@@ -102,7 +102,8 @@ from marl_battlegrounds.baselines.inputs import (
     ACTOR_FEATURE_SIZE,
     ACTOR_INPUT_SCHEMA_VERSION,
     SPAWN_FRAMES,
-    TRAINING_STATE_FEATURE_SIZE,
+    TRAINING_STATE_FEATURE_SIZES,
+    TRAINING_STATE_SCHEMA_VERSION,
     encode_actor_inputs,
     schema_1_actor_input,
     spawn_frame_flag,
@@ -113,17 +114,24 @@ from marl_battlegrounds.baselines.ppo import (
     MLPTorso,
     _actor_group_presence,  # pyright: ignore[reportPrivateUsage]
     _actor_input_schema,  # pyright: ignore[reportPrivateUsage]
+    _ActorStep,  # pyright: ignore[reportPrivateUsage]
     _batch_actor_groups,  # pyright: ignore[reportPrivateUsage]
+    _declare_oracle_step,  # pyright: ignore[reportPrivateUsage]
     _group_dense,  # pyright: ignore[reportPrivateUsage]
     _group_gru,  # pyright: ignore[reportPrivateUsage]
-    _group_order,  # pyright: ignore[reportPrivateUsage]
+    _group_joined,  # pyright: ignore[reportPrivateUsage]
     _grouped_actor_inputs,  # pyright: ignore[reportPrivateUsage]
+    _handed_blocks,  # pyright: ignore[reportPrivateUsage]
+    _handed_features,  # pyright: ignore[reportPrivateUsage]
     _input_scale,  # pyright: ignore[reportPrivateUsage]
+    _merge_joined,  # pyright: ignore[reportPrivateUsage]
     _parameter_sharing,  # pyright: ignore[reportPrivateUsage]
-    _restore_group_rows,  # pyright: ignore[reportPrivateUsage]
+    _scanned_gru,  # pyright: ignore[reportPrivateUsage]
     _spawn_frame,  # pyright: ignore[reportPrivateUsage]
     _update_actor_groups,  # pyright: ignore[reportPrivateUsage]
+    _world_probabilities,  # pyright: ignore[reportPrivateUsage]
 )
+from marl_battlegrounds.core.types import PreviousTimestepActionObservation
 from marl_battlegrounds.evaluation.policy_execution import (
     System,
     SystemInput,
@@ -236,7 +244,8 @@ class QMIXBatch(NamedTuple):
         configured actors stay active.
     training_state : Array
         Float32 (M,S,F_S) world-frame physical state for the mixer only. F_S is
-        TRAINING_STATE_FEATURE_SIZE (920) for real inputs.
+        the run's TRAINING_STATE_FEATURE_SIZES entry for real inputs: 920 in
+        Team Deathmatch, 973 in the other modes.
 
     actor_group : Array or None, default=None
         Optional int32 with active.shape, group IDs 0..4 from raw self classes
@@ -315,47 +324,42 @@ class QMIXScannedGRU(nn.Module):
     """Carry each actor's 256-wide memory through time with the donor's GRU.
 
     Parameters are broadcast across time. Each input row is (embedding, reset,
-    valid), shaped (E,5,256), (E,5) and (E,5). A reset happens before the cell;
-    invalid rows keep their memory. The parent names this module
-    ``ScannedRNN_0`` and its cell ``GRUCell_1``, the donor's parameter paths.
+    valid), shaped (E,5,256), (E,5) and (E,5), with leading T. A reset happens
+    before the cell; invalid rows keep their memory. The parent names this
+    module ``ScannedRNN_0`` and its cell ``GRUCell_1``, the donor's parameter
+    paths.
     """
 
-    @functools.partial(
-        nn.scan,
-        variable_broadcast="params",
-        in_axes=0,
-        out_axes=0,
-        split_rngs={"params": False},
-    )
     @nn.compact
     def __call__(
         self, carry: Array, inputs: tuple[Array, Array, Array]
     ) -> tuple[Array, Array]:
-        """Apply one GRU step with resets before the cell and preserved padding.
+        """Apply the GRU to every step, with resets before the cell and padding kept.
 
         Parameters
         ----------
         carry : Array
-            Float32 (E,5,256) memory immediately before this decision.
+            Float32 (E,5,256) memory immediately before the first step.
         inputs : tuple[Array, Array, Array]
-            Embeddings float32 (E,5,256), episode-reset flags bool (E,5) and
-            valid-decision flags bool (E,5). The scan supplies one time row.
+            Embeddings float32 (T,E,5,256), episode-reset flags bool (T,E,5)
+            and valid-decision flags bool (T,E,5).
 
         Returns
         -------
         tuple[Array, Array]
-            Next memory and cell output, both float32 (E,5,256). Invalid rows
-            keep their old memory and emit zero output.
+            Final memory float32 (E,5,256) and cell outputs float32
+            (T,E,5,256). Invalid rows keep their old memory and emit zero
+            output.
+
+        Notes
+        -----
+        T of one runs Flax's GRUCell step; T above one computes every step's
+        input product in one matrix product before the scan (as ScannedRNN in
+        baselines/ppo.py does), equal to the stepwise form up to float
+        rounding. That product is one extra float32 (T,E,5,768) array held for
+        the sequence.
         """
-        features, resets, valid = inputs
-        before = jnp.where((resets & valid)[..., None], 0.0, carry)
-        updated, output = cast(
-            tuple[Array, Array],
-            nn.GRUCell(features=QMIX_HIDDEN_SIZE, name="GRUCell_1")(before, features),
-        )
-        return jnp.where(valid[..., None], updated, carry), jnp.where(
-            valid[..., None], output, 0.0
-        )
+        return _scanned_gru(self, QMIX_HIDDEN_SIZE, carry, inputs)
 
 
 class RecurrentQNetwork(nn.Module):
@@ -381,6 +385,8 @@ class RecurrentQNetwork(nn.Module):
         valid: Array,
         *,
         actor_group: Array | None = None,
+        handed: Array | None = None,
+        joined: Mapping[str, Array] | None = None,
     ) -> tuple[Array, Array]:
         """Read feature sequences with independent actor memory.
 
@@ -400,6 +406,13 @@ class RecurrentQNetwork(nn.Module):
             Optional int32 (T,E,5) group IDs 0..4. Variables then have a
             leading axis of five independent actor groups. None keeps the
             shared network. Initialize groups by mapping the shared init.
+        handed : Array or None, default=None
+            Optional float32 (T,E,5,K) current-action oracle block, equivalent
+            to ``joined={"handed": handed}``; enters the post-memory layer only.
+        joined : mapping of str to Array, or None, default=None
+            Optional float32 (T,E,5,K) blocks by name (MLPTorso in
+            baselines/ppo.py). They enter the post-memory layer only, never the
+            memory. None, the default, adds no parameter.
 
         Returns
         -------
@@ -410,34 +423,44 @@ class RecurrentQNetwork(nn.Module):
         Raises
         ------
         ValueError
-            input_scale is not a finite positive real number.
+            input_scale is not a finite positive real number, or joined does
+            not match the weights the variables hold.
         """
+        joined = _merge_joined(joined, handed)
         scale = _input_scale(self.input_scale)
         if scale != 1.0:
             features = features * scale
         if actor_group is not None:
             params = self.variables["params"]
-            order, groups, sizes = _group_order(actor_group)
-            x = features.reshape(-1, features.shape[-1])[order]
-            x = nn.relu(_group_dense(x, params["pre_torso"]["Dense_0"], groups, sizes))
-            embedding = _restore_group_rows(x, order, features.shape[:-1])
+            x = nn.relu(
+                _group_dense(features, params["pre_torso"]["Dense_0"], actor_group)
+            )
             carry, embedding = _group_gru(
                 params["ScannedRNN_0"]["GRUCell_1"],
                 carry,
-                embedding,
+                x,
                 resets,
                 valid,
                 actor_group,
             )
-            x = embedding.reshape(-1, embedding.shape[-1])[order]
-            x = nn.relu(_group_dense(x, params["post_torso"]["Dense_0"], groups, sizes))
-            x = _group_dense(x, params["Dense_0"], groups, sizes)
-            return carry, _restore_group_rows(x, order, features.shape[:-1])
+            x = nn.relu(
+                _group_joined(
+                    _group_dense(
+                        embedding, params["post_torso"]["Dense_0"], actor_group
+                    ),
+                    params["post_torso"],
+                    joined,
+                    actor_group,
+                )
+            )
+            return carry, _group_dense(x, params["Dense_0"], actor_group)
         embedding = MLPTorso((QMIX_HIDDEN_SIZE,), name="pre_torso")(features)
         carry, embedding = QMIXScannedGRU(name="ScannedRNN_0")(
             carry, (embedding, resets, valid)
         )
-        embedding = MLPTorso((QMIX_HIDDEN_SIZE,), name="post_torso")(embedding)
+        embedding = MLPTorso((QMIX_HIDDEN_SIZE,), name="post_torso")(
+            embedding, joined=joined
+        )
         values = nn.Dense(NUM_ACTIONS, kernel_init=nn.initializers.orthogonal(0.01))(
             embedding
         )
@@ -567,7 +590,10 @@ def _q_network_variables(key: Array, config: QMIXConfig) -> Tree:
 
 
 def initialize_qmix(
-    key: Array, config: QMIXConfig = DEFAULT_QMIX_CONFIG
+    key: Array,
+    config: QMIXConfig = DEFAULT_QMIX_CONFIG,
+    *,
+    training_state_schema: int = TRAINING_STATE_SCHEMA_VERSION,
 ) -> QMIXTrainState:
     """Create untrained QMIX networks, equal targets and complete Adam states.
 
@@ -582,6 +608,10 @@ def initialize_qmix(
     config : QMIXConfig, default=DEFAULT_QMIX_CONFIG
         Settings for input_scale, parameter_sharing, q_lr and Adam (QMIX does
         not clip gradients).
+    training_state_schema : {2, 3}, default=TRAINING_STATE_SCHEMA_VERSION (2)
+        The run's training-state schema, which sets the mixer's state width:
+        920 features for 2 (Team Deathmatch) and 973 for 3
+        (``baselines.inputs.training_state_schema``).
 
     Returns
     -------
@@ -593,7 +623,7 @@ def initialize_qmix(
     Raises
     ------
     ValueError
-        key is not one Threefry key.
+        key is not one Threefry key, or training_state_schema is not 2 or 3.
 
     Notes
     -----
@@ -603,11 +633,17 @@ def initialize_qmix(
     under ``jax.eval_shape``.
     """
     _check_key(key)
+    if training_state_schema not in TRAINING_STATE_FEATURE_SIZES:
+        raise ValueError(
+            f"Training state schema must be 2 or 3; received {training_state_schema!r}"
+        )
     q_variables = _q_network_variables(key, config)
     mixer_variables = QMixingNetwork().init(
         key,
         jnp.zeros((1, 1, TEAM_SLOTS), jnp.float32),
-        jnp.zeros((1, 1, TRAINING_STATE_FEATURE_SIZE), jnp.float32),
+        jnp.zeros(
+            (1, 1, TRAINING_STATE_FEATURE_SIZES[training_state_schema]), jnp.float32
+        ),
     )
     return QMIXTrainState(
         q_variables,
@@ -1007,6 +1043,95 @@ def _apply_q_actor(
     return SystemOutput(decode_actions(indices), memory)
 
 
+def _q_step(  # pyright: ignore[reportUnusedFunction] - Used by the current-action oracle.
+    variables: QMIXActorVariables,
+    memory: Array,
+    inputs: SystemInput,
+    keys: Array,
+    *,
+    input_scale: float,
+    spawn_frame_index: int,
+    handed: PreviousTimestepActionObservation | None = None,
+) -> _ActorStep:
+    """Run QMIX's actor once and keep its epsilon-greedy distribution.
+
+    Arguments are _apply_q_actor's (see there). handed is the current-action
+    oracle's optional rows (B,5,[5,part]) in world directions, mirrored with the
+    actor's view; they enter the post-memory layer only. None, which every
+    ordinary System call uses, gives exactly _apply_q_actor's result. The
+    distribution is action_probabilities' epsilon-greedy one, returned in world
+    directions; log_prob is the log of the chosen index's probability.
+    """
+    actors, frame_mask = inputs.actors, inputs.action_mask
+    flag: Array | None = None
+    spawn_frame = SPAWN_FRAMES[spawn_frame_index]
+    if spawn_frame != "world":
+        flag = spawn_frame_flag(actors, spawn_frame)
+        actors, frame_mask = mirror_team_view(
+            actors,
+            frame_mask,
+            flag,
+            obstacle_partners=team_obstacle_partners(actors),
+        )
+    features = encode_actor_inputs(actors)
+    block = _handed_features(handed, flag)
+    valid = jnp.broadcast_to(inputs.valid[:, None], inputs.active_mask.shape)
+    starts = jnp.broadcast_to(inputs.episode_start[:, None], inputs.active_mask.shape)
+    memory, values = cast(
+        tuple[Array, Array],
+        RecurrentQNetwork(input_scale=input_scale).apply(
+            variables.params,
+            memory,
+            features[None],
+            starts[None],
+            valid[None],
+            joined=_handed_blocks(None if block is None else block[None]),
+        ),
+    )
+    return _epsilon_greedy_step(
+        values[0],
+        categorical_action_mask(frame_mask),
+        keys,
+        variables.epsilon,
+        flag,
+        memory,
+    )
+
+
+def _epsilon_greedy_step(
+    values: Array,
+    mask: Array,
+    keys: Array,
+    epsilon: Array,
+    flag: Array | None,
+    memory: Tree,
+) -> _ActorStep:
+    """Draw epsilon-greedy indices and keep the distribution they come from.
+
+    values are float32 (B,5,198) action values and mask the bool (B,5,198)
+    categorical mask, both in the frame the actor chose in; keys are B lane keys,
+    split into five actor streams as every QMIX hook does; epsilon is the 0-d
+    exploration rate; flag is the bool (B,5) spawn-frame flag, or None for world
+    directions. Indices and the epsilon-greedy distribution (action_probabilities)
+    are returned in world directions; log_prob is the log of each chosen index's
+    probability.
+    """
+    actor_keys = jax.vmap(functools.partial(jax.random.split, num=TEAM_SLOTS))(keys)
+    indices = _explore(greedy_actions(values, mask), mask, actor_keys, epsilon)
+    probabilities = action_probabilities(values, mask, epsilon)
+    log_prob = jnp.log(
+        jnp.take_along_axis(probabilities, indices[..., None], axis=-1)[..., 0]
+    )
+    if flag is None:
+        return _ActorStep(indices, memory, log_prob, probabilities)
+    return _ActorStep(
+        mirror_action_indices(indices, flag),
+        memory,
+        log_prob,
+        _world_probabilities(probabilities, flag),
+    )
+
+
 @functools.lru_cache(maxsize=16)
 def _q_actor_apply(
     scale: float, spawn_frame: str
@@ -1042,6 +1167,10 @@ def _q_actor_apply(
             spawn_frame_index=spawn_frame_index,
         )
 
+    _declare_oracle_step(
+        apply,
+        functools.partial(_q_step, input_scale=scale, spawn_frame_index=frame_index),
+    )
     return apply
 
 
@@ -1151,7 +1280,58 @@ def _grouped_qmix_actor_apply(
             indices = mirror_action_indices(indices, flag)
         return SystemOutput(decode_actions(indices), next_memory)
 
+    _declare_oracle_step(
+        apply,
+        functools.partial(
+            _grouped_q_step,
+            input_scale=scale,
+            spawn_frame_index=SPAWN_FRAMES.index(frame),
+            parameter_sharing_index=_PARAMETER_SHARING.index(sharing),
+        ),
+    )
     return apply
+
+
+def _grouped_q_step(
+    variables: QMIXActorVariables,
+    memory: Array,
+    inputs: SystemInput,
+    keys: Array,
+    *,
+    input_scale: float,
+    spawn_frame_index: int,
+    parameter_sharing_index: int,
+    handed: PreviousTimestepActionObservation | None = None,
+) -> _ActorStep:
+    """Run QMIX's grouped actor (per-class or per-agent weights) with its distribution.
+
+    Arguments are the grouped hook's (see _grouped_qmix_actor_apply), settings by
+    index into SPAWN_FRAMES and _PARAMETER_SHARING. handed is the current-action
+    oracle's optional rows (B,5,[5,part]) in world directions, mirrored with the
+    actor's view; each row's own group reads it at the post-memory layer. None,
+    which every ordinary System call uses, gives exactly the hook's result.
+    """
+    features, mask, groups, flag = _grouped_actor_inputs(
+        inputs, _PARAMETER_SHARING[parameter_sharing_index], spawn_frame_index
+    )
+    block = _handed_features(handed, flag)
+    valid = jnp.broadcast_to(inputs.valid[:, None], inputs.active_mask.shape)
+    starts = jnp.broadcast_to(inputs.episode_start[:, None], inputs.active_mask.shape)
+    next_memory, values = cast(
+        tuple[Array, Array],
+        RecurrentQNetwork(input_scale=input_scale).apply(
+            variables.params,
+            memory,
+            features[None],
+            starts[None],
+            valid[None],
+            actor_group=groups[None],
+            joined=_handed_blocks(None if block is None else block[None]),
+        ),
+    )
+    return _epsilon_greedy_step(
+        values[0], mask, keys, variables.epsilon, flag, next_memory
+    )
 
 
 def make_qmix_system(
@@ -1189,9 +1369,9 @@ def make_qmix_system(
     checkpoint : str or None, default=None
         Optional identity label. No file is opened.
     actor_input_schema : int, default=ACTOR_INPUT_SCHEMA_VERSION
-        Actor input schema the weights were trained on: 2, the current
-        5,165-feature schema (the default), or 1 for Q-networks trained before
-        Red Zone (5,164 features). Schema 1 picks the cached
+        Actor input schema the weights were trained on: 2, the 5,165-feature
+        schema that every mode records (the default); or 1 for Q-networks
+        trained before Red Zone (5,164 features). Schema 1 picks the cached
         _schema_1_q_actor_apply hook once here, so the actor sees and acts
         exactly as before. The factory does not compare the weights' width
         with the schema.
@@ -1224,7 +1404,7 @@ def make_qmix_system(
         else _q_actor_apply
     )
     sharing = _parameter_sharing(parameter_sharing)
-    if sharing != "all" and actor_input_schema != ACTOR_INPUT_SCHEMA_VERSION:
+    if sharing != "all" and actor_input_schema == 1:
         raise ValueError("Grouped actors require the current actor input schema")
     apply = _declare_lane_independent(
         hook(scale, frame)
@@ -1343,10 +1523,11 @@ def update_qmix(
     update each actor group and the mixer separately, using the same joint
     loss. No mode clips gradients; metrics.grad_norm is the raw global norm of
     the joint gradients, computed inside this compiled step. A group with no
-    eligible left-row utility keeps its parameters, complete optimizer state
-    and target exactly. A hard copy uses the run-wide step count before the
-    step (copies at 0, 200, 400, ...); the soft rule blends with tau after
-    every step. Pure JAX; wrap in jit with a fixed config.
+    eligible left-row utility keeps its parameters and complete optimizer
+    state exactly, and the soft rule leaves its target alone. A hard copy uses
+    the run-wide step count before the step (copies at 0, 200, 400, ...) and
+    copies every group, absent ones included; the soft rule blends with tau
+    after every step. Pure JAX; wrap in jit with a fixed config.
     """
     m, _ = _check_batch(batch)
     valid = batch.valid
@@ -1368,7 +1549,12 @@ def update_qmix(
         else jnp.where(valid[..., None, None], batch.actor_features, 0.0)
     )
     mask = jnp.where(valid[..., None, None], batch.action_mask, neutral)
-    actions = jnp.where(valid[..., None], batch.actions, 0)
+    # A fixed teammate's choice is never learned from, so it may be any number.
+    actions = jnp.where(
+        valid[..., None] if batch.learner_active is None else valid[..., None] & owned,
+        batch.actions,
+        0,
+    )
     rewards = jnp.where(valid, batch.rewards, 0.0)
     if config.reward_scale != 1.0:
         # The scale is static, so the default keeps the unscaled program.
@@ -1473,11 +1659,14 @@ def update_qmix(
             target_mixer = optax.incremental_update(
                 online_mixer, train_state.target_mixer, config.tau
             )
-        if present is not None:
+        # A soft update moves a target only when its group trained. A hard update copies
+        # every group on its clock: an absent group's online weights may have moved
+        # since the last copy, and the next chance is a whole period away.
+        if present is not None and not config.hard_update:
             target_present = present
 
             def keep_absent(new: Array, old: Array) -> Array:
-                """Keep an absent actor group's target on the shared target clock."""
+                """Keep the target of a group with no eligible row in this batch."""
                 return jnp.where(
                     target_present.reshape((5,) + (1,) * (new.ndim - 1)), new, old
                 )

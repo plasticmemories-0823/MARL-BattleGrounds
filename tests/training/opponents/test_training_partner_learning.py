@@ -4,9 +4,11 @@ Frozen partners act in physical slots while all six built-in learners update
 only their assigned slots. Native reward, shaping and custom adjustments keep
 their own meanings. Compact Q rows retain ownership without storing duplicate
 custom rewards. PPO ignores partner values and action probabilities in every
-learning statistic. The public partner example trains repeated-class rosters,
-selects an actor through deployed-team validation, reloads it and evaluates
-each frozen partner as a separate composed team. Its software fixture narrows
+learning statistic; with critic_use_uncontrolled its critic also learns from
+partners' rewards and values while its actor still ignores them. The public
+partner example trains repeated-class rosters, selects an actor through
+deployed-team validation, reloads it and evaluates each frozen partner as a
+separate composed team. Its software fixture narrows
 validation to one map while keeping real 300-step games; the runnable example
 keeps all five development maps. CPU checks prove integration, not learned
 behavior or speed.
@@ -15,6 +17,7 @@ behavior or speed.
 # pyright: reportPrivateUsage=false
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -190,6 +193,7 @@ def test_partner_slots_keep_physical_inputs_but_only_owned_slots_learn(
             assert bool(learner._behavior_valid(rollout))
             if method == "ff_ippo":
                 _check_ppo_partner_independence(state, batch, settings, method)
+                _check_critic_reads_uncontrolled_rows(state, rollout, settings, method)
                 outputs = rows.learning_outputs._replace(
                     log_prob=jnp.where(
                         rows.active & ~rows.learner_active,
@@ -273,6 +277,43 @@ def _check_ppo_partner_independence(
     assert not np.asarray(metrics.critic_samples).any()
 
 
+def _check_critic_reads_uncontrolled_rows(
+    state: learner.LearnerState,
+    rollout: Tree,
+    settings: ppo.PPOConfig,
+    method: str,
+) -> None:
+    settings = replace(settings, critic_use_uncontrolled=True)
+    batch, _ = learner.build_ppo_batch(state, rollout, ppo=settings, method=method)
+    assert batch.learner_active is not None
+    partner = batch.active & ~batch.learner_active
+    assert np.asarray(batch.rewards)[np.asarray(partner)].any()
+    numerical = learner._ppo_state(state)
+    update = cast(
+        Callable[..., Tree],
+        jax.jit(partial(ppo.update_ppo, config=settings, method=method)),
+    )
+    key = jax.random.key(915)
+    wanted, metrics = update(numerical, batch, key)
+    scored = np.asarray(batch.valid)[..., None] & np.asarray(batch.active)
+    assert int(np.sum(metrics.critic_samples)) == settings.epochs * int(scored.sum())
+    changed = batch._replace(
+        actions=jnp.where(partner, 2**20, batch.actions),
+        old_log_prob=jnp.where(partner, -1e6, batch.old_log_prob),
+        rewards=jnp.where(partner, 100.0, batch.rewards),
+    )
+    moved, _ = update(numerical, changed, key)
+    _equal(moved.actor_params, wanted.actor_params)
+    assert not all(
+        np.array_equal(left, right)
+        for left, right in zip(
+            jax.tree.leaves(moved.critic_params),
+            jax.tree.leaves(wanted.critic_params),
+            strict=True,
+        )
+    )
+
+
 @pytest.mark.parametrize(
     ("method", "sharing"),
     [
@@ -282,6 +323,7 @@ def _check_ppo_partner_independence(
         ("ff_ippo", "none"),
         ("qmix", "class"),
         ("pqn_vdn", "all"),
+        ("pqn_iql", "all"),
     ],
 )
 def test_public_partner_example_reassembles_saved_actor_with_every_partner(
@@ -313,7 +355,7 @@ def test_public_partner_example_reassembles_saved_actor_with_every_partner(
     starts, ends = capture_runs(monkeypatch)
     root = tmp_path / "partners"
     report = partner_training.run(root, method=method, parameter_sharing=sharing)
-    assert report["completed_env_steps"] == (10 if method == "pqn_vdn" else 4)
+    assert report["completed_env_steps"] == (10 if method.startswith("pqn") else 4)
     assert report["completed_updates"] == 1
     assert report["learner_slots"] == [0, 2]
     saved = checkpoints.read_checkpoint_details(report["full_checkpoint"])
@@ -324,7 +366,9 @@ def test_public_partner_example_reassembles_saved_actor_with_every_partner(
     ]
     assert saved["collection"]["partner_members"][1].get("reference") is None
     config = saved["metadata"]["config"]
-    family = "qmix" if method == "qmix" else "pqn" if method == "pqn_vdn" else "ppo"
+    family = (
+        "qmix" if method == "qmix" else "pqn" if method.startswith("pqn") else "ppo"
+    )
     assert config[family]["parameter_sharing"] == sharing
     assert config["curriculum"][0]["rosters"] == report["rosters"]
     deployment = saved["metadata"]["validation_deployment"]
@@ -338,7 +382,7 @@ def test_public_partner_example_reassembles_saved_actor_with_every_partner(
         trained.opt_state[0]
         if method == "qmix"
         else trained.opt_state
-        if method in {"qmix", "pqn_vdn"}
+        if method.startswith("pqn")
         else trained.actor_opt_state
     )
     expected = (
@@ -398,7 +442,7 @@ def test_public_partner_example_reassembles_saved_actor_with_every_partner(
     assert len(identities) == 2
     resumed = train(
         resume_from=report["full_checkpoint"],
-        partners={"scripted": "tdm-alpha", "custom": partner_training.load_idle()},
+        partners={"scripted": "tdm-alpha-v2", "custom": partner_training.load_idle()},
     )
     assert resumed.selected_actor == Path(report["actor"])
     assert resumed.completed_updates == report["completed_updates"]

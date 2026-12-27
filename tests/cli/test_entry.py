@@ -26,23 +26,28 @@ Step 4 accepts a uv.lock only when every marl-battlegrounds in it is a release
 from PyPI's index, with each file that version's own file on PyPI's file
 server; any released version passes, older or newer (1.0.0, 1.0.1, 1.2.0). It
 refuses a missing package, a Git, folder or other-index source, and a file
-elsewhere or of another package. A missing or bad uv.lock fails step 4 before
-anything is installed. uv sync runs behind sandbox(clone, True). A released
-name downloads through the entry's own models download into the check's
-HF_HOME, behind sandbox(clone, True) with the caller's offline settings
-removed, then once more offline behind sandbox(clone, False). An outside
-hf:// address downloads in a child of the check's own isolated Python, behind
-no sandbox, and that child's code fails a path with no files. A failed
-download fails step 4, and so does running past step 4's hour. Children in
-steps 5 to 7 run behind sandbox(clone, False) with exactly
-entry_environment(clone, offline=True), HF_HOME, HF_HUB_OFFLINE and
-WANDB_MODE=offline included (online children drop the last two),
-and step 7's sealed export writes inside the clone before the check copies it
-to the work folder's model.zip; a link there is refused, so the check never
-copies a file the link points to. A built-in run's choice is read by a sealed
-child (its code reports an own loop as no built-in run), never by the check
-itself. A committed link that points outside the repository fails step 2,
-while one that stays inside passes.
+elsewhere or of another package. A missing or bad uv.lock, or one without a
+CUDA build of JAX, fails step 4 before anything is installed or downloaded. An
+outside hf:// address downloads first, in a child of the check's own isolated
+Python behind no sandbox, with nothing of the clone on its PATH, into an
+HF_HOME that the check has just made; that child's code fails a path with no
+files. So no link that the entry leaves there, to a folder outside the clone or
+to nothing, is followed, and a commit that already holds that folder is
+refused. Then uv sync runs behind sandbox(clone, True). A released name
+downloads through the entry's own models download into the check's HF_HOME,
+behind sandbox(clone, True) with the caller's offline settings removed, then
+once more offline behind sandbox(clone, False). An entry with no starting
+models downloads nothing. A failed download fails step 4, and so does running
+past step 4's hour. Children in steps 5 to 7 run behind sandbox(clone, False)
+with exactly entry_environment(clone, offline=True), HF_HOME, HF_HUB_OFFLINE
+and WANDB_MODE=offline included (online children drop the last two), and step
+7's sealed export writes inside the clone before the check copies it to the
+work folder's model.zip; a link there is refused, so the check never copies a
+file the link points to. The output folder, and a built-in run's choice in it,
+are read by a sealed child (its code reports an own loop as no built-in run),
+never by the check itself, so a link that training leaves there shows nothing
+outside the seal. A committed link that points outside the repository fails
+step 2, while one that stays inside passes.
 
 After step 5 the waiting rule holds: a run stopped at its time limit with
 nothing saved to enter (an empty own-loop output folder, or a built-in run
@@ -152,6 +157,7 @@ def _form_text_fields() -> set[str]:
 
 def _own_loop(checker: entry._Checker) -> None:
     checker.builtin_run, checker.choice = False, None
+    checker.wrote_files = any(checker.clone.glob("runs/entry/*"))
 
 
 @pytest.fixture
@@ -346,6 +352,9 @@ def test_step_4_refuses_a_bad_lock_before_installing(
     (starter / "uv.lock").write_text(lines + "\n")
     with pytest.raises(entry._StepFailedError, match="not from PyPI"):
         checker.step_4()
+    (starter / "uv.lock").write_text(LOCK.replace("jax-cuda13-plugin", "jaxlib"))
+    with pytest.raises(entry._StepFailedError, match="no CUDA build of JAX"):
+        checker.step_4()
 
 
 def test_downloads_and_children_run_behind_the_sandbox(
@@ -379,7 +388,7 @@ def test_downloads_and_children_run_behind_the_sandbox(
     (starter / "uv.lock").write_text(LOCK)
     checker = _checker(starter, sandbox=sandbox)
     assert "2 starting models downloaded" in checker.step_4()
-    (sync, _, _, _), online, offline, outside = calls
+    outside, (sync, _, _, _), online, offline = calls
     assert sync == ["sealed", "online", "uv", "sync", "--locked"]
     for (command, cwd, env, timeout), sealed in (
         (online, "online"),
@@ -392,7 +401,10 @@ def test_downloads_and_children_run_behind_the_sandbox(
         assert 0 < timeout <= 3600
     command, cwd, env, _ = outside
     assert command == [sys.executable, "-I", "-c", entry._FETCH_CODE, OUTSIDE]
-    assert cwd == starter.parent and "HF_HUB_OFFLINE" not in env
+    assert cwd == starter.parent and env["HF_HUB_OFFLINE"] == "0"
+    assert env["PATH"] == os.environ["PATH"] and "VIRTUAL_ENV" not in env
+    ours = OUTSIDE.replace("someone", "marl-battlegrounds")
+    assert entry._is_outside(OUTSIDE) and not entry._is_outside(ours)
     assert env["HF_HOME"] == str(checker.hf_home)
     calls.clear()
     assert "Exported" in checker.step_7()
@@ -418,10 +430,88 @@ def test_downloads_and_children_run_behind_the_sandbox(
     monkeypatch.setattr(entry, "_run", run)
     reply[0] = (1, "", "no such model")
     with pytest.raises(entry._StepFailedError, match="no such model"):
-        checker.fetch(QMIX, time.monotonic() + 60)
+        checker.fetch_released(QMIX, time.monotonic() + 60)
     reply[0] = (None, "", "")
     with pytest.raises(entry._StepFailedError, match="more than 1 hour"):
-        checker.fetch(QMIX, time.monotonic() + 60)
+        checker.fetch_released(QMIX, time.monotonic() + 60)
+
+
+@pytest.mark.parametrize("target", ["private", "nothing"])
+@pytest.mark.parametrize(
+    "place", ["", "hub", "hub/models--someone--big-model/blobs", "hub/.locks"]
+)
+def test_our_download_follows_no_link_the_install_leaves(
+    starter: Path, monkeypatch: pytest.MonkeyPatch, place: str, target: str
+) -> None:
+    private = starter.parent / "private"
+    private.mkdir()
+    cache = starter / ".entry-check-hf"
+    model = cache / "hub/models--someone--big-model"
+    ran: list[str] = []
+
+    def run(
+        command: Sequence[str], *, env: dict[str, str], **_: object
+    ) -> tuple[int, str, str]:
+        if command[0] == sys.executable:
+            assert env["HF_HOME"] == str(cache)
+            for name in ("blobs/hash", "snapshots/commit/weights"):
+                (model / name).parent.mkdir(parents=True, exist_ok=True)
+            (cache / "hub/.locks").mkdir(exist_ok=True)
+            (model / "blobs/hash").write_text("weights")
+            (model / "snapshots/commit/weights").symlink_to("../../blobs/hash")
+            ran.append("our download")
+        elif "sync" in command:
+            planted = cache / place
+            if planted.exists():
+                planted.rename(starter / "aside")
+            planted.parent.mkdir(parents=True, exist_ok=True)
+            planted.symlink_to(starter.parent / target)
+            ran.append("install")
+        return 0, "", ""
+
+    def found(name: str) -> str:
+        return f"/usr/bin/{name}"
+
+    monkeypatch.setattr(entry.shutil, "which", found)
+    monkeypatch.setattr(entry, "_run", run)
+    _write_entry(starter, starting_models=[QMIX, OUTSIDE])
+    (starter / "uv.lock").write_text(LOCK)
+    assert "2 starting models downloaded" in _checker(starter).step_4()
+    assert ran == ["our download", "install"]
+    assert not any(private.iterdir()) and not (starter.parent / "nothing").exists()
+
+
+def test_step_4_makes_the_model_folder_itself(
+    starter: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[Sequence[str]] = []
+
+    def run(command: Sequence[str], **_: object) -> tuple[int, str, str]:
+        commands.append(command)
+        return 0, "", ""
+
+    def found(name: str) -> str:
+        return f"/usr/bin/{name}"
+
+    monkeypatch.setattr(entry.shutil, "which", found)
+    monkeypatch.setattr(entry, "_run", run)
+    (starter / "uv.lock").write_text(LOCK)
+    checker = _checker(starter)
+    for commit in (
+        lambda: checker.hf_home.symlink_to("missing"),
+        lambda: checker.hf_home.symlink_to("README.md"),
+        checker.hf_home.touch,
+    ):
+        commit()
+        with pytest.raises(entry._StepFailedError, match=r"Remove \.entry-check-hf"):
+            checker.step_4()
+        checker.hf_home.unlink()
+    assert commands == []
+    assert "0 starting models downloaded" in checker.step_4()
+    assert commands == [["uv", "sync", "--locked"]]
+    assert checker.hf_home.is_dir() and not any(checker.hf_home.iterdir())
+    with pytest.raises(entry._StepFailedError, match=r"Remove \.entry-check-hf"):
+        checker.step_4()
 
 
 def test_an_outside_path_with_no_files_fails_its_download(
@@ -443,6 +533,15 @@ def test_an_outside_path_with_no_files_fails_its_download(
         else:
             with pytest.raises(SystemExit, match="has no file or folder weightsx"):
                 exec(entry._FETCH_CODE, {})
+
+
+def test_a_changed_file_is_named_in_full(starter: Path) -> None:
+    (starter / "entry.yaml").write_text("changed")
+    (starter / "new file.txt").write_text("new")
+    with pytest.raises(entry._StepFailedError) as refused:
+        entry._Checker(str(starter), None, starter.parent, 0.05, None).step_1(starter)
+    assert "first: entry.yaml; " in str(refused.value)
+    assert "new file.txt" in str(refused.value)
 
 
 def test_a_run_with_nothing_saved_waits_only_when_stopped(
@@ -660,20 +759,79 @@ def test_check_and_submit(
     assert entry._remote_url(starter, commit) == "https://github.com/t/e"
 
 
-def test_the_choice_is_read_by_a_sealed_child(
+@pytest.mark.parametrize(
+    ("address", "link"),
+    [
+        (address, "https://github.com/owner/repo")
+        for address in (
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo.git",
+            "https://github.com/owner/repo/",
+            "https://github.com/owner/repo.git/",
+            "https://me:FAKE@github.com/owner/repo.git/",
+            "git@github.com:owner/repo.git",
+            "git@github.com:/owner/repo.git/",
+            "git@ssh.github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo.git",
+            "ssh://git@github.com:22/owner/repo.git",
+            "ssh://git@ssh.github.com:443/owner/repo.git",
+            "ssh://github.com/owner/repo/",
+        )
+    ]
+    + [
+        ("https://git.example.org:8443/a/b.git", "https://git.example.org:8443/a/b"),
+        (
+            "https://me:FAKE@git.example.org:8443/a/b.git",
+            "https://git.example.org:8443/a/b",
+        ),
+        ("ssh://git@git.example.org:2222/a/b.git", "https://git.example.org/a/b"),
+        ("git@git.example.org:a/b/c.git", "https://git.example.org/a/b/c"),
+    ],
+)
+def test_the_web_link_of_every_common_remote_address(
+    starter: Path, address: str, link: str
+) -> None:
+    commit = _git(starter, "rev-parse", "HEAD")
+    _git(starter, "remote", "add", "origin", address)
+    _git(starter, "update-ref", "refs/remotes/origin/main", commit)
+    assert entry._remote_url(starter, commit) == link
+
+
+def test_the_output_folder_is_read_by_a_sealed_child(
     starter: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    output, private = starter / "runs/entry", starter.parent / "private"
+    private.mkdir()
+    (private / "secret.txt").write_text("secret")
+    output.parent.mkdir()
+    output.symlink_to(private)
+    answer: dict[str, Any] = {"builtin": False, "choice": None, "saved": False}
+
     def answered(*args: object, **kwargs: object) -> tuple[int, dict[str, Any], str]:
-        assert args[1:3] == (entry._CHOICE_CODE, str(starter / "runs/entry"))
-        return 0, {"builtin": True, "choice": "/clone/runs/entry/actors/a"}, ""
+        assert args[1:3] == (entry._CHOICE_CODE, str(output))
+        return 0, answer, ""
 
     monkeypatch.setattr(entry._Checker, "python", answered)
     checker = _checker(starter)
     checker.find_choice()
+    assert checker.saved() is None
+    answer["saved"] = True
+    checker.find_choice()
+    assert checker.saved() == "The output folder runs/entry holds the run's saves."
+    answer.update(builtin=True, choice="/clone/runs/entry/actors/a")
+    checker.find_choice()
     assert checker.builtin_run and checker.choice == Path("/clone/runs/entry/actors/a")
-    monkeypatch.setattr(sys, "argv", ["-c", str(starter / "runs/entry")])
-    exec(entry._CHOICE_CODE, {})
-    assert json.loads(capsys.readouterr().out) == {"builtin": False, "choice": None}
+    output.unlink()
+    monkeypatch.setattr(sys, "argv", ["-c", str(output)])
+    for make, saved in (
+        (lambda: None, False),
+        (output.mkdir, False),
+        ((output / "model.zip").touch, True),
+    ):
+        make()
+        exec(entry._CHOICE_CODE, {})
+        read = json.loads(capsys.readouterr().out)
+        assert read == {"builtin": False, "choice": None, "saved": saved}
 
 
 def test_a_committed_link_out_of_the_repository_fails_step_2(

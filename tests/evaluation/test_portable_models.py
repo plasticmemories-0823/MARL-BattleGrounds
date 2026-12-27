@@ -16,7 +16,8 @@ Contracts checked with a tiny untrained per-agent Policy on CPU:
   a home folder with a GPU id as its checkpoint label exports with labels and
   passes the shared local-path rule;
 - tampered, padded and non-format files are refused or recognized;
-- host Policies are refused;
+- host Policies are refused, and a saved HAPPO actor is refused by name under
+  class and slot sharing, with no file left behind;
 - a loaded file says how it chooses actions: a file of a PPO family is
   stochastic, a QMIX or PQN-VDN file is deterministic, and a file made from a
   Policy, or a System that copies a loaded file's record but not its hook,
@@ -328,7 +329,7 @@ def test_shared_files_name_no_folder_on_the_exporting_computer(
     clean = signed(body)
     assert portable_models._shareable_description(clean) is clean
 
-    gpu = "GPU-6b11a0c4-14e8-6782-8932-1df56d599796"
+    gpu = "GPU-00000000-1111-2222-3333-444444444444"
     policy = marl_bgs.Policy(
         "/home/sam/runs/tiny",
         _apply,
@@ -350,6 +351,49 @@ def test_host_policies_are_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="only JAX Policies"):
         portable_models.export_model(host, tmp_path / "host.zip")
     assert not Path(tmp_path / "host.zip").exists()
+
+
+@pytest.mark.parametrize("sharing", ["class", "none"])
+def test_a_saved_happo_actor_is_refused_by_name(sharing: str, tmp_path: Path) -> None:
+    from marl_battlegrounds.baselines.ppo import PPOConfig, initialize_ppo
+    from marl_battlegrounds.training.checkpoints import export_system, load_system
+
+    weights = initialize_ppo(
+        jax.random.key(5),
+        config=PPOConfig(parameter_sharing=cast(Any, sharing)),
+        method="happo",
+    ).actor_params
+    folder = export_system(
+        weights,
+        tmp_path / "actor",
+        metadata={"run_id": "t", "seed": 5, "env_steps": 4, "checkpoint_id": "1" * 64},
+        spawn_frame="world",
+        method="happo",
+        parameter_sharing=sharing,
+    )
+    assert isinstance(load_system(folder), System)
+    with pytest.raises(ValueError, match="HAPPO trains one actor per class or slot"):
+        portable_models.export_model(folder, tmp_path / "actor.zip")
+    assert not (tmp_path / "actor.zip").exists()
+
+
+def test_a_relative_actor_folder_exports_the_same_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marl_battlegrounds.baselines.ppo import initialize_ppo
+    from marl_battlegrounds.training.checkpoints import export_system
+
+    folder = export_system(
+        initialize_ppo(jax.random.key(5), method="ff_ippo").actor_params,
+        tmp_path / "actor",
+        metadata={"run_id": "t", "seed": 5, "env_steps": 4, "checkpoint_id": "1" * 64},
+        spawn_frame="world",
+        method="ff_ippo",
+    )
+    monkeypatch.chdir(tmp_path)
+    near = portable_models.export_model("actor", "near.zip")
+    far = portable_models.export_model(folder, tmp_path / "far.zip")
+    assert near.read_bytes() == far.read_bytes()
 
 
 @pytest.mark.skipif(

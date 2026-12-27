@@ -1,10 +1,13 @@
 """Check the scenarios experiment stage and shared authored-start preparation.
 
-Contracts: the evaluator builds one authored scenario start per batch for lanes
-that share the same start and configuration, keeps ordinary resets per lane, and
-stacks one row per lane; the packaged scenarios settings compose to the four
-built-in systems by default, to the nine-system Season 0 field plus Random
-with +field=season_0, whose six learned systems are the released model names,
+Contracts: the evaluator builds one authored scenario start for lanes that share
+the same start and configuration (the same start under another configuration is
+built again), reuses it for later batches given the same cache (one evaluate
+call) and builds it again for a new one, keeps ordinary
+resets per lane, and stacks one row per lane; the packaged scenarios settings
+compose to the four built-in systems by default, to the nine-system Season 0
+field plus Random with +field=season_0, whose six learned systems are the
+released model names,
 and with +field=season_0_local to the same field with models_dir filled into
 the six actor paths; the stage counts
 wins, draws and losses from Team A's outcome column and writes results.csv and
@@ -12,8 +15,9 @@ results.md in system order. The scenario_analysis stage's Fisher's exact test
 matches known p-values and rejects impossible counts; it matches full-metrics
 rows to games by episode ID, counts each starting agent's deaths and Ultimate
 use per outcome with the scenario's starting health and cooldown, counts game
-lengths per outcome, and summarizes losses within two ticks. Fakes replace
-games, so no JAX program is compiled.
+lengths per outcome, and summarizes losses within two ticks. Unit tests use
+fakes to isolate logic, and a tiny unmocked CPU smoke test runs the real
+evaluator and analysis on Scenario 5.
 """
 
 import importlib
@@ -41,7 +45,7 @@ def composed(*overrides: str) -> DictConfig:
         return compose(config_name="scenarios", overrides=list(overrides))
 
 
-def test_shared_authored_start_is_built_once_per_batch(
+def test_shared_authored_start_is_built_once_per_evaluate_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[object, object]] = []
@@ -55,25 +59,31 @@ def test_shared_authored_start_is_built_once_per_batch(
 
     monkeypatch.setattr(evaluate.core, "initialize_scenario_state", start)
     monkeypatch.setattr(evaluate.core, "reset", reset)
-    authored, config = object(), object()
+    authored, config, other = object(), object(), object()
     specs = [SimpleNamespace(initial_state=authored, env_config=config)] * 3
     specs.append(SimpleNamespace(initial_state=None, env_config=config))
-    snapshot = evaluate._initial_snapshots(specs, jnp.zeros((4, 2), jnp.uint32))  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    specs.append(SimpleNamespace(initial_state=authored, env_config=other))
+    starts: dict[tuple[int, int], Any] = {}
+    keys = jnp.zeros((5, 2), jnp.uint32)
+    snapshot = evaluate._initial_snapshots(specs, keys, starts)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    evaluate._initial_snapshots(specs[2:], keys[2:], starts)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
 
-    assert calls == [(authored, config)]
+    assert calls == [(authored, config), (authored, other)]
+    evaluate._initial_snapshots(specs[:1], keys[:1], {})  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    assert len(calls) == 3
     assert snapshot is not None
     state = np.asarray(snapshot[0])
-    assert state.shape == (4, 3)
-    np.testing.assert_array_equal(state[:3], np.tile(np.arange(3.0), (3, 1)))
+    assert state.shape == (5, 3)
+    np.testing.assert_array_equal(state[[0, 1, 2, 4]], np.tile(np.arange(3.0), (4, 1)))
     np.testing.assert_array_equal(state[3], np.full(3, 9.0))
 
 
 def test_default_and_season_0_fields_compose() -> None:
     default = composed("output_dir=out")
     assert [entry.method for entry in default.systems] == [
-        "tdm-beta",
-        "tdm-gamma",
-        "tdm-alpha",
+        "tdm-beta-v2",
+        "tdm-gamma-v2",
+        "tdm-alpha-v2",
         "random",
     ]
     assert list(default.scenario_ids) == list(range(1, 9))
@@ -187,3 +197,21 @@ def test_analysis_counts_deaths_ultimates_and_lengths(
     summary = (tmp_path / "a.md").read_text(encoding="utf-8")
     assert "2 of 2 (100.0%) of those ended within two ticks" in summary
     assert "Priest (1 HP at the start) 2 of 2 (100.0%)" in summary
+
+
+def test_unmocked_scenario_smoke_runs_real_evaluator(tmp_path: Path) -> None:
+    record = scenarios.play_system(
+        "Random",
+        "random",
+        scenario_ids=[5],
+        num_episodes=2,
+        num_envs=2,
+        seed=0,
+        metrics="full",
+        output_dir=tmp_path,
+    )
+    run_dir = Path(record["scenario_runs"]["5"])
+    assert (run_dir / "run_details.json").is_file()
+    agents, games = scenario_analysis.read_games("Random", 5, str(run_dir))
+    assert sum(int(row["games"]) for row in games) == 2
+    assert any(row["agent_class"] == "Priest" for row in agents)

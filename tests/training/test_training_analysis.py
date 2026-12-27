@@ -16,10 +16,16 @@ its summary line (optimizer steps, learning blocks, used and kept-row pairs,
 initial transitions never learned, capped by the transitions generated so far)
 and draws pqn_curves from scalar columns only, keeping the used_exposure
 dictionary out of the CSV. Progress checks give each validation opponent its
-own points, margin and kills per game, averaging its map cells equally.
+own points, margin and kills per game, averaging its map cells equally; their
+Red Zone columns are None for a Capture the Flag check, whose points are
+captures. Incremental cached reports re-verify the committed log prefix by
+SHA-256, fall back to a full read on any prefix change, reject non-finite
+numbers (including float overflow) and clear cached state while recovery is
+open.
 """
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +36,7 @@ from marl_battlegrounds.training.analysis import (
     _progress_checks,  # pyright: ignore[reportPrivateUsage] - the progress record's per-opponent fields.
     analyze,
     confirmation_candidates,
+    list_runs,
     refresh_summary,
     select_checkpoint,
     summarize_validation,
@@ -198,7 +205,8 @@ def test_reports_use_saved_records_keep_missing_values_and_do_not_edit_inputs(
     for path in report["artifacts"].values():
         assert Path(path).is_file()
     assert Path(report["artifacts"]["png"]).read_bytes().startswith(b"\x89PNG")
-    assert "Fixed-Panel Expected Score" in Path(report["artifacts"]["svg"]).read_text()
+    assert "Fixed-Panel Point Margin" in Path(report["artifacts"]["svg"]).read_text()
+    assert "Expected Score" not in Path(report["artifacts"]["svg"]).read_text()
     assert "failed" in Path(report["artifacts"]["summary"]).read_text()
     assert (
         "Recorded Active Time: 3.0 seconds"
@@ -837,3 +845,351 @@ def test_progress_checks_give_each_opponent_its_own_points_and_kills(
     assert (alpha["kills_for"], alpha["kills_against"]) == (16.0, 11.0)
     assert (model["margin"], model["kills_for"]) == (-13.0, 6.0)
     assert check["margin"] == (alpha["margin"] + model["margin"]) / 2
+    assert (check["red_zone_kills"], check["home_deaths"]) == (1.0, 0.0)
+    path.write_text(json.dumps([{**result, "task": "ctf"}]), encoding="utf-8")
+    (capture_the_flag,) = _progress_checks(path)
+    assert (capture_the_flag["red_zone_kills"], capture_the_flag["home_deaths"]) == (
+        None,
+        None,
+    )
+    assert capture_the_flag["margin"] == check["margin"]
+
+
+def test_incremental_report_cache_verifies_prefix_and_rejects_nonfinite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    import marl_battlegrounds.training._checkpoint_metadata as ckpt_meta
+    import marl_battlegrounds.training.analysis as analysis_mod
+    from marl_battlegrounds.training.analysis import (
+        _analyze_run_cached,  # pyright: ignore[reportPrivateUsage]
+        _export_update_rows,  # pyright: ignore[reportPrivateUsage]
+        _refresh_summary_cached,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    run = tmp_path / "run"
+    ckpt = run / "checkpoints" / "step_1"
+    ckpt.mkdir(parents=True)
+    run_id = "cache-test-run"
+    (run / "run_details.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "config": {"method": "mappo", "seed": 1, "total_env_steps": 100},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run / "status.json").write_text(
+        json.dumps({"status": "running", "elapsed_seconds": 1.0, "wall_seconds": 1.0}),
+        encoding="utf-8",
+    )
+    (run / "latest_checkpoint.json").write_text("{}", encoding="utf-8")
+    log = run / "training_updates.jsonl"
+    saved_state: dict[str, Any] = {}
+
+    def fake_read_resume(path: str | Path, **_: object) -> tuple[Path, dict[str, Any]]:
+        assert Path(path).resolve() == run.resolve()
+        return ckpt, saved_state["saved"]
+
+    monkeypatch.setattr(ckpt_meta, "read_resume_checkpoint", fake_read_resume)
+
+    def write_rows(rows: list[dict[str, Any]]) -> None:
+        raw = "".join(json.dumps(r) + "\n" for r in rows).encode("utf-8")
+        log.write_bytes(raw)
+        cursor = {
+            "size_bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        saved_state["saved"] = {
+            "metadata": {"run_id": run_id, "log_cursors": {log.name: cursor}}
+        }
+
+    row1 = {
+        "env_steps": 10,
+        "elapsed_seconds": 1.0,
+        "training_seconds": 0.5,
+        "task_reward_mean": 1.5,
+        "shaping_mean": 0.2,
+        "opponent_results": [{"name": "a", "wins": 1}],
+    }
+    row2 = {
+        "env_steps": 20,
+        "elapsed_seconds": 2.0,
+        "training_seconds": 1.0,
+        "task_reward_mean": 2.5,
+        "shaping_mean": 0.3,
+        "opponent_results": [{"name": "a", "wins": 2}],
+    }
+    write_rows([row1])
+    out_cached = tmp_path / "out_cached"
+    out_cold = tmp_path / "out_cold"
+    _, cache = _analyze_run_cached(run, output_dir=out_cached, cache=None)
+    assert cache is not None and len(cache.scalar_rows) == 1
+
+    write_rows([row1, row2])
+    with pytest.MonkeyPatch.context() as fail_patch:
+
+        def boom(*_args: object, **_kwargs: object) -> Path:
+            raise OSError("disk full")
+
+        fail_patch.setattr(analysis_mod, "_write_summary", boom)
+        with pytest.raises(OSError, match="disk full"):
+            _analyze_run_cached(run, output_dir=out_cached, cache=cache)
+    assert len(cache.scalar_rows) == 1
+
+    res_cached, cache = _analyze_run_cached(run, output_dir=out_cached, cache=cache)
+    res_cold = analyze([run], output_dir=out_cold)
+    assert cache is not None and len(cache.scalar_rows) == 2
+    assert res_cached["runs"][0]["latest_update"] == row2
+    for key in ("curve", "cells", "exposure", "summary"):
+        assert (
+            Path(res_cached["artifacts"][key]).read_bytes()
+            == Path(res_cold["artifacts"][key]).read_bytes()
+        )
+
+    summary_cached, cache = _refresh_summary_cached(
+        run, output_dir=out_cached, cache=cache
+    )
+    summary_cold = refresh_summary([run], output_dir=out_cold)
+    assert cache is not None
+    assert summary_cached.read_bytes() == summary_cold.read_bytes()
+
+    row3 = {
+        "env_steps": 30,
+        "elapsed_seconds": 3.0,
+        "training_seconds": 1.5,
+        "task_reward_mean": 3.5,
+        "shaping_mean": 0.4,
+        "opponent_results": [{"name": "a", "wins": 3}],
+    }
+    write_rows([row1, row2, row3])
+    summary_appended, cache_after_append = _refresh_summary_cached(
+        run, output_dir=out_cached, cache=cache
+    )
+    summary_cold3 = refresh_summary([run], output_dir=out_cold)
+    assert cache_after_append is cache
+    assert summary_appended.read_bytes() == summary_cold3.read_bytes()
+    assert "3.0 seconds" in summary_appended.read_text(encoding="utf-8")
+
+    mutated_for_refresh = {**row1, "task_reward_mean": 7.5}
+    write_rows([mutated_for_refresh, row2, row3])
+    summary_mut, cache_after_mut = _refresh_summary_cached(
+        run, output_dir=out_cached, cache=cache
+    )
+    assert cache_after_mut is None
+    assert (
+        summary_mut.read_bytes()
+        == refresh_summary([run], output_dir=out_cold).read_bytes()
+    )
+
+    mutated = {**row1, "task_reward_mean": 9.5}
+    write_rows([mutated, row2])
+    out_mut = tmp_path / "out_mut"
+    res_mut, cache = _analyze_run_cached(run, output_dir=out_mut, cache=cache)
+    assert cache is not None
+    assert cache.scalar_rows[0]["task_reward_mean"] == 9.5
+    assert "9.5" in Path(res_mut["artifacts"]["curve"]).read_text(encoding="utf-8")
+
+    (run / "checkpoint_recovery.json").write_text(
+        json.dumps({"reason": "open"}), encoding="utf-8"
+    )
+    out_rec = tmp_path / "out_rec"
+    res_rec, rec_cache = _analyze_run_cached(run, output_dir=out_rec, cache=cache)
+    assert rec_cache is None
+    assert res_rec["runs"][0]["status"] == "recovering"
+    summary_rec, rec_summary_cache = _refresh_summary_cached(
+        run, output_dir=out_rec, cache=cache
+    )
+    assert rec_summary_cache is None
+    assert "recovering" in summary_rec.read_text(encoding="utf-8").lower()
+    (run / "checkpoint_recovery.json").unlink()
+
+    for bad in ("NaN", "Infinity", "-Infinity", "1e1000", "-1e1000"):
+        bad_raw = f'{{"env_steps": 10, "task_reward_mean": {bad}}}\n'.encode()
+        log.write_bytes(bad_raw)
+        cursor = {
+            "size_bytes": len(bad_raw),
+            "sha256": hashlib.sha256(bad_raw).hexdigest(),
+        }
+        saved_state["saved"] = {
+            "metadata": {"run_id": run_id, "log_cursors": {log.name: cursor}}
+        }
+        with pytest.raises(ValueError, match="Invalid accepted training update"):
+            _analyze_run_cached(run, output_dir=tmp_path / "out_bad", cache=None)
+        with pytest.raises(ValueError, match="Invalid accepted training update"):
+            list(_export_update_rows(run, include_archives=False))
+
+
+def test_draw_zero_display_and_grouping_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import marl_battlegrounds.evaluation.results as eval_results
+    from marl_battlegrounds.training.analysis import (
+        _grouping_controls,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    controls = _grouping_controls({}, [42], ["tdm-alpha"], {"A"})
+    assert controls["measure"] == "point_margin"
+
+    cell = {
+        "opponent": "tdm-alpha",
+        "map_id": 42,
+        "games": 10,
+        "wins": 3,
+        "draws": 4,
+        "losses": 3,
+        "mean_team_a_score": 12.0,
+        "mean_team_b_score": 10.0,
+        "mean_team_a_kills": 12.0,
+        "mean_team_b_kills": 10.0,
+    }
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "run_details.json").write_text(
+        json.dumps({"run_id": "r1", "config": {"method": "ff_ippo"}})
+    )
+    (run / "training_updates.jsonl").write_text(
+        json.dumps(
+            {
+                "env_steps": 10,
+                "elapsed_seconds": 1.0,
+                "task_reward_mean": 1.0,
+                "shaping_mean": 0.0,
+            }
+        )
+        + "\n"
+    )
+    (run / "run_events.jsonl").write_text("")
+    routine = {
+        "purpose": "routine",
+        "complete": True,
+        "env_steps": 10,
+        "elapsed_seconds": 1.0,
+        "checkpoint_id": "ckpt_1",
+        "panel_digest": "panel1234",
+        "score": 0.5,
+        "ci_low": 0.2,
+        "ci_high": 0.8,
+        "interval_status": "Available",
+        "cells": [cell],
+    }
+    (run / "validation_results.json").write_text(json.dumps([routine]))
+    (run / "selection.json").write_text(
+        json.dumps({**routine, "purpose": "confirmation"})
+    )
+    (run / "status.json").write_text(
+        json.dumps(
+            {
+                "status": "complete",
+                "elapsed_seconds": 1.0,
+                "wall_seconds": 1.0,
+                "final_actor": str(run / "actors" / "ckpt_1"),
+                "selected_actor": str(run / "actors" / "ckpt_1"),
+            }
+        )
+    )
+    (check,) = _progress_checks(run / "validation_results.json")
+    (opp,) = check["opponents"]
+    assert opp["win_rate"] == pytest.approx(0.3)
+    assert opp["draw_rate"] == pytest.approx(0.4)
+    assert opp["loss_rate"] == pytest.approx(0.3)
+    assert "score" not in opp
+
+    # Without saved per-game rows, no interval band is drawn and the legend says so.
+    report = analyze([run], output_dir=tmp_path / "out_no_rows")
+    summary_text = Path(report["artifacts"]["summary"]).read_text()
+    assert "3W/4D/3L (Win Rate 0.300, Wins / Games); Point Margin +2.000" in (
+        summary_text
+    )
+    assert "Confirmation score" not in summary_text
+    assert "Draw = 0" not in summary_text
+    svg_no_rows = Path(report["artifacts"]["svg"]).read_text()
+    assert "Fixed-Panel Point Margin" in svg_no_rows
+    assert "Latest W/D/L: 3/4/3 (Win Rate 0.300, Wins / Games)" in svg_no_rows
+    assert "Point-Margin Interval Unavailable" in svg_no_rows
+    assert "Expected Score" not in svg_no_rows
+    assert "Draw = 0" not in svg_no_rows
+
+    # With saved per-game rows, learning_curves computes and draws the margin interval.
+    pass_dir = run / "validation" / "routine_ckpt_1" / "opp_0" / "pass_0"
+    pass_dir.mkdir(parents=True)
+    routine_with_rows = {**routine, "pass_paths": [str(pass_dir)]}
+    routine_with_rows_2 = {
+        **routine_with_rows,
+        "checkpoint_id": "ckpt_2",
+        "env_steps": 20,
+        "elapsed_seconds": 2.0,
+    }
+    (run / "validation_results.json").write_text(
+        json.dumps([routine_with_rows, routine_with_rows_2])
+    )
+
+    class _FakeSaved:
+        status = "complete"
+
+        def iter_table(self, name: str) -> list[dict[str, np.ndarray[Any, Any]]]:
+            assert name == "episodes"
+            return [
+                {
+                    "map_id": np.array([42, 42, 42, 42, 42, 42], dtype=np.int32),
+                    "seed_id": np.array([1, 1, 2, 2, 3, 3], dtype=np.int32),
+                    "team_a_score": np.array([10, 12, 14, 16, 8, 12], dtype=np.float32),
+                    "team_b_score": np.array(
+                        [10, 10, 10, 10, 10, 10], dtype=np.float32
+                    ),
+                }
+            ]
+
+    def _fake_load_results(
+        path: str | Path, *, phase: str | None = None, pass_id: str | None = None
+    ) -> _FakeSaved:
+        del path, phase, pass_id
+        return _FakeSaved()
+
+    monkeypatch.setattr(eval_results, "load_results", _fake_load_results)
+    from marl_battlegrounds.training.analysis import (
+        _bootstrap,  # pyright: ignore[reportPrivateUsage]
+        _point_margin_interval,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    expected_bounds = _bootstrap(
+        [np.array([1.0, 5.0, 0.0], dtype=np.float64)], draws=2000, seed=19_044_001
+    )
+    assert _point_margin_interval(routine_with_rows, run) == expected_bounds
+    # A moved run whose pass_paths record its old root resolves via lineage helper.
+    moved_row = {
+        **routine,
+        "pass_paths": ["/old/location/run/validation/routine_ckpt_1/opp_0/pass_0"],
+    }
+    assert _point_margin_interval(moved_row, run) == expected_bounds
+    # Legacy (no selection_schema_version=2) pools two passes by shared seed;
+    # schema-2 without partners keeps per-opponent blocks independent.
+    pooled_row = {**routine_with_rows, "pass_paths": [str(pass_dir), str(pass_dir)]}
+    indep_row = {**pooled_row, "selection_schema_version": 2}
+    assert _point_margin_interval(pooled_row, run) == expected_bounds
+    assert _point_margin_interval(indep_row, run) == _bootstrap(
+        [
+            np.array([1.0, 5.0, 0.0], dtype=np.float64),
+            np.array([1.0, 5.0, 0.0], dtype=np.float64),
+        ],
+        draws=2000,
+        seed=19_044_001,
+    )
+    report_with_rows = analyze([run], output_dir=tmp_path / "out_with_rows")
+    svg_with_rows = Path(report_with_rows["artifacts"]["svg"]).read_text()
+    assert "Point-Margin Interval Unavailable" not in svg_with_rows
+    assert "fill-opacity: 0.15" in svg_with_rows
+    assert "stroke-opacity: 0.4" in svg_with_rows
+
+
+def test_a_missing_folder_or_package_is_named_before_any_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(FileNotFoundError, match=r"No such folder: .*absent"):
+        list_runs(tmp_path / "absent")
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    with pytest.raises(ImportError, match=r"marl-battlegrounds\[training\]"):
+        analyze([tmp_path], output_dir=tmp_path / "report")
+    assert not (tmp_path / "report").exists()

@@ -1,4 +1,9 @@
-"""Build shared debugger scenarios and rejected-action fixtures for public tests."""
+"""Build shared debugger scenarios and rejected-action fixtures for public tests.
+
+tdm_context and tdm_frame check that a live session's evaluation records are Team
+Deathmatch's (context V4, frame V3) and return them under those types, for tests
+whose games are Team Deathmatch and whose helpers take only its records.
+"""
 
 from collections.abc import Sequence
 
@@ -17,9 +22,14 @@ from marl_battlegrounds._battle_client.model import (
     ActorCommand,
     DebuggerScenario,
     DebuggerSession,
+    LiveEvaluationContext,
+    LiveEvaluationFrame,
     ScenarioFrame,
 )
-from marl_battlegrounds.core.config import resolve_agent_profile
+from marl_battlegrounds.core.config import (
+    neutral_objective_fields,
+    resolve_agent_profile,
+)
 from marl_battlegrounds.core.env import reset
 from marl_battlegrounds.core.types import (
     ENVIRONMENT_DIMENSIONS,
@@ -36,8 +46,22 @@ from marl_battlegrounds.core.types import (
     EnvConfig,
 )
 from marl_battlegrounds.evaluation.catalog import build_code_revision_v1
+from marl_battlegrounds.evaluation.models import (
+    EvaluationEpisodeContextV4,
+    EvaluationFrameV3,
+)
 
 _TEST_DIGEST = "a" * 64
+
+
+def tdm_context(context: LiveEvaluationContext) -> EvaluationEpisodeContextV4:
+    assert isinstance(context, EvaluationEpisodeContextV4)
+    return context
+
+
+def tdm_frame(frame: LiveEvaluationFrame) -> EvaluationFrameV3:
+    assert isinstance(frame, EvaluationFrameV3)
+    return frame
 
 
 def debugger_test_launch_specification(
@@ -111,6 +135,7 @@ def rejection_lane_scenario() -> DebuggerScenario:
         spawn_shield_duration_steps=3,
         spawn_shield_movement_speed=2.0,
         team_respawn_wave_period_step_count=jnp.asarray((5, 5), dtype=jnp.int32),
+        **neutral_objective_fields(EnvConfig),
     )
     state, _, _, _ = reset(config, jax.random.key(0))
     frames = (

@@ -20,25 +20,82 @@ from __future__ import annotations
 import copy
 import csv
 import hashlib
+import importlib
 import io
 import json
 import math
 import os
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import NormalDist
-from typing import Any, cast
+from typing import Any, Literal, NoReturn, cast
 
 import numpy as np
 
+from marl_battlegrounds._task_settings import TASK_NAMES
 from marl_battlegrounds.training._launch import read_declaration
 from marl_battlegrounds.training.config import (
     _integer as _integer,  # pyright: ignore[reportPrivateUsage]
 )
 
 Record = dict[str, Any]
+# Serializes Matplotlib figure creation and rendering across ``analyze`` and
+# ``_analyze_run_cached`` calls, including the runner's background report
+# worker thread. External ``pyplot`` callers (such as ``analyze_screen`` or
+# ``experiments/*``) do not acquire this lock.
+_PLOT_LOCK = threading.Lock()
+
+
+def _offscreen_subplots(
+    nrows: int,
+    ncols: int,
+    *,
+    figsize: tuple[float, float],
+    sharex: bool | Literal["none", "all", "row", "col"] = False,
+    squeeze: bool = True,
+) -> tuple[Any, Any]:
+    """Build an isolated Agg-backed Matplotlib Figure without touching pyplot.
+
+    Parameters
+    ----------
+    nrows, ncols : int
+        Positive subplot grid dimensions.
+    figsize : tuple[float, float]
+        Figure width and height in inches.
+    sharex : bool or {"none", "all", "row", "col"}, default=False
+        Axis-sharing mode forwarded to ``Figure.subplots``.
+    squeeze : bool, default=True
+        Whether to squeeze singleton dimensions from the returned axes array.
+
+    Returns
+    -------
+    tuple[Figure, Any]
+        The detached ``Figure`` bound to ``FigureCanvasAgg`` and its subplot
+        axes array.
+
+    Notes
+    -----
+    Using ``Figure`` and ``FigureCanvasAgg`` directly avoids ``pyplot`` global
+    state and GUI main-thread requirements, so background report threads can
+    render PNG and SVG files without touching ``pyplot``. Callers serialize
+    ``analyze`` and ``_analyze_run_cached`` rendering with ``_PLOT_LOCK``;
+    separate ``pyplot`` callers (such as ``analyze_screen`` and
+    ``experiments/*``) do not hold this lock, so concurrent ``pyplot`` calls in
+    the same process are not guarded by it.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=figsize, layout="constrained")
+    FigureCanvasAgg(figure)
+    axes: Any = figure.subplots(nrows, ncols, sharex=sharex, squeeze=squeeze)
+    return figure, axes
+
+
 # Row columns that hold each team's recorded kills (priority metrics) and each
 # team's points (episode scores). With a positive Red Zone depth a Red Zone
 # death gives 2 points but is still one kill, so the two can differ.
@@ -109,7 +166,7 @@ def list_runs(
 
     base = Path(root).expanduser().resolve()
     if not base.is_dir():
-        raise FileNotFoundError(base)
+        raise FileNotFoundError(f"No such folder: {base}")
     rows: dict[str, dict[str, object]] = {}
     for directory, children, filenames in os.walk(base, followlinks=False):
         children.sort()
@@ -297,6 +354,144 @@ def _mean_cell(cells: Sequence[Mapping[str, Any]], key: str) -> float | None:
     return math.fsum(cast(list[float], values)) / len(values)
 
 
+def _wdl_rates(
+    cells: Sequence[Mapping[str, Any]],
+) -> tuple[int, int, int, int, float, float, float] | None:
+    """Aggregate W/D/L counts and strict draw = 0 rates from validation cells.
+
+    Returns ``(games, wins, draws, losses, win_rate, draw_rate, loss_rate)``
+    with ``win_rate = wins / games`` (draws count as 0 wins), or ``None`` when
+    cells omit W/D/L counts or have zero games.
+    """
+    if not cells or not all(
+        all(
+            isinstance(cell.get(key), int) and not isinstance(cell.get(key), bool)
+            for key in ("games", "wins", "draws", "losses")
+        )
+        for cell in cells
+    ):
+        return None
+    games = sum(int(cell["games"]) for cell in cells)
+    if games <= 0:
+        return None
+    wins = sum(int(cell["wins"]) for cell in cells)
+    draws = sum(int(cell["draws"]) for cell in cells)
+    losses = sum(int(cell["losses"]) for cell in cells)
+    return (
+        games,
+        wins,
+        draws,
+        losses,
+        wins / games,
+        draws / games,
+        losses / games,
+    )
+
+
+def _resolve_validation_pass_dir(raw_path: object, run_dir: Path) -> Path | None:
+    """Resolve one saved validation pass directory via ``relocated_lineage_path``."""
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    from marl_battlegrounds.training._checkpoint_metadata import (
+        relocated_lineage_path,
+    )
+
+    candidate = relocated_lineage_path(raw_path, anchor=run_dir)
+    return candidate if candidate.is_dir() else None
+
+
+def _point_margin_interval(
+    row: Mapping[str, Any], run_dir: Path
+) -> tuple[float, float] | None:
+    """Compute a block-bootstrap point-margin interval from saved validation rows.
+
+    Uses ``_bootstrap`` (2,000 draws by default) over seed-pair means of
+    ``team_a_score - team_b_score``: per-(opponent, map) blocks for independent
+    schema-2 panels without partners, and pooled per-map blocks across shared
+    seeds for partner/deployment or legacy tasks. Returns ``None`` when sampling
+    evidence withholds the interval, saved pass folders are unavailable, or
+    saved episode rows are incomplete or non-finite.
+    """
+    if row.get("interval_status") not in (None, "Available"):
+        return None
+    if row.get("ci_low") is None or row.get("ci_high") is None:
+        return None
+    raw_paths = row.get("pass_paths")
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return None
+    pass_dirs: list[Path] = []
+    for raw_path in cast(list[object], raw_paths):
+        resolved = _resolve_validation_pass_dir(raw_path, run_dir)
+        if resolved is None:
+            return None
+        pass_dirs.append(resolved)
+    from marl_battlegrounds.evaluation.results import load_results
+
+    per_pass: list[dict[int, dict[int, list[float]]]] = []
+    for pass_dir in pass_dirs:
+        try:
+            saved = load_results(pass_dir, phase="validation")
+        except (OSError, ValueError, KeyError):
+            return None
+        if saved.status != "complete":
+            return None
+        by_map: dict[int, dict[int, list[float]]] = {}
+        try:
+            for batch in saved.iter_table("episodes"):
+                map_ids = batch["map_id"]
+                seed_ids = batch["seed_id"]
+                team_a = batch["team_a_score"]
+                team_b = batch["team_b_score"]
+                for index in range(len(map_ids)):
+                    a_val = float(team_a[index])
+                    b_val = float(team_b[index])
+                    if not (math.isfinite(a_val) and math.isfinite(b_val)):
+                        return None
+                    map_id = int(map_ids[index])
+                    seed_id = int(seed_ids[index])
+                    by_map.setdefault(map_id, {}).setdefault(seed_id, []).append(
+                        a_val - b_val
+                    )
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not by_map:
+            return None
+        per_pass.append(by_map)
+    blocks: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+    independent = row.get("selection_schema_version") == 2 and "partners" not in row
+    if not independent:
+        shared: dict[int, dict[int, list[float]]] = {}
+        for by_map in per_pass:
+            for map_id, by_seed in by_map.items():
+                for seed_id, values in by_seed.items():
+                    shared.setdefault(map_id, {}).setdefault(seed_id, []).extend(values)
+        for map_id in sorted(shared):
+            pair_means = [
+                math.fsum(values) / len(values)
+                for _, values in sorted(shared[map_id].items())
+            ]
+            blocks.append(np.asarray(pair_means, dtype=np.float64))
+    else:
+        for by_map in per_pass:
+            for map_id in sorted(by_map):
+                pair_means = [
+                    math.fsum(values) / len(values)
+                    for _, values in sorted(by_map[map_id].items())
+                ]
+                blocks.append(np.asarray(pair_means, dtype=np.float64))
+    if not blocks or not all(
+        values.size and np.isfinite(values).all() for values in blocks
+    ):
+        return None
+    draws = row.get("bootstrap_draws")
+    seed = row.get("bootstrap_seed")
+    return _bootstrap(
+        blocks,
+        draws=int(draws) if type(draws) is int and draws > 0 else 2000,
+        seed=int(seed) if type(seed) is int and seed >= 0 else 19_044_001,
+    )
+
+
 def _progress_checks(path: Path) -> list[Record]:
     """Summarize every finished routine validation check, oldest first.
 
@@ -311,8 +506,8 @@ def _progress_checks(path: Path) -> list[Record]:
         One record per complete check with purpose "routine", sorted by
         env_steps: ``env_steps``, ``checkpoint_id``, ``opponents`` (one dict
         per opponent in saved order with name, games, wins, draws, losses,
-        score, the average game score: win 1, draw 0.5, loss 0, and that
-        opponent's own ``points_for``, ``points_against``, ``margin``,
+        strict draw = 0 ``win_rate`` (wins / games), ``draw_rate``, ``loss_rate``,
+        and that opponent's own ``points_for``, ``points_against``, ``margin``,
         ``kills_for`` and ``kills_against`` per game, each averaging its map
         cells with equal weight; None when a cell lacks the value),
         ``points_for`` and ``points_against`` (our and their points per game),
@@ -321,8 +516,10 @@ def _progress_checks(path: Path) -> list[Record]:
         ``kills_against`` (kills per game), ``red_zone_kills`` (our points
         minus our kills: each Red Zone kill gives one extra point) and
         ``home_deaths`` (their points minus their kills: our deaths inside
-        our own Red Zone). Every per-game value averages map/opponent cells
-        with equal weight. A value the saved cells cannot give is None.
+        our own Red Zone); both are None for a check of another mode (a
+        record with a "task"), whose points are not kills. Every per-game
+        value averages map/opponent cells with equal weight. A value the
+        saved cells cannot give is None.
 
     Raises
     ------
@@ -357,13 +554,23 @@ def _progress_checks(path: Path) -> list[Record]:
             }
             own_for = _mean_cell(own, "mean_team_a_score")
             own_against = _mean_cell(own, "mean_team_b_score")
+            games = counts["games"]
+            win_rate, draw_rate, loss_rate = (
+                (
+                    counts["wins"] / games,
+                    counts["draws"] / games,
+                    counts["losses"] / games,
+                )
+                if games
+                else (None, None, None)
+            )
             opponents.append(
                 {
                     "name": name,
                     **counts,
-                    "score": (counts["wins"] + 0.5 * counts["draws"]) / counts["games"]
-                    if counts["games"]
-                    else None,
+                    "win_rate": win_rate,
+                    "draw_rate": draw_rate,
+                    "loss_rate": loss_rate,
                     "points_for": own_for,
                     "points_against": own_against,
                     "margin": None
@@ -381,6 +588,7 @@ def _progress_checks(path: Path) -> list[Record]:
         points_against = _mean_cell(cells, "mean_team_b_score")
         kills_for = _mean_cell(cells, "mean_team_a_kills")
         kills_against = _mean_cell(cells, "mean_team_b_kills")
+        red_zone = "task" not in result
         checks.append(
             {
                 "env_steps": result.get("env_steps"),
@@ -392,10 +600,10 @@ def _progress_checks(path: Path) -> list[Record]:
                 "kills_for": kills_for,
                 "kills_against": kills_against,
                 "red_zone_kills": None
-                if points_for is None or kills_for is None
+                if not red_zone or points_for is None or kills_for is None
                 else points_for - kills_for,
                 "home_deaths": None
-                if points_against is None or kills_against is None
+                if not red_zone or points_against is None or kills_against is None
                 else points_against - kills_against,
             }
         )
@@ -1032,11 +1240,11 @@ def _candidates(
 ) -> dict[str, Record]:
     """Validate complete unique noninitial checkpoint summaries for selection.
 
-    A row with no experience is dropped. A row marked ``method == "qmix"``
-    or ``"pqn_vdn"`` must carry a nonnegative integer optimizer_steps
-    (missing, negative or Boolean values raise ValueError) and is dropped at
-    zero, so QMIX warmup and PQN-VDN initial-collection actors that never
-    learned are never selected. Compatible PPO, QMIX and PQN-VDN rows (same
+    A row with no experience is dropped. A row marked ``method == "qmix"``,
+    ``"pqn_vdn"`` or ``"pqn_iql"`` must carry a nonnegative integer
+    optimizer_steps (missing, negative or Boolean values raise ValueError) and
+    is dropped at zero, so QMIX warmup and PQN initial-collection actors that
+    never learned are never selected. Compatible PPO, QMIX and PQN rows (same
     frozen panel, maps, ordered rosters and scoring protocol) may be selected
     together. Missing roster fields retain the historical canonical 5v5 meaning.
     Rows must also share one scoring rule: the same recorded red_zone_depth,
@@ -1059,7 +1267,7 @@ def _candidates(
         if not math.isfinite(value) or not 0 <= value <= 1:
             raise ValueError("Selection score must be finite and between zero and one")
         trained = bool(steps)
-        if result.get("method") in ("qmix", "pqn_vdn"):
+        if result.get("method") in ("qmix", "pqn_vdn", "pqn_iql"):
             trained &= bool(_integer(result.get("optimizer_steps"), "optimizer_steps"))
         if trained:
             selected[identifier] = dict(result)
@@ -1070,7 +1278,7 @@ def _candidates(
     conditions = [validation_conditions(row) for row in selected.values()]
     if any(row != conditions[0] for row in conditions[1:]):
         raise ValueError(
-            "Selection cannot mix panels, maps, team rosters, "
+            "Selection cannot mix modes, panels, maps, team rosters, "
             "deployed partners or scoring conditions"
         )
     for row in selected.values():
@@ -1293,7 +1501,201 @@ def _read_json(path: Path, default: object) -> Any:  # noqa: ANN401
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def _read_rows(path: Path) -> list[Record]:
+_UNSET = object()
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    """Reject non-finite JSON constants such as NaN and Infinity."""
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(text: str) -> float:
+    """Parse one JSON float literal and reject values that overflow to infinity."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float: {text}")
+    return value
+
+
+def _parse_update_line(line: bytes) -> Record:
+    """Decode one complete newline-terminated JSON object with finite numbers."""
+    row = json.loads(
+        line,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
+    if not isinstance(row, dict) or not line.endswith(b"\n"):
+        raise ValueError("Incomplete training update")
+    return cast(Record, row)
+
+
+def _scalar_update_row(row: Record) -> Record:
+    """Keep only scalar update columns used by learning curves and figures."""
+    return {
+        key: value for key, value in row.items() if not isinstance(value, (dict, list))
+    }
+
+
+@dataclass(frozen=True)
+class _UpdateLogCache:
+    """Immutable SHA-256 verified prefix of accepted scalar rows for one run.
+
+    Attributes
+    ----------
+    root : Path
+        Resolved training run directory that owns this cached prefix.
+    accepted_bytes : int
+        Byte length of the verified accepted prefix in ``training_updates.jsonl``.
+    prefix_sha256 : str
+        Hex SHA-256 digest of ``training_updates.jsonl[0:accepted_bytes]``.
+    scalar_rows : tuple[Record, ...]
+        Immutable tuple of scalar-only accepted rows decoded from
+        ``[0, accepted_bytes)``. Never mutated in place so failed downstream
+        report steps cannot corrupt an earlier snapshot.
+    latest_update : Record or None
+        Full (unfiltered) final accepted row in ``[0, accepted_bytes)``, or
+        None when ``accepted_bytes == 0``.
+    """
+
+    root: Path
+    accepted_bytes: int
+    prefix_sha256: str
+    scalar_rows: tuple[Record, ...]
+    latest_update: Record | None
+
+
+def _read_scalar_updates(
+    directory: Path,
+    *,
+    cache: _UpdateLogCache | None = None,
+    keep_scalars: bool = True,
+) -> tuple[Sequence[Record], Record | None, _UpdateLogCache | None]:
+    """Read accepted update rows once as scalars plus the full latest row.
+
+    Parameters
+    ----------
+    directory : Path
+        Resolved training run directory.
+    cache : _UpdateLogCache or None, default=None
+        Optional immutable in-process prefix cache from an earlier report of the
+        same run. The prefix is always re-verified by SHA-256 against disk bytes
+        through ``_run_io.validate_log_cursor_prefix`` before reusing cached
+        rows; any mismatch falls back to a full read from byte 0.
+    keep_scalars : bool, default=True
+        When False, validate every accepted row and return only the latest row
+        without retaining a scalar row sequence in memory.
+
+    Returns
+    -------
+    tuple[Sequence[Record], Record | None, _UpdateLogCache | None]
+        ``(scalar_rows, latest_update, updated_cache)``. ``latest_update`` is a
+        fresh deep copy so callers cannot mutate cached state. ``updated_cache``
+        is a new immutable ``_UpdateLogCache`` when ``latest_checkpoint.json``
+        carries a log cursor and ``keep_scalars`` is True; when ``keep_scalars``
+        is False it returns ``cache`` on a verified prefix hit and ``None`` on a
+        miss; when ``latest_checkpoint.json`` or its cursor is absent it returns
+        ``None`` (with empty rows when a checkpoint exists without a cursor,
+        matching ``_read_rows``).
+
+    Raises
+    ------
+    ValueError
+        The checkpoint pointer belongs to another run, the saved log cursor does
+        not match disk bytes, an accepted update row is malformed or contains a
+        non-finite number, or an uncheckpointed log has an incomplete or
+        non-object row.
+    OSError
+        Required log or metadata files cannot be read.
+    """
+    from marl_battlegrounds.training._checkpoint_metadata import read_resume_checkpoint
+    from marl_battlegrounds.training._run_io import validate_log_cursor_prefix
+
+    path = directory / "training_updates.jsonl"
+    if not path.exists():
+        return (), None, None
+    if (directory / "latest_checkpoint.json").exists():
+        _, saved = read_resume_checkpoint(directory)
+        details = _read_json(directory / "run_details.json", {})
+        if saved["metadata"].get("run_id") != details.get("run_id"):
+            raise ValueError("Accepted update checkpoint belongs to another run")
+        cursor = saved["metadata"].get("log_cursors", {}).get(path.name)
+        if cursor is None:
+            return (), None, None
+        usable_cache = cache if cache is not None and cache.root == directory else None
+        prefix_hit = validate_log_cursor_prefix(
+            path,
+            cursor,
+            prefix_bytes=None if usable_cache is None else usable_cache.accepted_bytes,
+            prefix_sha256=None if usable_cache is None else usable_cache.prefix_sha256,
+        )
+        accepted = int(cursor["size_bytes"])
+        cursor_sha = str(cursor["sha256"])
+        if prefix_hit and usable_cache is not None:
+            start_offset = usable_cache.accepted_bytes
+            base_rows: tuple[Record, ...] = (
+                usable_cache.scalar_rows if keep_scalars else ()
+            )
+            latest_update = usable_cache.latest_update
+        else:
+            start_offset = 0
+            base_rows = ()
+            latest_update = None
+        new_rows: list[Record] = []
+        if start_offset < accepted:
+            with path.open("rb") as stream:
+                if start_offset:
+                    stream.seek(start_offset)
+                offset = start_offset
+                while offset < accepted:
+                    line = stream.readline()
+                    if not line:
+                        raise ValueError("Invalid accepted training update")
+                    offset += len(line)
+                    if offset > accepted:
+                        raise ValueError("Invalid accepted training update")
+                    try:
+                        row = _parse_update_line(line)
+                    except (ValueError, UnicodeError):
+                        raise ValueError("Invalid accepted training update") from None
+                    if keep_scalars:
+                        new_rows.append(_scalar_update_row(row))
+                    latest_update = row
+        scalar_rows = (*base_rows, *new_rows) if new_rows else base_rows
+        updated_cache = (
+            _UpdateLogCache(
+                root=directory,
+                accepted_bytes=accepted,
+                prefix_sha256=cursor_sha,
+                scalar_rows=scalar_rows,
+                latest_update=latest_update,
+            )
+            if keep_scalars
+            else (usable_cache if prefix_hit else None)
+        )
+        return (
+            scalar_rows,
+            None if latest_update is None else copy.deepcopy(latest_update),
+            updated_cache,
+        )
+    uncheckpointed_rows: list[Record] = []
+    latest_update = None
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.endswith(b"\n"):
+                raise ValueError(f"Incomplete committed log row: {path.name}")
+            if line in (b"\n", b"\r\n"):
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected object rows in {path.name}")
+            typed = cast(Record, row)
+            if keep_scalars:
+                uncheckpointed_rows.append(_scalar_update_row(typed))
+            latest_update = typed
+    return tuple(uncheckpointed_rows), latest_update, None
+
+
+def _read_rows(path: Path) -> list[Record]:  # pyright: ignore[reportUnusedFunction]
     """Read committed newline-delimited JSON objects; reject a partial final row."""
     if not path.exists():
         return []
@@ -1492,9 +1894,10 @@ def _settings(config: Mapping[str, Any]) -> Record:
 
     config is the parsed config.json. Returns the block that
     ``methods.method_settings_field`` names: config["qmix"] for "qmix",
-    config["pqn"] for "pqn_vdn" and config["ppo"] otherwise (a missing
-    method means MAPPO); a missing or non-object block gives an empty dict,
-    so callers apply their own defaults. An unknown method raises ValueError.
+    config["pqn"] for "pqn_vdn" and "pqn_iql", and config["ppo"] otherwise
+    (a missing method means MAPPO); a missing or non-object block gives an
+    empty dict, so callers apply their own defaults. An unknown method raises
+    ValueError.
     """
     from marl_battlegrounds.baselines.methods import method_settings_field
 
@@ -1520,9 +1923,34 @@ def _red_zone_label(depth: object) -> str:
     return f"{float(depth)} map units"
 
 
-def _summary(directory: Path) -> Record:
+def _summary(
+    directory: Path, *, latest_update: Record | None | object = _UNSET
+) -> Record:
     """Read run facts, withholding active results while checkpoint recovery is open.
 
+    Parameters
+    ----------
+    directory : Path
+        Resolved training run directory.
+    latest_update : Record, None, or _UNSET, default=_UNSET
+        Optional already-validated final accepted update row from the same pass.
+        Omit it (``_UNSET``) to read and validate ``training_updates.jsonl``;
+        pass ``None`` when the caller already validated that the log is empty
+        (or unavailable). Ignored while ``checkpoint_recovery.json`` exists.
+
+    Returns
+    -------
+    Record
+        Per-run summary mapping used by ``analyze``, ``refresh_summary``, and
+        ``summarize_screen``.
+
+    Raises
+    ------
+    ValueError, OSError
+        Required metadata or log files are missing, malformed, or unreadable.
+
+    Notes
+    -----
     An unfinished recovery can leave an older complete status and output files.
     Keep their paths as evidence, but do not label them as current results or load
     the possibly partly recovered update log. ``selection_unavailable_reason``
@@ -1541,7 +1969,13 @@ def _summary(directory: Path) -> Record:
     recovery = (
         _read_json(directory / "checkpoint_recovery.json", None) if recovering else None
     )
-    updates = [] if recovering else _read_rows(directory / "training_updates.jsonl")
+    latest: Record | None
+    if recovering:
+        latest = None
+    elif latest_update is _UNSET:
+        _, latest, _ = _read_scalar_updates(directory, keep_scalars=False)
+    else:
+        latest = cast(Record | None, latest_update)
     events = _read_events(directory / "run_events.jsonl")
     results: object = (
         [] if recovering else _read_json(directory / "validation_results.json", [])
@@ -1598,8 +2032,8 @@ def _summary(directory: Path) -> Record:
         "wall_seconds": None if recovering else status.get("wall_seconds"),
         "env_steps": None
         if recovering
-        else updates[-1].get("env_steps", 0)
-        if updates
+        else latest.get("env_steps", 0)
+        if latest is not None
         else 0,
         "validation_checkpoints": len(cast(list[object], results)),
         "validation_red_zone_depths": list(
@@ -1624,7 +2058,7 @@ def _summary(directory: Path) -> Record:
         "selection_unavailable_reason": None
         if recovering
         else status.get("selection_unavailable_reason"),
-        "latest_update": updates[-1] if updates else None,
+        "latest_update": latest,
         "exposure": None
         if recovering
         else _read_json(directory / "exposure.json", None),
@@ -1638,10 +2072,10 @@ def _summary(directory: Path) -> Record:
                 "initial_transitions_not_learned": min(
                     _settings(config).get("rollout_length", 128)
                     * config.get("num_envs", 0),
-                    updates[-1].get("env_steps", 0) if updates else 0,
+                    latest.get("env_steps", 0) if latest is not None else 0,
                 )
             }
-            if config.get("method") == "pqn_vdn"
+            if config.get("method") in ("pqn_vdn", "pqn_iql")
             else {}
         ),
     }
@@ -1886,11 +2320,35 @@ def _write_summary(summaries: Sequence[Record], destination: Path) -> Path:
         selected = summary["selection"]
         if isinstance(selected, dict):
             selection = cast(Record, selected)
+            raw_cells = [
+                cast(Record, cell)
+                for cell in cast(list[object], selection.get("cells") or [])
+                if isinstance(cell, dict)
+            ]
+            wdl = _wdl_rates(raw_cells)
+            try:
+                conf_margin: float | None = _mean_point_margin(selection)
+            except ValueError:
+                conf_margin = None
+            parts: list[str] = []
+            if wdl is not None:
+                _, wins, draws, losses, win_rate, _, _ = wdl
+                parts.append(
+                    f"{wins}W/{draws}D/{losses}L "
+                    f"(Win Rate {win_rate:.3f}, Wins / Games)"
+                )
+            if conf_margin is not None:
+                parts.append(f"Point Margin {conf_margin:+.3f}")
+            outcome = (
+                f"Confirmation: {'; '.join(parts)}."
+                if parts
+                else "Confirmation results: Unavailable."
+            )
             lines.extend(
                 [
                     "Selected checkpoint: "
                     f"`{selection.get('checkpoint_id', 'Unavailable')}`. "
-                    f"Confirmation score: {selection.get('score', 'Unavailable')}. "
+                    f"{outcome} "
                     "Confirmation Red Zone Depth: "
                     f"{_red_zone_label(selection.get('red_zone_depth'))}.",
                     "",
@@ -1964,7 +2422,7 @@ def _write_summary(summaries: Sequence[Record], destination: Path) -> Path:
                             "Losses, Q values, exploration, learning rates, rewards "
                             "and per-block costs remain in learning_curve.csv.",
                         )
-                        if summary["method"] == "pqn_vdn"
+                        if summary["method"] in ("pqn_vdn", "pqn_iql")
                         else (
                             "Used policy samples: "
                             f"{latest.get('used_policy_samples', 'Unavailable')}. "
@@ -2030,7 +2488,7 @@ def _write_summary(summaries: Sequence[Record], destination: Path) -> Path:
             "Per-run validation intervals describe game sampling for fixed actors. "
             "They do not "
             "measure training-seed variation.",
-            "Task reward and shaping remain separate. Confirmation scores are "
+            "Task reward and shaping remain separate. Confirmation results are "
             "used for selection and are not held-out test results.",
             "Task reward is divided by active-agent samples; shaping is divided "
             "by real environment transitions.",
@@ -2044,6 +2502,54 @@ def _write_summary(summaries: Sequence[Record], destination: Path) -> Path:
     target = destination / "run_summary.md"
     _atomic_text(target, "\n".join(lines))
     return target
+
+
+def _refresh_summary_cached(  # pyright: ignore[reportUnusedFunction]
+    run_dir: Path,
+    *,
+    output_dir: Path,
+    cache: _UpdateLogCache | None = None,
+) -> tuple[Path, _UpdateLogCache | None]:
+    """Refresh run_summary.md for one run, reusing a SHA-256 verified log prefix.
+
+    Parameters
+    ----------
+    run_dir : Path
+        Exact saved run directory.
+    output_dir : Path
+        Destination folder where ``run_summary.md`` is atomically replaced.
+    cache : _UpdateLogCache or None, default=None
+        Optional immutable prefix cache from an earlier report of ``run_dir``.
+
+    Returns
+    -------
+    tuple[Path, _UpdateLogCache | None]
+        Written ``run_summary.md`` path and the cache to retain: ``cache`` on a
+        verified prefix hit, or ``None`` when recovery is open or the prefix
+        changed.
+
+    Raises
+    ------
+    ValueError, OSError
+        Required records or accepted log rows are missing, malformed, or
+        unreadable.
+    """
+    directory = run_dir.expanduser().resolve()
+    recovering = (directory / "checkpoint_recovery.json").exists()
+    if recovering:
+        latest: Record | None = None
+        next_cache: _UpdateLogCache | None = None
+    else:
+        _, latest, next_cache = _read_scalar_updates(
+            directory, cache=cache, keep_scalars=False
+        )
+    return (
+        _write_summary(
+            [_summary(directory, latest_update=latest)],
+            output_dir.expanduser(),
+        ),
+        next_cache,
+    )
 
 
 def refresh_summary(run_dirs: Sequence[str | Path], *, output_dir: str | Path) -> Path:
@@ -2086,8 +2592,11 @@ def _training_grouping(
     need no YAML dependency; YAML files require the optional hydra extra.
     File-relative run paths resolve
     from that file; mapping paths resolve from the current directory. Require
-    explicit cells, panel, depth, groups and independent-run units. Available
-    run_dirs must match the declaration exactly; None uses all declared paths.
+    explicit cells, panel, depth, groups and independent-run units. A schema-2
+    grouping may also name its "task" ("tdm" or "ctf"; absent means Team
+    Deathmatch); a run's selected and routine results count only in that
+    mode. Available run_dirs must match the declaration exactly; None uses all
+    declared paths.
     Missing declared runs remain
     reportable. Return a copied declaration with absolute paths. Invalid fields,
     duplicate paths, unknown groups or undeclared inputs raise ValueError.
@@ -2109,7 +2618,7 @@ def _training_grouping(
     }
     allowed = required | {"comparisons", "bootstrap_draws", "bootstrap_seed"}
     if raw.get("schema_version") == 2:
-        allowed |= {"measure", "cell_weights", "recipe_selection"}
+        allowed |= {"measure", "cell_weights", "recipe_selection", "task"}
     if not required <= raw.keys() or raw.keys() - allowed:
         raise ValueError("Grouping needs the declared fields for schema 1 or 2 only")
     if type(raw["schema_version"]) is not int or raw["schema_version"] not in (1, 2):
@@ -2133,6 +2642,10 @@ def _training_grouping(
     if not isinstance(raw["panel_digest"], str) or not raw["panel_digest"]:
         raise ValueError("Grouping needs the saved panel_digest")
     _red_zone_label(raw["red_zone_depth"])
+    if raw.get("task", "tdm") not in TASK_NAMES:
+        raise ValueError(
+            f"Grouping task must be one of {', '.join(map(repr, TASK_NAMES))}"
+        )
     draws = _integer(raw.get("bootstrap_draws", 2000), "bootstrap_draws", minimum=1)
     seed = _integer(raw.get("bootstrap_seed", 19_044_003), "bootstrap_seed")
     if not isinstance(raw["runs"], list) or not raw["runs"]:
@@ -2230,7 +2743,7 @@ def _grouping_controls(
     a base outside the choice or invalid numbers raise ValueError. The returned
     min_margin_gain is a float. No result is inspected and no files change.
     """
-    measure = raw.get("measure", "game_score")
+    measure = raw.get("measure", "point_margin")
     if measure not in ("game_score", "point_margin"):
         raise ValueError("Grouping measure must be game_score or point_margin")
     cells = [(map_id, name) for map_id in maps for name in opponents]
@@ -2401,8 +2914,10 @@ def _training_run_vector(
 ) -> Record:
     """Keep one declared run and every selected map/opponent cell in the report.
 
-    Missing or failed runs, unknown lineage and incomplete selected evidence get
-    explicit reasons and cannot support a group interval. No final checkpoint is
+    Missing or failed runs, unknown lineage, incomplete selected evidence and
+    selected evidence from another panel, depth, map list or mode (the
+    declaration's "task", absent meaning Team Deathmatch) get explicit reasons
+    and cannot support a group interval. No final checkpoint is
     substituted. Cell scores remain descriptive evidence even when unavailable
     for aggregation; invalid or absent cell values stay None. No files change.
     """
@@ -2427,6 +2942,8 @@ def _training_run_vector(
         reasons.append("Selected panel does not match the declaration")
     if selected.get("red_zone_depth") != declaration["red_zone_depth"]:
         reasons.append("Selected Red Zone depth does not match the declaration")
+    if selected.get("task", "tdm") != declaration.get("task", "tdm"):
+        reasons.append("Selected mode does not match the declaration")
     if selected.get("maps", declaration["maps"]) != declaration["maps"]:
         reasons.append("Selected maps do not match the declaration")
     expected = [
@@ -3155,6 +3672,8 @@ def _write_training_variation(
                 else "; ".join(row["unavailable_reasons"]) + "."
             )
         )
+    measure = report["declaration"].get("measure", "game_score")
+    label_of_score = "Point Margin" if measure == "point_margin" else "Game Score"
     for kind in ("groups", "comparisons"):
         for estimate in report[kind]:
             label = estimate.get(
@@ -3168,7 +3687,7 @@ def _write_training_variation(
                     "",
                     f"Sampling Unit: {estimate['sampling_unit']}. "
                     f"Method: {estimate['method']}.",
-                    f"Score: {estimate['score']}. 95% Interval: "
+                    f"{label_of_score}: {estimate['score']}. 95% Interval: "
                     + (
                         f"{estimate['ci_low']} to {estimate['ci_high']}."
                         if not reasons
@@ -3182,6 +3701,7 @@ def _write_training_variation(
                     {
                         "kind": kind,
                         "name": label,
+                        "measure": measure,
                         **{
                             key: value
                             for key, value in estimate.items()
@@ -3222,8 +3742,9 @@ def _recipe_curve_rows(
     ----------
     declaration : mapping
         A grouping checked by _training_grouping. Its maps, opponents,
-        panel_digest, red_zone_depth, runs and optional normalized cell weights
-        decide which results and cells count.
+        panel_digest, red_zone_depth, task (absent meaning Team Deathmatch),
+        runs and optional normalized cell weights decide which results and
+        cells count.
     inputs : mapping of str to (object, sequence of dict)
         Run directory to (saved config method, validation result list). A
         declared run that is missing here, such as one that never started, adds
@@ -3273,6 +3794,7 @@ def _recipe_curve_rows(
                 or result.get("complete") is not True
                 or result.get("panel_digest") != declaration["panel_digest"]
                 or result.get("red_zone_depth") != declaration["red_zone_depth"]
+                or result.get("task", "tdm") != declaration.get("task", "tdm")
             ):
                 continue
             indexed: dict[tuple[object, object], Record] = {}
@@ -3322,7 +3844,6 @@ def _write_recipe_curves(
     declaration: Mapping[str, Any],
     inputs: Mapping[str, tuple[object, Sequence[Record]]],
     destination: Path,
-    plt: Any,  # noqa: ANN401
 ) -> tuple[dict[str, str], str]:
     """Write each recipe's validation point margin over training.
 
@@ -3336,8 +3857,6 @@ def _write_recipe_curves(
         by analyze.
     destination : Path
         The report folder.
-    plt : module
-        The already-imported matplotlib.pyplot module.
 
     Returns
     -------
@@ -3371,14 +3890,15 @@ def _write_recipe_curves(
     methods = list(
         dict.fromkeys(row["method"] for row in rows if row["point_margin"] is not None)
     )
-    figure, axes = plt.subplots(
+    import matplotlib
+
+    figure, axes = _offscreen_subplots(
         len(methods),
         1,
         figsize=(11, 4.5 * len(methods)),
         squeeze=False,
-        constrained_layout=True,
     )
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    colors = matplotlib.rcParams["axes.prop_cycle"].by_key()["color"]
     groups = list(dict.fromkeys(row["group"] for row in rows))
     for axis, method in zip(axes[:, 0], methods, strict=True):
         for group in groups:
@@ -3434,7 +3954,6 @@ def _write_recipe_curves(
         figure.savefig(temporary, format=suffix, dpi=150)
         os.replace(temporary, target)
         paths[f"recipe_curves_{suffix}"] = str(target)
-    plt.close(figure)
     target = destination / "recipe_curves.csv"
     _atomic_text(target, _csv(rows))
     paths["recipe_curves_csv"] = str(target)
@@ -3584,16 +4103,16 @@ def analyze(
         together during resampling. Related continuations do not add independent
         units. Shared saved training seeds or lineage across groups require pairing
         and must stay within the same declared pair. Schema 2 adds measure
-        (game_score or native point_margin), optional complete nonnegative
-        cell_weights, and named mean-recipe decisions with direction and exact
-        tie_order. A decision may add a base rule (base, min_margin_gain,
-        min_units_won): a challenger replaces the base only when its mean gain
-        is above min_margin_gain and it wins at least min_units_won paired
-        units. Zero-weight cells still need evidence. Omitted controls preserve
-        equal-cell game scores. Recipe decisions require every declared compatible
-        unit and known seed/lineage; unavailable evidence never becomes zero.
-        None writes per-run reports
-        without adding grouped training-variation estimates.
+        (native point_margin by default, or game_score), optional complete
+        nonnegative cell_weights, and named mean-recipe decisions with
+        direction and exact tie_order. A decision may add a base rule (base,
+        min_margin_gain, min_units_won): a challenger replaces the base only
+        when its mean gain is above min_margin_gain and it wins at least
+        min_units_won paired units. Zero-weight cells still need evidence.
+        Omitted controls use equal-cell point margins. Recipe decisions require
+        every declared compatible unit and known seed/lineage; unavailable
+        evidence never becomes zero. None writes per-run reports without adding
+        grouped training-variation estimates.
     selection : path or None, default=None
         A completed re-selection decision JSON file for exactly these run paths
         and saved run IDs. Before writing reports, recheck its source/actor/game
@@ -3653,6 +4172,85 @@ def analyze(
         and validation depth labels come from their own records; missing historical
         values remain unknown, distinct from recorded zero. CSV rows carry both
         training_red_zone_depth and the row's red_zone_depth. No learner is loaded.
+        Figure creation and rendering acquire ``_PLOT_LOCK`` to serialize with
+        ``_analyze_run_cached`` calls on background report threads.
+    """
+    with _PLOT_LOCK:
+        return _analyze_impl(
+            run_dirs,
+            output_dir=output_dir,
+            grouping=grouping,
+            selection=selection,
+        )[0]
+
+
+def _analyze_run_cached(  # pyright: ignore[reportUnusedFunction]
+    run_dir: Path,
+    *,
+    output_dir: Path,
+    cache: _UpdateLogCache | None = None,
+) -> tuple[Record, _UpdateLogCache | None]:
+    """Run analyze for one active run, reusing a SHA-256 verified update prefix.
+
+    Parameters
+    ----------
+    run_dir : Path
+        Exact saved run directory.
+    output_dir : Path
+        Report destination directory.
+    cache : _UpdateLogCache or None, default=None
+        Optional immutable prefix cache returned by an earlier call for this
+        run.
+
+    Returns
+    -------
+    tuple[Record, _UpdateLogCache | None]
+        The ordinary ``analyze`` result mapping and the updated immutable cache
+        (or ``None`` while ``checkpoint_recovery.json`` is open or when the run
+        has no checkpoint log cursor).
+
+    Raises
+    ------
+    ValueError, OSError, ImportError
+        Same error conditions as ``analyze``.
+    """
+    with _PLOT_LOCK:
+        return _analyze_impl(
+            [run_dir],
+            output_dir=output_dir,
+            update_cache=cache,
+        )
+
+
+def _analyze_impl(
+    run_dirs: Sequence[str | Path] | None,
+    *,
+    output_dir: str | Path,
+    grouping: str | Path | Mapping[str, Any] | None = None,
+    selection: str | Path | None = None,
+    update_cache: _UpdateLogCache | None = None,
+) -> tuple[Record, _UpdateLogCache | None]:
+    """Implement analyze with single-pass scalar update reading and optional cache.
+
+    Parameters
+    ----------
+    run_dirs, output_dir, grouping, selection
+        Same contract as ``analyze``.
+    update_cache : _UpdateLogCache or None, default=None
+        Optional immutable prefix cache used only when ``len(run_dirs) == 1``
+        and ``update_cache.root`` matches the resolved run directory. Cleared to
+        ``None`` when ``checkpoint_recovery.json`` exists.
+
+    Returns
+    -------
+    tuple[Record, _UpdateLogCache | None]
+        ``(report, next_cache)``, where ``report`` matches ``analyze`` and
+        ``next_cache`` is updated only for single-run calls.
+
+    Raises
+    ------
+    ValueError, OSError, ImportError
+        Same error conditions as ``analyze``.
     """
     declared_grouping = (
         _training_grouping(grouping, run_dirs) if grouping is not None else None
@@ -3674,22 +4272,24 @@ def analyze(
     )
     if point_cells is not None and selection is None:
         point_cells.update(_recover_selection_points(run_dirs))
+    try:
+        importlib.import_module("matplotlib")
+    except ImportError as error:
+        raise ImportError(
+            "Reports need matplotlib: pip install 'marl-battlegrounds[training]'"
+        ) from error
     details_by_path: dict[str, Mapping[str, Any]] = {}
-    _prepare_plot_backend()
-    import matplotlib.pyplot as plt
-
     destination = Path(output_dir).expanduser()
     destination.mkdir(parents=True, exist_ok=True)
     curves: list[Record] = []
     exposure_history: list[Record] = []
     cells: list[Record] = []
     summaries: list[Record] = []
-    qmix_runs: list[tuple[str, list[Record]]] = []
-    pqn_runs: list[tuple[str, list[Record]]] = []
+    qmix_runs: list[tuple[str, Sequence[Record]]] = []
+    pqn_runs: list[tuple[str, Sequence[Record]]] = []
     curve_inputs: dict[str, tuple[object, Sequence[Record]]] = {}
-    figure, axes = plt.subplots(
-        2, 2, figsize=(14, 10), constrained_layout=True, sharex="col"
-    )
+    figure, axes = _offscreen_subplots(2, 2, figsize=(14, 10), sharex="col")
+    next_cache = update_cache
     for value in run_dirs:
         directory = Path(value).expanduser().resolve()
         if declared_grouping is not None and _unstarted_run(directory):
@@ -3703,11 +4303,33 @@ def analyze(
         config = details.get("config", {})
         treatment = _treatment(config)
         depth = config.get("red_zone_depth")
-        run_label = (
-            f"{run_id[:8]} / Seed {config.get('seed', '?')} / {treatment} / "
-            f"\nTraining Red Zone: {_red_zone_label(depth)}"
+        # Team Deathmatch runs name their Red Zone; other modes have none.
+        rules = (
+            f"Training Red Zone: {_red_zone_label(depth)}"
+            if config.get("task", "tdm") == "tdm"
+            else f"Task: {config['task']}"
         )
-        summary = _summary(directory)
+        run_label = (
+            f"{run_id[:8]} / Seed {config.get('seed', '?')} / {treatment} / \n{rules}"
+        )
+        recovering = (directory / "checkpoint_recovery.json").exists()
+        if recovering:
+            updates: Sequence[Record] = ()
+            latest_update: Record | None = None
+            if next_cache is not None and next_cache.root == directory:
+                next_cache = None
+        else:
+            run_cache = (
+                next_cache
+                if next_cache is not None and next_cache.root == directory
+                else None
+            )
+            updates, latest_update, refreshed = _read_scalar_updates(
+                directory, cache=run_cache
+            )
+            if len(run_dirs) == 1:
+                next_cache = refreshed
+        summary = _summary(directory, latest_update=latest_update)
         exposure_history.extend(_exposure_history(directory))
         if selection_reference is not None:
             choice = selected_runs[str(directory)]
@@ -3719,8 +4341,6 @@ def analyze(
                 selection=choice["winner"],
                 selected_actor=choice["winner"]["actor_path"],
             )
-        recovering = summary["status"] == "recovering"
-        updates = [] if recovering else _read_rows(directory / "training_updates.jsonl")
         raw_results: object = (
             [] if recovering else _read_json(directory / "validation_results.json", [])
         )
@@ -3734,7 +4354,7 @@ def analyze(
         curve_inputs[str(directory)] = (config.get("method"), results)
         if config.get("method") == "qmix":
             qmix_runs.append((run_label, updates))
-        if config.get("method") == "pqn_vdn":
+        if config.get("method") in ("pqn_vdn", "pqn_iql"):
             pqn_runs.append((run_label, updates))
         for row in updates:
             curves.append(
@@ -3743,11 +4363,7 @@ def analyze(
                     "kind": "update",
                     "training_red_zone_depth": depth,
                     "red_zone_depth": depth,
-                    **{
-                        key: value
-                        for key, value in row.items()
-                        if not isinstance(value, (dict, list))
-                    },
+                    **row,
                 }
             )
         for result in results:
@@ -3786,6 +4402,14 @@ def analyze(
                         "red_zone_depth": result.get("red_zone_depth"),
                     }
                 )
+        margin_intervals: dict[int, tuple[float, float] | None] = {
+            index: (
+                _point_margin_interval(row, directory) if row.get("complete") else None
+            )
+            for index, row in enumerate(results)
+            if row.get("purpose") in ("routine", "initialization")
+        }
+        indexed_results = list(enumerate(results))
         for x_index, x_name in enumerate(("env_steps", "elapsed_seconds")):
             for name, label in (
                 ("task_reward_mean", "Task Reward / Active Agent"),
@@ -3808,54 +4432,85 @@ def analyze(
             for panel, validation_depth in panels:
                 selected = sorted(
                     (
-                        row
-                        for row in results
+                        (index, row)
+                        for index, row in indexed_results
                         if str(row.get("panel_digest", "Unknown Panel")) == panel
                         and _red_zone_label(row.get("red_zone_depth"))
                         == validation_depth
                         and row.get("purpose") in ("routine", "initialization")
                     ),
-                    key=lambda row: row.get("env_steps", 0),
+                    key=lambda item: item[1].get("env_steps", 0),
                 )
                 if selected:
                     x = [
                         row.get(x_name) if row.get(x_name) is not None else np.nan
-                        for row in selected
+                        for _, row in selected
                     ]
-                    scores = [
-                        row.get("score") if row.get("complete") else np.nan
-                        for row in selected
-                    ]
+                    margins: list[float] = []
+                    lower: list[float] = []
+                    upper: list[float] = []
+                    latest_wdl: (
+                        tuple[int, int, int, int, float, float, float] | None
+                    ) = None
+                    for index, row in selected:
+                        if not row.get("complete"):
+                            margins.append(np.nan)
+                            lower.append(np.nan)
+                            upper.append(np.nan)
+                            continue
+                        try:
+                            margins.append(_mean_point_margin(row))
+                        except ValueError:
+                            margins.append(np.nan)
+                        bounds = margin_intervals.get(index)
+                        if bounds is None:
+                            lower.append(np.nan)
+                            upper.append(np.nan)
+                        else:
+                            lower.append(bounds[0])
+                            upper.append(bounds[1])
+                        row_cells = [
+                            cast(Record, cell)
+                            for cell in cast(list[object], row.get("cells") or [])
+                            if isinstance(cell, dict)
+                        ]
+                        wdl = _wdl_rates(row_cells)
+                        if wdl is not None:
+                            latest_wdl = wdl
+                    has_interval = any(
+                        math.isfinite(lo) and math.isfinite(hi)
+                        for lo, hi in zip(lower, upper, strict=True)
+                    )
+                    wdl_note = (
+                        f"\nLatest W/D/L: {latest_wdl[1]}/{latest_wdl[2]}/"
+                        f"{latest_wdl[3]} (Win Rate {latest_wdl[4]:.3f}, Wins / Games)"
+                        if latest_wdl is not None
+                        else ""
+                    )
+                    interval_note = (
+                        "" if has_interval else "\nPoint-Margin Interval Unavailable"
+                    )
                     plotted = axes[0, x_index].plot(
                         x,
-                        scores,
+                        margins,
                         marker="o",
                         label=(
                             f"{run_label}\nPanel {panel[:8]} / "
                             f"Validation Red Zone: {validation_depth}"
+                            f"{wdl_note}{interval_note}"
                         ),
                     )
-                    lower = [
-                        row.get("ci_low")
-                        if row.get("complete") and row.get("ci_low") is not None
-                        else np.nan
-                        for row in selected
-                    ]
-                    upper = [
-                        row.get("ci_high")
-                        if row.get("complete") and row.get("ci_high") is not None
-                        else np.nan
-                        for row in selected
-                    ]
-                    axes[0, x_index].vlines(
-                        x, lower, upper, colors=plotted[0].get_color(), alpha=0.4
-                    )
-                    axes[0, x_index].fill_between(
-                        x,
-                        lower,
-                        upper,
-                        alpha=0.15,
-                    )
+                    if has_interval:
+                        axes[0, x_index].vlines(
+                            x, lower, upper, colors=plotted[0].get_color(), alpha=0.4
+                        )
+                        axes[0, x_index].fill_between(
+                            x,
+                            lower,
+                            upper,
+                            color=plotted[0].get_color(),
+                            alpha=0.15,
+                        )
         summaries.append(summary)
     for x_index, label in enumerate(
         ("Environment Transitions", "Recorded Active Time (Seconds)")
@@ -3864,14 +4519,13 @@ def analyze(
             axis = axes[row_index, x_index]
             axis.set_xlabel(label)
             axis.set_ylabel(
-                "Fixed-Panel Expected Score"
+                "Fixed-Panel Point Margin\n(Ally Minus Enemy)"
                 if row_index == 0
                 else "Mean Reward (Separate Denominators)"
             )
             axis.grid(alpha=0.2)
             if axis.lines:
                 axis.legend(fontsize="small")
-        axes[0, x_index].set_ylim(-0.02, 1.02)
         if not any(
             np.isfinite(np.asarray(line.get_ydata(), dtype=float)).any()
             for line in axes[0, x_index].lines
@@ -3885,6 +4539,8 @@ def analyze(
                 transform=axes[0, x_index].transAxes,
                 color="0.4",
             )
+        else:
+            axes[0, x_index].axhline(0, color="0.5", linewidth=0.7, linestyle=":")
     paths: dict[str, str] = {}
     for suffix in ("png", "svg"):
         target = destination / f"learning_curves.{suffix}"
@@ -3892,11 +4548,10 @@ def analyze(
         figure.savefig(temporary, format=suffix, dpi=150)
         os.replace(temporary, target)
         paths[suffix] = str(target)
-    plt.close(figure)
     if qmix_runs:
-        paths.update(_qmix_figure(qmix_runs, destination, plt))
+        paths.update(_qmix_figure(qmix_runs, destination))
     if pqn_runs:
-        paths.update(_pqn_figure(pqn_runs, destination, plt))
+        paths.update(_pqn_figure(pqn_runs, destination))
     for key, name, rows in (
         ("curve", "learning_curve.csv", curves),
         ("cells", "validation_cells.csv", cells),
@@ -3914,7 +4569,7 @@ def analyze(
         )
         paths.update(_write_training_variation(variation, destination))
         curve_paths, curve_note = _write_recipe_curves(
-            declared_grouping, curve_inputs, destination, plt
+            declared_grouping, curve_inputs, destination
         )
         paths.update(curve_paths)
         summary_path = destination / "run_summary.md"
@@ -3922,25 +4577,28 @@ def analyze(
             summary_path,
             summary_path.read_text() + f"\n## Recipe Learning Curves\n\n{curve_note}\n",
         )
-    return {
-        "artifacts": paths,
-        "runs": summaries,
-        **(
-            {"selection_decision": selection_reference}
-            if selection_reference is not None
-            else {}
-        ),
-        **({"training_variation": variation} if variation is not None else {}),
-        **({"recipe_curves": curve_note} if curve_note is not None else {}),
-        "complete": all(row["status"] == "complete" for row in summaries)
-        and (
-            variation is None
-            or all(row["status"] == "complete" for row in variation["runs"])
-        ),
-        "qualification": (
-            "Provisional; inspect saved evidence before making learning claims"
-        ),
-    }
+    return (
+        {
+            "artifacts": paths,
+            "runs": summaries,
+            **(
+                {"selection_decision": selection_reference}
+                if selection_reference is not None
+                else {}
+            ),
+            **({"training_variation": variation} if variation is not None else {}),
+            **({"recipe_curves": curve_note} if curve_note is not None else {}),
+            "complete": all(row["status"] == "complete" for row in summaries)
+            and (
+                variation is None
+                or all(row["status"] == "complete" for row in variation["runs"])
+            ),
+            "qualification": (
+                "Provisional; inspect saved evidence before making learning claims"
+            ),
+        },
+        next_cache,
+    )
 
 
 # Stable columns keep absent evidence distinct from an omitted table. Detailed
@@ -4232,10 +4890,7 @@ def _export_update_rows(
                     else "Uncommitted"
                 )
                 try:
-                    row = json.loads(line)
-                    if not isinstance(row, dict) or not line.endswith(b"\n"):
-                        raise ValueError("Incomplete training update")
-                    json.dumps(row, allow_nan=False)
+                    row = _parse_update_line(line)
                 except (ValueError, UnicodeError):
                     if status == "Accepted":
                         raise ValueError("Invalid accepted training update") from None
@@ -4693,11 +5348,20 @@ def export_study_data(
                     )
                 parent_continuation = parent["metadata"].get("continuation")
                 if parent_continuation is not None:
+                    from marl_battlegrounds.training._checkpoint_metadata import (
+                        relocated_lineage_path,
+                    )
+
                     remember(
-                        Path(parent_continuation["parent_checkpoint"])
+                        relocated_lineage_path(
+                            parent_continuation["parent_checkpoint"],
+                            anchor=parent_path.parent.parent,
+                        )
                         / "checkpoint_details.json"
                     )
-                base_config = config_to_dict(_saved_config(parent))
+                base_config = config_to_dict(
+                    _saved_config(parent, run_dir=parent_path.parent.parent)
+                )
                 parent_metadata = parent["metadata"]
                 start_steps = parent["counters"]["env_steps"]
             additional_steps = job.get(
@@ -5497,7 +6161,6 @@ def _grad_norm_panel(
 def _qmix_figure(
     runs: Sequence[tuple[str, Sequence[Record]]],
     destination: Path,
-    plt: Any,  # noqa: ANN401
 ) -> dict[str, str]:
     """Write QMIX learning curves as qmix_curves.png and .svg; return their paths.
 
@@ -5507,8 +6170,6 @@ def _qmix_figure(
         Each QMIX run's label and its committed update rows.
     destination : Path
         The report folder.
-    plt : module
-        The already-imported matplotlib.pyplot module.
 
     Returns
     -------
@@ -5525,7 +6186,7 @@ def _qmix_figure(
     that panel. Host-only; each file is written to a temporary name and then
     replaced, so only these two figure files change.
     """
-    figure, grid = plt.subplots(3, 2, figsize=(12, 12), constrained_layout=True)
+    figure, grid = _offscreen_subplots(3, 2, figsize=(12, 12))
     axes = grid.flat[:4]
     _grad_norm_panel(grid.flat[4], runs)
     grid.flat[5].set_visible(False)
@@ -5557,14 +6218,12 @@ def _qmix_figure(
         figure.savefig(temporary, format=suffix, dpi=150)
         os.replace(temporary, target)
         paths[f"qmix_{suffix}"] = str(target)
-    plt.close(figure)
     return paths
 
 
 def _pqn_figure(
     runs: Sequence[tuple[str, Sequence[Record]]],
     destination: Path,
-    plt: Any,  # noqa: ANN401
 ) -> dict[str, str]:
     """Write PQN-VDN learning curves as pqn_curves.png and .svg; return their paths.
 
@@ -5574,8 +6233,6 @@ def _pqn_figure(
         Each PQN-VDN run's label and its committed update rows.
     destination : Path
         The report folder.
-    plt : module
-        The already-imported matplotlib.pyplot module.
 
     Returns
     -------
@@ -5603,7 +6260,7 @@ def _pqn_figure(
             return float("nan")
         return float(numerator) / float(denominator) if denominator else float("nan")
 
-    figure, grid = plt.subplots(3, 2, figsize=(12, 12), constrained_layout=True)
+    figure, grid = _offscreen_subplots(3, 2, figsize=(12, 12))
     axes = grid.flat[:4]
     _grad_norm_panel(grid.flat[4], runs)
     grid.flat[5].set_visible(False)
@@ -5644,7 +6301,6 @@ def _pqn_figure(
         figure.savefig(temporary, format=suffix, dpi=150)
         os.replace(temporary, target)
         paths[f"pqn_{suffix}"] = str(target)
-    plt.close(figure)
     return paths
 
 
@@ -5734,6 +6390,7 @@ def _screen_evidence(
     run_id: str | None,
     seed: int | None,
     deployment: Mapping[str, Any] | None = None,
+    run_dir: Path | None = None,
 ) -> tuple[Record, list[Record]]:
     """Verify one saved Random task and return its summary and original evaluation rows.
 
@@ -5742,8 +6399,12 @@ def _screen_evidence(
     both are None only for the explicitly shared original initialization.
     deployment is the owning run's fixed partner and roster declaration, or None
     for the historical bare actor. It is checked against the saved task.
+    run_dir is the folder the result's run is in now, so a moved run still
+    verifies; None, for a shared initialization from another run, reads the
+    saved paths as they are.
     The result's own red_zone_depth (None when it was saved before the Red Zone
-    rule) selects the task layout and whether rows carry recorded kills.
+    rule) selects the task layout and whether rows carry recorded kills, and its
+    own "task" (absent means Team Deathmatch) the mode its games must have played.
     Existing validation owns task and score verification;
     Evaluation owns CSV loading. No actor is applied and no game or file is changed.
     """
@@ -5761,6 +6422,8 @@ def _screen_evidence(
         seed=seed,
         red_zone_depth=result.get("red_zone_depth"),
         deployment=deployment,
+        task=result.get("task", "tdm"),
+        run_dir=run_dir,
     )
 
 
@@ -5823,6 +6486,53 @@ def _screen_statistics(
                 math.fsum(margins) / len(pair) if len(margins) == len(pair) else None,
             )
         blocks[map_id] = mapped
+    win_blocks: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+    draw_blocks: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+    loss_blocks: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+    for map_id in result["maps"]:
+        grouped_outcomes: dict[int, list[float]] = {}
+        for row in rows:
+            if row["map_id"] == map_id:
+                grouped_outcomes.setdefault(row["seed_id"], []).append(
+                    _score(row["system_game_score"])
+                )
+        ordered = [pair for _, pair in sorted(grouped_outcomes.items())]
+        win_blocks.append(
+            np.asarray(
+                [sum(val == 1.0 for val in pair) / len(pair) for pair in ordered],
+                dtype=np.float64,
+            )
+        )
+        draw_blocks.append(
+            np.asarray(
+                [sum(val == 0.5 for val in pair) / len(pair) for pair in ordered],
+                dtype=np.float64,
+            )
+        )
+        loss_blocks.append(
+            np.asarray(
+                [sum(val == 0.0 for val in pair) / len(pair) for pair in ordered],
+                dtype=np.float64,
+            )
+        )
+    if win_blocks and all(
+        values.size and np.isfinite(values).all() for values in win_blocks
+    ):
+        wr_low: float | None
+        wr_high: float | None
+        wr_low, wr_high = _bootstrap(win_blocks, draws=2000, seed=19_044_001)
+        win_rate_val: float | None = float(
+            np.mean([values.mean() for values in win_blocks])
+        )
+        draw_rate_val: float | None = float(
+            np.mean([values.mean() for values in draw_blocks])
+        )
+        loss_rate_val: float | None = float(
+            np.mean([values.mean() for values in loss_blocks])
+        )
+    else:
+        win_rate_val, draw_rate_val, loss_rate_val = None, None, None
+        wr_low, wr_high = None, None
     margin_blocks = [
         np.asarray([pair[1] for pair in mapped.values()], dtype=np.float64)
         for mapped in blocks.values()
@@ -5834,13 +6544,21 @@ def _screen_statistics(
         )
     else:
         margin, low, high = None, None, None
-    conditional_bounds = {}
+    conditional_bounds: Record = {}
+    win_rate_ci_low: float | None = wr_low
+    win_rate_ci_high: float | None = wr_high
     if summary.get("interval_status", "Available") != "Available":
         conditional_bounds = {
             "conditional_kill_margin_ci_low": low,
             "conditional_kill_margin_ci_high": high,
+            "conditional_win_rate_ci_low": wr_low,
+            "conditional_win_rate_ci_high": wr_high,
         }
         low, high = None, None
+        win_rate_ci_low, win_rate_ci_high = None, None
+    total_wins = sum(cell["wins"] for cell in summary["cells"])
+    total_draws = sum(cell["draws"] for cell in summary["cells"])
+    total_losses = sum(cell["losses"] for cell in summary["cells"])
     return {
         **summary,
         **conditional_bounds,
@@ -5856,10 +6574,14 @@ def _screen_statistics(
                 ("mean_kills_against", f"mean_{team_b}"),
             )
         },
-        **{
-            name: sum(cell[name] for cell in summary["cells"])
-            for name in ("wins", "draws", "losses")
-        },
+        "wins": total_wins,
+        "draws": total_draws,
+        "losses": total_losses,
+        "win_rate": win_rate_val,
+        "draw_rate": draw_rate_val,
+        "loss_rate": loss_rate_val,
+        "win_rate_ci_low": win_rate_ci_low,
+        "win_rate_ci_high": win_rate_ci_high,
         "kill_margin": margin,
         "kill_margin_ci_low": low,
         "kill_margin_ci_high": high,
@@ -5946,8 +6668,17 @@ def _screen_reference(result: Record, package: Path) -> None:
     value = result.get("reference_path")
     if not isinstance(value, str) or not value:
         raise ValueError("Reused initialization needs its original reference_path")
+    from marl_battlegrounds.training.validation import (
+        _relocated_random_reference,  # pyright: ignore[reportPrivateUsage]
+    )
+
     path = Path(value)
-    original = _screen_object(path if path.is_absolute() else package / path)
+    resolved = (
+        _relocated_random_reference(path, anchor=package)
+        if path.is_absolute()
+        else package / path
+    )
+    original = _screen_object(resolved)
     if (
         result.get("env_steps") != 0
         or original.get("env_steps") != 0
@@ -6005,7 +6736,7 @@ def _screen_plot(points: Sequence[Record], destination: Path) -> dict[str, str]:
             ("wall_seconds", "warm_training_seconds", "env_steps")
         ):
             for index, metric in enumerate(
-                ("kill_margin_change_from_initial", "score")
+                ("kill_margin_change_from_initial", "win_rate")
             ):
                 selected = [
                     row
@@ -6016,9 +6747,15 @@ def _screen_plot(points: Sequence[Record], destination: Path) -> dict[str, str]:
                     continue
                 divisor = 1 if x_name == "env_steps" else 60
                 x = [row[x_name] / divisor for row in selected]
-                low_key = "ci_low" if metric == "score" else "kill_margin_change_ci_low"
+                low_key = (
+                    "win_rate_ci_low"
+                    if metric == "win_rate"
+                    else "kill_margin_change_ci_low"
+                )
                 high_key = (
-                    "ci_high" if metric == "score" else "kill_margin_change_ci_high"
+                    "win_rate_ci_high"
+                    if metric == "win_rate"
+                    else "kill_margin_change_ci_high"
                 )
                 line = axes[index, column].plot(
                     x,
@@ -6051,7 +6788,7 @@ def _screen_plot(points: Sequence[Record], destination: Path) -> dict[str, str]:
             (
                 "Change in Kills Minus Deaths per Game\n"
                 "Since Before Training (Higher Is Better)",
-                "Game Result Score Against Random\nWin = 1, Draw = 0.5, Loss = 0",
+                "Win Rate Against Random\n(Wins / Games)",
             )
         ):
             axis = axes[index, column]
@@ -6227,7 +6964,12 @@ def analyze_screen(
                 )
             continue
         try:
-            summary = _summary(directory)
+            recovering = (directory / "checkpoint_recovery.json").exists()
+            updates: Sequence[Record] = ()
+            latest_update: Record | None = None
+            if not recovering:
+                updates, latest_update, _ = _read_scalar_updates(directory)
+            summary = _summary(directory, latest_update=latest_update)
             case.update(
                 {
                     key: summary.get(key)
@@ -6290,7 +7032,6 @@ def analyze_screen(
                         "incomplete_games",
                     )
                 }
-            updates = _read_rows(directory / "training_updates.jsonl")
             latest = updates[-1] if updates else {}
             case.update(
                 {
@@ -6316,11 +7057,7 @@ def analyze_screen(
                         "kind": "update",
                         "red_zone_depth": summary["red_zone_depth"],
                         "training_red_zone_depth": summary["red_zone_depth"],
-                        **{
-                            key: value
-                            for key, value in row.items()
-                            if not isinstance(value, (dict, list))
-                        },
+                        **row,
                     }
                 )
             raw_results = _read_json(directory / "random_diagnostics.json", [])
@@ -6415,6 +7152,7 @@ def analyze_screen(
                         run_id=None if reused else details["run_id"],
                         seed=None if reused else config["seed"],
                         deployment=details.get("validation_deployment"),
+                        run_dir=directory,
                     )
                     statistics = _screen_statistics(rows, result, summary=verified)
                     tasks[task_id] = {
@@ -6597,7 +7335,8 @@ def analyze_screen(
         "time spent. Wins are not required. We compare the change in average "
         "kills minus deaths per game since before training; higher is better. "
         "Kills and deaths are also shown separately. Winning the original task "
-        "remains a separate outcome (win 1, draw 0.5, loss 0). "
+        "remains a separate outcome (win rate as wins / games, with "
+        "full W/D/L counts). "
         "No winner or next trial is selected automatically.",
         "Elapsed run time is the primary plot axis, in minutes. It includes "
         "setup, previous checks, saving and any pauses. Training time and environment "

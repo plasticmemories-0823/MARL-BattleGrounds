@@ -59,7 +59,9 @@ def _freeze_host_variables(variables: PolicyTree) -> PolicyTree:
     return jax.tree.map(snapshot, variables)
 
 
-def freeze_evaluation_method(value: System | Policy | str) -> System | Policy:
+def freeze_evaluation_method(
+    value: System | Policy | str, name: str | None = None
+) -> System | Policy:
     """Snapshot evaluation parameters without losing the original descriptor kind.
 
     Parameters
@@ -72,6 +74,8 @@ def freeze_evaluation_method(value: System | Policy | str) -> System | Policy:
         the Hugging Face cache) or a ``module:function`` factory (called once).
         Policy parameters and templates must remain numerical. Generic host
         Systems may also contain opaque provider leaves.
+    name : str or None, default=None
+        Name of the returned method. None keeps the method's own; value never changes.
 
     Returns
     -------
@@ -108,6 +112,7 @@ def freeze_evaluation_method(value: System | Policy | str) -> System | Policy:
         raise TypeError(
             "evaluation methods must be Systems, Policies or method references"
         )
+    name = value.name if name is None else name
     transform = (
         _freeze_host_variables
         if isinstance(value, System)
@@ -118,11 +123,14 @@ def freeze_evaluation_method(value: System | Policy | str) -> System | Policy:
     if isinstance(value, Policy):
         return replace(
             value,
+            name=name,
             variables=transform(value.variables),
             initial_carry=transform(value.initial_carry),
         )
     variables = transform(value.variables)
-    result = replace(value, variables=variables, components=deepcopy(value.components))
+    result = replace(
+        value, name=name, variables=variables, components=deepcopy(value.components)
+    )
     if value._policies:
         entries = tuple(
             replace(
@@ -244,8 +252,10 @@ def validate_evaluation_rosters(
 
     Independent adapters must match the active prefix when used alone. Nested
     adapters must contain every physical slot they control. Team selectors must
-    cover each incoming active slot exactly once, including repeated classes.
-    Every positive-share pool member is checked, regardless of a future draw.
+    cover each incoming active slot exactly once, including repeated classes,
+    in every layout of a team that draws one per game. Every positive-share
+    pool member is checked, regardless of a future draw, and every team member
+    in every layout.
     Generic Systems and shared Policies have no extra roster-size rule.
 
     Host setup only: copy the small roster/selector/share arrays, never method
@@ -282,29 +292,35 @@ def validate_evaluation_rosters(
         if not isinstance(variables, _CompositionVariables):
             raise ValueError("composition roster checks require composition variables")
         owned = activity if controlled is None else activity & controlled
+        layouts: list[tuple[np.ndarray[Any, Any], ...]] = []
         if composition.pooled:
             weights = _check_weights(variables.weights)
-            masks = tuple(owned & (weight > 0) for weight in weights)
+            layouts.append(tuple(owned & (weight > 0) for weight in weights))
         else:
-            slots = np.asarray(variables.slots)
-            masks = tuple(
-                owned
-                & (
-                    row[:5]
-                    | np.any(row[5:] & (class_ids[:, None] == np.arange(1, 6)), axis=-1)
+            tables = np.asarray(variables.slots)
+            for slots in tables if tables.ndim == 3 else tables[None]:
+                masks = tuple(
+                    owned
+                    & (
+                        row[:5]
+                        | np.any(
+                            row[5:] & (class_ids[:, None] == np.arange(1, 6)), axis=-1
+                        )
+                    )
+                    for row in slots
                 )
-                for row in slots
-            )
-            coverage = np.sum(np.stack(masks), axis=0)
-            if np.any(coverage[owned] != 1):
-                raise ValueError(
-                    "team slots must cover each controlled active slot exactly once"
-                )
-        for member, values, mask in zip(
-            composition.members, variables.members, masks, strict=True
-        ):
-            if np.any(mask):
-                validate(member, values, activity, class_ids, mask)
+                coverage = np.sum(np.stack(masks), axis=0)
+                if np.any(coverage[owned] != 1):
+                    raise ValueError(
+                        "team slots must cover each controlled active slot exactly once"
+                    )
+                layouts.append(masks)
+        for masks in layouts:
+            for member, values, mask in zip(
+                composition.members, variables.members, masks, strict=True
+            ):
+                if np.any(mask):
+                    validate(member, values, activity, class_ids, mask)
 
     validate(first, variables_a, active[:5], classes[:5])
     validate(second, variables_b, active[5:], classes[5:])

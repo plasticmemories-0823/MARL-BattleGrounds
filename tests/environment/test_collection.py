@@ -4,9 +4,13 @@ Synthetic numerical callbacks isolate collector behavior from simulator cost.
 Direct scan is the independent trajectory reference. Tests check scalar/native
 shapes, dynamic inputs, sparse/full records, first starts, padding, errors and
 capacity pressure. Fixed output capacity must keep real prefixes exact, suffixes
-zero and writer records unchanged while reusing the same compiled chunk. A
-test-only drain consumes every admitted record; it does not stand in for writer
-durability, which has separate integration tests.
+zero and writer records unchanged while reusing the same compiled chunk. The
+public collector compiles with XLA's early launch off unless the caller's
+options say otherwise, tells its writer the options it compiled under while it
+drains, and the writer forgets them when the call returns. A writer made for
+another task refuses full metrics of this width before any step and stays
+healthy. A test-only drain consumes every admitted record; it does not stand in
+for writer durability, which has separate integration tests.
 """
 
 import csv
@@ -20,6 +24,7 @@ import numpy as np
 import pytest
 from jax import Array
 
+from marl_battlegrounds._compiler_options import early_launch_off_options
 from marl_battlegrounds.collection import (
     _collect,  # pyright: ignore[reportPrivateUsage]
     _compiled_chunk,  # pyright: ignore[reportPrivateUsage]
@@ -358,6 +363,7 @@ def test_changed_values_reuse_the_numerical_kernel(source: EnvConfig) -> None:
 def test_public_collector_saves_each_required_outcome_once(
     source: EnvConfig,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     output_steps: int | None,
     compiler_options: dict[str, int] | None,
 ) -> None:
@@ -365,6 +371,14 @@ def test_public_collector_saves_each_required_outcome_once(
     function = partial(_step, starts=False, traces=False, metrics="none")
     expected, (transitions, _, _) = jax.lax.scan(function, initial, None, length=7)
     with RunWriter(tmp_path, buffer_size=2) as writer:
+        drained_under: list[object] = []
+        drain = writer._write_collected  # pyright: ignore[reportPrivateUsage]
+
+        def spy(*args: object, **kwargs: object) -> object:
+            drained_under.append(writer._compiler_options)  # pyright: ignore[reportPrivateUsage]
+            return drain(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        monkeypatch.setattr(writer, "_write_collected", spy)
         actual, output = collect_rollout(
             function,
             initial,
@@ -375,6 +389,10 @@ def test_public_collector_saves_each_required_outcome_once(
             compiler_options=compiler_options,
         )
         _assert_tree(actual, expected)
+        assert drained_under
+        effective = {**early_launch_off_options(), **(compiler_options or {})}
+        assert all(seen == effective for seen in drained_under)
+        assert writer._compiler_options is None  # pyright: ignore[reportPrivateUsage]
         for full, real in zip(
             jax.tree.leaves(output), jax.tree.leaves(transitions), strict=True
         ):
@@ -468,7 +486,15 @@ def test_public_fixed_capacity_reuses_compilation_for_different_real_prefixes(
 ) -> None:
     initial = _initial(source)
     function = partial(_step, starts=False, traces=False, metrics="none")
-    kernel = _compiled_chunk(_StepIdentity(function), 8, 2, 8, 0, False)
+    kernel = _compiled_chunk(
+        _StepIdentity(function),
+        8,
+        2,
+        8,
+        0,
+        False,
+        compiler_options=_compiler_options(None),
+    )
     cache_size = 0
     for steps in (3, 5, 1):
         with RunWriter(tmp_path / str(steps)) as writer:
@@ -505,6 +531,22 @@ def test_invalid_output_capacity_fails_before_callback_and_writer_changes(
         assert (writer.run_dir / "run_details.json").read_bytes() == before
         assert writer.completed_episode_ids == frozenset()
         assert not list(writer.run_dir.glob("*.csv"))
+
+
+def test_a_writer_of_another_task_refuses_full_metrics_before_any_step(
+    source: EnvConfig, tmp_path: Path
+) -> None:
+    with RunWriter(tmp_path, task="ctf") as writer:
+        before = (writer.run_dir / "run_details.json").read_bytes()
+        with pytest.raises(ValueError, match=r"this environment's task$"):
+            collect_rollout(
+                partial(_step, metrics="full"),
+                _initial(source),
+                num_steps=1,
+                writer=writer,
+            )
+        assert (writer.run_dir / "run_details.json").read_bytes() == before
+        assert writer.completed_episode_ids == frozenset()
 
 
 def test_repeated_preparation_reuses_abstract_trace_for_changed_values(
@@ -603,7 +645,10 @@ def test_compiler_options_copy_values_and_separate_cached_kernels() -> None:
         _StepIdentity(_step), 5, 2, 8, 0, False, compiler_options=frozen
     )
     options["xla_gpu_autotune_level"] = 4
-    assert frozen == (("xla_gpu_autotune_level", 0),)
+    early = early_launch_off_options()
+    assert frozen == tuple(sorted({**early, "xla_gpu_autotune_level": 0}.items()))
+    assert _compiler_options(None) == tuple(sorted(early.items()))
+    assert dict(_compiler_options({"xla_gpu_enable_pdl": True}))["xla_gpu_enable_pdl"]
     assert first is _compiled_chunk(
         _StepIdentity(_step),
         5,

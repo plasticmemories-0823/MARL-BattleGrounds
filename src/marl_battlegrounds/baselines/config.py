@@ -56,21 +56,55 @@ import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from numbers import Real
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
-type PPOMethod = Literal["mappo", "ippo", "ff_mappo", "ff_ippo"]
+from marl_battlegrounds.baselines.agent_models.config import (
+    AGENT_MODELS,
+    AgentModelConfig,
+    BMPOAMConfig,
+    HyperMARLConfig,
+    MIXConfig,
+    POAMConfig,
+    read_agent_model,
+    read_bm_poam_config,
+    read_hypermarl_config,
+    saved_agent_model,
+    saved_hypermarl,
+    validate_bm_poam_config,
+    validate_hypermarl_config,
+    validate_poam_config,
+)
+
+type PPOMethod = Literal["mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac"]
 
 _METHODS = {
     "mappo": (True, False, "Recurrent MAPPO"),
     "ippo": (True, True, "Recurrent IPPO"),
     "ff_mappo": (False, False, "Feedforward MAPPO"),
     "ff_ippo": (False, True, "Feedforward IPPO"),
+    "happo": (True, False, "Recurrent HAPPO"),
+    "tarmac": (True, False, "TarMAC"),
 }
 
 _PARAMETER_SHARING = ("all", "class", "none")
 
-PQN_NORMALIZATIONS = ("batch_norm", "layer_norm")
-"""PQN hidden-layer normalization choices, matching the donor's NORM_TYPE names."""
+TARMAC_MESSAGES = ("attention", "mean", "blocked")
+"""TarMAC's message choices: the paper's attention, then its two controls."""
+
+TARMAC_KEY_SIZE = 16
+"""Floats in each TarMAC signature key and query (the paper's default)."""
+
+TARMAC_VALUE_SIZE = 32
+"""Floats in each TarMAC message value (the paper's size)."""
+
+_TARMAC_NAMES = {
+    "attention": "TarMAC",
+    "mean": "TarMAC (mean of messages)",
+    "blocked": "TarMAC (trained without messages)",
+}
+
+PQN_NORMALIZATIONS = ("batch_norm", "layer_norm", "all_layer_norm")
+"""PQN normalization choices for input and hidden layers."""
 
 TEAM_SLOTS = 5
 """Team A actor slots mixed into one team value; smaller rosters pad inactive."""
@@ -83,12 +117,162 @@ SPAWN_FRAMES = ("world", "left")
 def validate_ppo_method(method: str) -> PPOMethod:
     """Return a supported static PPO method name or raise ValueError.
 
-    Accept mappo, ippo, ff_mappo and ff_ippo. This host-only check allocates no
+    Accept mappo, ippo, ff_mappo, ff_ippo, happo and tarmac. HAPPO (Kuba et
+    al., ICLR 2022) uses recurrent MAPPO's networks and training-only critic
+    view and differs only in its update: one actor group at a time, in a
+    random order. TarMAC (Das et al., ICML 2019) keeps recurrent MAPPO's
+    update and critic and adds learned messages between teammates, in one or
+    two rounds: each actor reads its teammates' messages from the tick before
+    (see ``ppo.TarMACActor``). This host-only check allocates no
     arrays and owns the method choices shared by models, training and storage.
     """
     if not isinstance(cast(object, method), str) or method not in _METHODS:
-        raise ValueError("PPO method must be mappo, ippo, ff_mappo or ff_ippo")
+        raise ValueError(
+            "PPO method must be mappo, ippo, ff_mappo, ff_ippo, happo or tarmac"
+        )
     return cast(PPOMethod, method)
+
+
+def tarmac_messages(value: object) -> str:
+    """Check a TarMAC message choice and return it as a Python string.
+
+    Parameters
+    ----------
+    value : object
+        Candidate choice: "attention" (the paper's method), "mean" (every
+        valid teammate's message weighted equally, the paper's no-attention
+        control) or "blocked" (every message masked, the same network trained
+        without messages).
+
+    Returns
+    -------
+    str
+        The same string.
+
+    Raises
+    ------
+    ValueError
+        value is not one of the three strings.
+
+    Notes
+    -----
+    Host-only; no device work.
+    """
+    if not isinstance(value, str) or value not in TARMAC_MESSAGES:
+        raise ValueError('messages must be "attention", "mean" or "blocked"')
+    return value
+
+
+def tarmac_message_rounds(value: object) -> int:
+    """Check a TarMAC message-round count and return it as a Python int.
+
+    Parameters
+    ----------
+    value : object
+        Candidate count: 1 (one round of attention) or 2 (the paper's second
+        round, its equation 4). Booleans and floats are refused.
+
+    Returns
+    -------
+    int
+        The same int.
+
+    Raises
+    ------
+    ValueError
+        value is not the int 1 or 2.
+
+    Notes
+    -----
+    Host-only; no device work.
+    """
+    if type(value) is not int or value not in (1, 2):
+        raise ValueError("message_rounds must be 1 or 2")
+    return value
+
+
+def check_ppo_method_settings(method: str, config: PPOConfig) -> None:
+    """Refuse PPO settings that the method cannot use.
+
+    Parameters
+    ----------
+    method : str
+        A PPO method name accepted by validate_ppo_method.
+    config : PPOConfig
+        The run's PPO settings.
+
+    Raises
+    ------
+    ValueError
+        method is unknown; a method other than "tarmac" has messages other
+        than "attention" or message_rounds other than 1; "tarmac" has
+        parameter_sharing other than "all" (the paper and recurrent MAPPO's
+        recipe share one network, and no proof covers grouped attention); an IPPO
+        method ("ippo", "ff_ippo") has agent_specific_state True (its critic already
+        reads only the actor's own view and has no physical state to join); "happo" has
+        an agent_model (the model needs one shared actor, and HAPPO trains one per
+        group); or a method other than "mappo" and "ippo" has HyperMARL on. HAPPO's
+        sharing rule stays with TrainConfig, which also picks HAPPO's default sharing.
+
+    Notes
+    -----
+    Host-only; the owner of this rule for live settings. TrainConfig,
+    initialize_ppo, update_ppo, make_ppo_system and make_model_ppo_system call it; saved
+    descriptions apply the same rule when they are read and written
+    (training.checkpoints and training._checkpoint_metadata).
+    """
+    method = validate_ppo_method(method)
+    if config.agent_specific_state and uses_local_critic(method):
+        centralized = ", ".join(m for m in _METHODS if not _METHODS[m][1])
+        raise ValueError(
+            f"{method} has a local critic; agent_specific_state needs a "
+            f"centralized critic ({centralized})"
+        )
+    if method == "tarmac":
+        if config.parameter_sharing != "all":
+            raise ValueError(
+                "TarMAC shares one actor network; it needs parameter_sharing 'all'"
+            )
+    elif config.messages != "attention":
+        raise ValueError(
+            f'Only TarMAC has a messages setting; {method} needs "attention"'
+        )
+    elif config.message_rounds != 1:
+        raise ValueError(f"Only TarMAC has message rounds; {method} needs 1")
+    if (
+        config.hypermarl is not None
+        and config.hypermarl.enabled
+        and method not in ("mappo", "ippo")
+    ):
+        raise ValueError('HyperMARL requires recurrent "mappo" or "ippo"')
+    if method == "happo" and config.agent_model is not None:
+        raise ValueError(
+            "HAPPO takes no agent_model: the model needs one shared actor, and HAPPO "
+            "trains one per group"
+        )
+
+
+def tarmac_name(messages: str) -> str:
+    """Return a TarMAC System's default display name for its message choice.
+
+    Parameters
+    ----------
+    messages : str
+        A checked choice from TARMAC_MESSAGES.
+
+    Returns
+    -------
+    str
+        "TarMAC" for "attention", "TarMAC (mean of messages)" for "mean" and
+        "TarMAC (trained without messages)" for "blocked", so a trained control
+        never reads as TarMAC in runs, catalogs or standings.
+
+    Raises
+    ------
+    ValueError
+        messages is not one of the three choices.
+    """
+    return _TARMAC_NAMES[tarmac_messages(messages)]
 
 
 def is_recurrent_method(method: str) -> bool:
@@ -98,6 +282,15 @@ def is_recurrent_method(method: str) -> bool:
     ValueError. No network, arrays or mutable state are created.
     """
     return _METHODS[validate_ppo_method(method)][0]
+
+
+def uses_local_critic(method: str) -> bool:
+    """Return whether a checked PPO critic reads its own actor's permitted view.
+
+    IPPO methods use that local view; MAPPO methods use physical training state.
+    Invalid static method names raise ValueError before any device work.
+    """
+    return _METHODS[validate_ppo_method(method)][1]
 
 
 def _input_scale(value: float) -> float:
@@ -189,13 +382,15 @@ def _positive(value: object, name: str) -> float:
 
 
 def _pqn_normalization(value: object) -> str:
-    """Check one PQN hidden-layer normalization name and return it.
+    """Check one PQN normalization name and return it.
 
-    value must be the string "batch_norm" or "layer_norm"; anything else,
-    including other types, raises ValueError. Host-only, no device work.
+    value must be "batch_norm", "layer_norm" or "all_layer_norm"; anything
+    else, including other types, raises ValueError. Host-only, no device work.
     """
     if not isinstance(value, str) or value not in PQN_NORMALIZATIONS:
-        raise ValueError("normalization must be batch_norm or layer_norm")
+        raise ValueError(
+            "normalization must be batch_norm, layer_norm or all_layer_norm"
+        )
     return value
 
 
@@ -369,6 +564,9 @@ class PPOConfig:
         Share actor weights across everyone, within each class, or not between
         physical slots. Grouped modes have five parameter groups. Actor memory
         remains separate per physical slot; the critic keeps its existing rule.
+        In grouped modes each actor group standardizes its own advantages and
+        averages its own policy and entropy losses; HAPPO standardizes once
+        over every actor.
     value_normalization : bool, default=True
         Train the critic on normalized reward targets using one learner-owned
         moving average. GAE still uses reward units; actor inputs and exports
@@ -390,13 +588,82 @@ class PPOConfig:
         coordinates keep float32 rounding. Use the same setting for
         collection, learning and loaded inference; it is saved with exported
         actors and is part of their inference identity.
+    messages : {"attention", "mean", "blocked"}, default="attention"
+        TarMAC only; every other method refuses a value other than
+        "attention" (TrainConfig checks). "attention" is the paper's method:
+        each actor weights its teammates' last-tick messages by learned
+        attention. "mean" weights every valid teammate's message equally (the
+        paper's no-attention control). "blocked" masks every message, so the
+        same network trains without them. The choice changes no parameter
+        shape; it is saved with TarMAC actors and is part of their inference
+        identity. Saved settings leave it out when it is "attention", so the
+        saved settings of every other PPO run keep their bytes.
+    message_rounds : {1, 2}, default=1
+        TarMAC only; every other method refuses 2 (TrainConfig checks).
+        TarMAC's packaged Hydra method group and recipes use 2. 1 reads one round of
+        attention over teammates' last-tick messages. 2 adds the paper's second round
+        (its equation 4): each actor's last-tick memory h and first-round message c give
+        h' = tanh(W [c, h]), and h' makes the second round's keys, values and queries
+        with the same layers. Both rounds use only last-tick memories and this tick's
+        public sender mask, so a message is still read one tick after it is sent. 2 adds
+        one 160-by-128 weight matrix (20,480 weights) with no bias, so the count is part
+        of the weights' layout: TarMAC actors save it and loads check it against their
+        weights. Saved settings leave it out when it is 1, so earlier runs keep their
+        bytes.
+    agent_specific_state : bool, default=False
+        Centralized-critic methods only (mappo, ff_mappo, happo, tarmac).
+        check_ppo_method_settings refuses True for the IPPO methods, and
+        TrainConfig, initialize_ppo and update_ppo call it. True gives each critic
+        row the physical training state plus that agent's own permitted actor
+        view, the "agent-specific global state" of Yu et al. (NeurIPS 2022):
+        five different value inputs per game instead of one shared view. The
+        critic's first layer gains a separate weight for the actor view, which
+        is added before its activation, so the joined input is never stored.
+        The actor, its inputs and every export are unchanged; the critic stays
+        training-only. False keeps today's critic bit for bit. Saved settings
+        leave it out when it is False, so earlier runs keep their bytes.
+    critic_use_uncontrolled : bool, default=False
+        For runs where frozen partners play some of the learner's team slots
+        (TrainConfig.learner_slots). False trains the critic only on the
+        learner's own slots. True also trains it on the partners' active
+        slots: their rewards, values and bootstrap values enter GAE, the value
+        loss and value normalization, while the actor's loss, entropy and
+        advantage standardization still use the learner's slots only. It
+        changes nothing when the learner plays every active slot. Saved
+        settings leave it out when it is False, so earlier runs keep their
+        bytes.
+    greedy_eval : bool, default=False
+        True makes exported actors choose the most likely legal action
+        instead of sampling, so validation and later evaluation play
+        greedily; training collection always samples. The flag is saved with
+        each exported actor, so a test that loads one acts the same way, and
+        it is part of the actor's inference identity. Saved settings leave it
+        out when it is False, so earlier runs keep their bytes.
+    agent_model : AgentModelConfig or None, default=None
+        Optional plug-in teammate/agent-modeling method (``POAMConfig`` or
+        ``MIXConfig``) trained alongside the PPO host with its own optimizer.
+        None disables agent modeling and is omitted from saved settings.
+    bm_poam : BMPOAMConfig or None, default=None
+        Optional BM-POAM truncated ``TTD(lambda, m)`` returns and optional
+        SM-POAM potential shaping / team-sum Efficiency value loss. SM-POAM
+        terms require ``critic_use_uncontrolled=True``. None disables them and
+        is omitted from saved settings.
+    hypermarl : HyperMARLConfig or None, default=None
+        Optional HyperMARL post-GRU hypernetwork layers conditioned on static
+        physical class capabilities (or learned embeddings). None disables them
+        and is omitted from saved settings.
 
     Raises
     ------
     ValueError
         A count is not a positive Python int, or a numerical setting is nonfinite
         or outside its stated range. Boolean counts and non-real/Boolean input
-        scales are rejected, as is a spawn frame other than "world" or "left".
+        scales are rejected, as is a spawn frame other than "world" or "left",
+        a messages value other than the three choices, message_rounds other
+        than the int 1 or 2, a value_normalization, agent_specific_state,
+        critic_use_uncontrolled or greedy_eval that is not a Python bool, or
+        invalid/incompatible ``agent_model``, ``bm_poam``, or ``hypermarl``
+        settings.
 
     Notes
     -----
@@ -422,14 +689,30 @@ class PPOConfig:
     spawn_frame: str = "left"
     value_normalization: bool = True
     parameter_sharing: str = "all"
+    messages: str = "attention"
+    message_rounds: int = 1
+    agent_specific_state: bool = False
+    critic_use_uncontrolled: bool = False
+    greedy_eval: bool = False
+    agent_model: AgentModelConfig | None = None
+    bm_poam: BMPOAMConfig | None = None
+    hypermarl: HyperMARLConfig | None = None
 
     def __post_init__(self) -> None:
         """Reject invalid static update counts and numerical settings on the host."""
         _input_scale(self.input_scale)
         _spawn_frame(self.spawn_frame)
         _parameter_sharing(self.parameter_sharing)
-        if type(self.value_normalization) is not bool:
-            raise ValueError("value_normalization must be a Python bool")
+        tarmac_messages(self.messages)
+        tarmac_message_rounds(self.message_rounds)
+        for name in (
+            "value_normalization",
+            "agent_specific_state",
+            "critic_use_uncontrolled",
+            "greedy_eval",
+        ):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a Python bool")
         for name in ("rollout_length", "epochs", "minibatches", "groups"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -452,6 +735,47 @@ class PPOConfig:
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative.")
+        if self.agent_model is not None:
+            if type(self.agent_model) not in AGENT_MODELS.values():
+                raise ValueError(
+                    "agent_model must be a supported agent-modeling settings object "
+                    f"(POAMConfig or MIXConfig), got {type(self.agent_model).__name__}"
+                )
+            if isinstance(self.agent_model, POAMConfig):
+                validate_poam_config(self.agent_model)
+            if self.parameter_sharing != "all":
+                raise ValueError(
+                    f'{type(self.agent_model).__name__} needs parameter_sharing "all"'
+                )
+        if self.bm_poam is not None:
+            if not isinstance(cast(object, self.bm_poam), BMPOAMConfig):
+                raise ValueError("bm_poam must be a BMPOAMConfig or None")
+            validate_bm_poam_config(self.bm_poam)
+            if self.bm_poam.uses_sm_poam and not self.critic_use_uncontrolled:
+                raise ValueError(
+                    "SM-POAM requires critic_use_uncontrolled=True so the team-sum "
+                    "Efficiency critic evaluates all active teammates"
+                )
+            if (
+                self.bm_poam.truncated_td_lambda
+                and self.bm_poam.boundary_mode == "zero"
+            ):
+                raise ValueError(
+                    "PPO updates pass per-step validity masks and require "
+                    "bm_poam.boundary_mode='bootstrap_last' when "
+                    "truncated_td_lambda=True"
+                )
+        if self.hypermarl is not None:
+            if not isinstance(cast(object, self.hypermarl), HyperMARLConfig):
+                raise ValueError("hypermarl must be a HyperMARLConfig or None")
+            validate_hypermarl_config(self.hypermarl)
+            if self.hypermarl.enabled and self.parameter_sharing != "all":
+                raise ValueError('hypermarl needs parameter_sharing "all"')
+            if self.hypermarl.enabled and isinstance(self.agent_model, MIXConfig):
+                raise ValueError(
+                    "hypermarl cannot be combined with MIXConfig "
+                    "(HyperMARL bypasses post_torso and MixGate)"
+                )
 
 
 @dataclass(frozen=True)
@@ -486,8 +810,9 @@ class QMIXConfig:
     hard_update : bool, default=True
         Python bool choosing the target-network rule. True copies the online
         networks when the optimizer count before a step is a multiple of
-        update_period (counts 0, 200, 400 and so on). False blends the online
-        networks into the targets with weight tau after every step.
+        update_period (counts 0, 200, 400 and so on), for every actor group. False
+        blends the online networks into the targets with weight tau after every
+        step; with grouped parameter_sharing, only for the groups in that batch.
     update_period : int, default=200
         Optimizer steps between hard target copies. Kept and checked even when
         hard_update is False.
@@ -658,6 +983,9 @@ class PQNConfig:
         Share actor weights across everyone, within each class, or not between
         physical slots. Grouped modes have five parameter groups. Memory stays
         separate per physical actor. Class changes at resets select new weights.
+        In grouped modes each PQN-IQL group averages the loss over its own
+        samples, so its step does not depend on how many samples the others
+        have. PQN-VDN averages one shared team error over all games.
     reward_scale : float, default=1.0
         Positive finite multiplier the learner applies to every team reward
         (task, custom and shaping parts together) before its lambda-return
@@ -668,16 +996,17 @@ class PQNConfig:
         units. A constant positive scale does not change which actions are
         best. The default 1.0 leaves the update unchanged, and a saved run
         without this field used 1.0.
-    normalization : {"batch_norm", "layer_norm"}, default="batch_norm"
-        Normalization after each of the two hidden Dense layers, like the
-        donor's ``NORM_TYPE``. "batch_norm" is the donor's SMAX choice and
-        keeps running statistics for those layers. "layer_norm" normalizes
-        each actor's row on its own (no running statistics), which the PQN
-        paper reports as the more stable choice. The input BatchNorm stays in
-        both cases, as with the donor's ``NORM_INPUT``. The choice changes the
-        saved weight layout, so an actor is always rebuilt with the
-        normalization it was trained with. A saved run or actor without this
-        field used "batch_norm".
+    normalization : {"batch_norm", "layer_norm", "all_layer_norm"}, default="batch_norm"
+        Normalization applied to the input and the two hidden Dense layers.
+        "batch_norm" keeps BatchNorm on the input and both hidden layers with
+        running statistics; "layer_norm" keeps input BatchNorm and uses
+        per-actor LayerNorm on both hidden layers; "all_layer_norm" uses
+        per-actor LayerNorm on the input and both hidden layers with no
+        running statistics and zero cross-agent forward coupling during both
+        training and action selection. The choice changes the saved weight
+        layout, so an actor is always rebuilt with the normalization it was
+        trained with. A saved run or actor without this field used
+        "batch_norm".
 
     Raises
     ------
@@ -746,10 +1075,25 @@ class PQNConfig:
 
 
 _LATER_SETTING_DEFAULTS: dict[type, dict[str, object]] = {
+    PPOConfig: {
+        "messages": "attention",
+        "message_rounds": 1,
+        "agent_specific_state": False,
+        "critic_use_uncontrolled": False,
+        "greedy_eval": False,
+        "agent_model": None,
+        "bm_poam": None,
+        "hypermarl": None,
+    },
     QMIXConfig: {"reward_scale": 1.0},
     PQNConfig: {"reward_scale": 1.0, "normalization": "batch_norm"},
 }
 """Settings added after runs were first saved, with the value those runs used."""
+
+
+def _plain_json_dict(record: object) -> dict[str, object]:
+    """Serialize a dataclass instance into a JSON-roundtripped dict."""
+    return cast(dict[str, object], json.loads(json.dumps(asdict(cast(Any, record)))))
 
 
 def saved_settings(settings: PPOConfig | QMIXConfig | PQNConfig) -> dict[str, object]:
@@ -764,25 +1108,68 @@ def saved_settings(settings: PPOConfig | QMIXConfig | PQNConfig) -> dict[str, ob
     -------
     dict[str, object]
         A new JSON-ready dictionary of every field in field order (after a
-        JSON round trip). Settings added after runs were first saved
-        (QMIX and PQN ``reward_scale``; PQN ``normalization``) are left out
-        while they hold the value older runs used (1.0 and "batch_norm"). So
-        a run that does not use them saves the same bytes as before they
-        existed, and an older saved block compares equal to the record it
-        reads back as.
+        JSON round trip). Settings added after runs were first saved (PPO
+        ``messages``, ``message_rounds``, ``agent_specific_state``,
+        ``critic_use_uncontrolled``, ``greedy_eval``, ``agent_model``,
+        ``bm_poam``, and ``hypermarl``; QMIX and PQN
+        ``reward_scale``; PQN ``normalization``) are left out while they hold
+        the value older runs used (and inside ``hypermarl``, ``capability_scale``
+        is left out when ``1.0``). So a run that does not use them saves the
+        same bytes as before they existed, and an older saved block compares
+        equal to the record it reads back as.
 
     Notes
     -----
     Host-only; settings is not changed. ``training.config.config_to_dict``
-    uses this rule. Reading a saved block back through the settings class
-    fills a missing field with its default, which is the same value; the
-    checkpoint settings checks fill it with ``with_later_settings``.
+    uses this rule. Reading a saved block back through ``read_ppo_settings``
+    or the settings class fills a missing field with its default, which is the
+    same value; the checkpoint settings checks fill it with
+    ``with_later_settings``.
     """
-    data = cast(dict[str, object], json.loads(json.dumps(asdict(settings))))
+    data = _plain_json_dict(settings)
+    if isinstance(settings, PPOConfig) and settings.agent_model is not None:
+        data["agent_model"] = saved_agent_model(
+            settings.agent_model, serialize_settings=_plain_json_dict
+        )
+    if isinstance(settings, PPOConfig) and settings.hypermarl is not None:
+        data["hypermarl"] = saved_hypermarl(settings.hypermarl)
     for name, value in _LATER_SETTING_DEFAULTS.get(type(settings), {}).items():
         if data[name] == value:
             del data[name]
     return data
+
+
+def read_ppo_settings(block: Mapping[str, object]) -> PPOConfig:
+    """Deserialize a saved JSON ``ppo`` settings block into a ``PPOConfig``.
+
+    Parameters
+    ----------
+    block : Mapping[str, object]
+        Saved JSON mapping representing a ``PPOConfig``, possibly omitting
+        later-added default fields or holding nested dicts for ``agent_model``,
+        ``bm_poam``, and ``hypermarl``.
+
+    Returns
+    -------
+    PPOConfig
+        Validated ``PPOConfig`` instance.
+
+    Raises
+    ------
+    ValueError
+        Any field or nested settings block is invalid.
+    """
+    raw = dict(block)
+    if "agent_model" in raw:
+        raw["agent_model"] = read_agent_model(raw["agent_model"])
+    if "bm_poam" in raw:
+        raw["bm_poam"] = read_bm_poam_config(raw["bm_poam"])
+    if "hypermarl" in raw:
+        raw["hypermarl"] = read_hypermarl_config(raw["hypermarl"])
+    try:
+        return PPOConfig(**cast(dict[str, Any], raw))
+    except TypeError as exc:
+        raise ValueError(f"Invalid PPO settings: {exc}") from exc
 
 
 def with_later_settings(
@@ -801,18 +1188,30 @@ def with_later_settings(
     -------
     dict[str, object]
         A new dictionary: the block with each setting added after runs were
-        first saved (QMIX and PQN ``reward_scale``; PQN ``normalization``) set
-        to the value older runs used, when the block omits it. A block that
-        states a value keeps it. So a block written before the setting
-        existed, one written by ``saved_settings`` and one stating the old
-        default explicitly all compare equal to the full JSON form of the same
+        first saved (PPO ``messages``, ``message_rounds``,
+        ``agent_specific_state``, ``critic_use_uncontrolled``,
+        ``greedy_eval``, ``agent_model``, ``bm_poam``, and ``hypermarl``;
+        QMIX and PQN ``reward_scale``; PQN
+        ``normalization``) set to the value older runs used, when the block
+        omits it (and inside ``hypermarl``, a missing ``capability_scale`` is
+        filled in as ``1.0``). A block that states a value keeps it. So a block written
+        before the setting existed, one written by ``saved_settings`` and one stating
+        the old default explicitly all compare equal to the full JSON form of the same
         settings record.
 
     Notes
     -----
     Host-only; block is not changed and nothing is validated here.
     """
-    return {**_LATER_SETTING_DEFAULTS.get(record, {}), **block}
+    merged = {**_LATER_SETTING_DEFAULTS.get(record, {}), **block}
+    if record is PPOConfig and isinstance(merged.get("hypermarl"), Mapping):
+        merged["hypermarl"] = {
+            **cast(Mapping[str, object], merged["hypermarl"]),
+            "capability_scale": cast(Mapping[str, object], merged["hypermarl"]).get(
+                "capability_scale", 1.0
+            ),
+        }
+    return merged
 
 
 DEFAULT_PPO_CONFIG = PPOConfig()
@@ -826,8 +1225,39 @@ DEFAULT_PQN_CONFIG = PQNConfig()
 # Host-readable format versions shared by model code and saved descriptions.
 ACTION_SCHEMA_VERSION = 1
 
+# The actor input schema every new run records, in every mode, and the default
+# of every System factory. A schema number names an input layout, and every
+# mode shares schema 2's 5,165 features, so every mode records 2; a run's mode
+# is in its own task record. Schema 1 is the layout from before the Red Zone.
 ACTOR_INPUT_SCHEMA_VERSION = 2
+# The training-state schema of the default mode, Team Deathmatch, and the
+# default of the encoder and the learner initializers. Other modes' runs record
+# 3 (training_state_schema), which adds their objective state.
 TRAINING_STATE_SCHEMA_VERSION = 2
+
+
+def training_state_schema(task: str) -> int:
+    """Return the training-state schema that a new run of one mode records.
+
+    Parameters
+    ----------
+    task : str
+        The run's mode name, as ``TrainConfig.task`` accepts it, such as "tdm".
+
+    Returns
+    -------
+    int
+        TRAINING_STATE_SCHEMA_VERSION (2) for "tdm", so Team Deathmatch networks
+        and saved records stay as they were; 3 for every other mode, which adds
+        the objective state. The run's critic or mixer reads
+        baselines.inputs.TRAINING_STATE_FEATURE_SIZES of this schema.
+
+    Notes
+    -----
+    Host-only and static. It checks nothing, so the caller validates the name.
+    """
+    return TRAINING_STATE_SCHEMA_VERSION if task == "tdm" else 3
+
 
 QMIX_TIE_RULE = "first_legal_maximum"
 """Greedy rule: the lowest legal action index among equal best scores wins."""

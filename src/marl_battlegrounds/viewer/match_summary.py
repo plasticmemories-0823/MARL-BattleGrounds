@@ -27,6 +27,9 @@ Agent POV note: every field here is global researcher data, attached to Agent
 POV frames only for docked researcher panels. Nothing drawn on or over the
 arena in Agent POV may read it. The scorebug beside the arena reads only its
 public match facts (scores, threshold, tick), which are the same in every view.
+The one more public rule fact is Capture the Flag's ``flag_return_steps``: the
+arena reads it only through its one-field adapter reader, as it reads the
+episode limit.
 
 Honors (the game-over Verdict card's leaders and Match Summary rows) are the
 one exception built here for the arena: ``match_transition_totals_v1`` turns
@@ -70,22 +73,29 @@ from marl_battlegrounds.evaluation.models import (
     AssignedPolicySlot,
     AssignedPolicySlotV1,
     AssignedPolicySlotV2,
+    CaptureTheFlagCompletedEventV1,
     ContentAddressedIdentityV1,
     EvaluationEpisodeContext,
     EvaluationEpisodeContextV2,
     EvaluationFrame,
+    FlagCapturedEventV1,
     LethalDamageContributionEventV1,
     RecipientHealthResolutionEventV1,
+    ResolvedEnvConfigCaptureTheFlagV3,
     SourceDamageOutputEventV1,
     SourceHealingOutputEventV1,
     TeamDeathmatchCompletedEventV1,
     TeamDeathmatchScoreChangedEventV1,
+    recorded_score_threshold,
+    recorded_team_scores,
     red_zone_team_on_right,
 )
 from marl_battlegrounds.rendering.scene import (
     AbilityActivatedEventV2,
     AgentDiedEventV2,
     AgentRespawnedEventV2,
+    CaptureTheFlagCompletedEventV2,
+    FlagCapturedEventV2,
     LethalDamageContributionEventV2,
     RecipientHealthResolutionEventV2,
     SourceDamageOutputEventV2,
@@ -207,8 +217,14 @@ class MatchSummaryV1(_MatchModel):
 
     Attributes
     ----------
+    task_mode : Literal[0, 1, 3]
+        The recorded task: 0 combat diagnostics (no score, no result), 1 Team
+        Deathmatch, 3 Capture the Flag. Both scored modes need a positive
+        ``score_threshold`` (TDM's points or CTF's captures to win, the
+        scorebug's "First To") and a result scope.
     scores : tuple of (int, int)
-        Team A and Team B scores after this tick.
+        Team A and Team B scores after this tick: points in Team Deathmatch,
+        captures in Capture the Flag.
     previous_scores : tuple of (int, int) or None
         Team A and Team B scores before this tick (at the transition start).
         Equal to ``scores`` on frame zero and on a tick where nobody scored.
@@ -240,13 +256,21 @@ class MatchSummaryV1(_MatchModel):
         2 October 2026); clients then fall back to the team names. The Replay
         Viewer builds its controller lists from it. Who controls a champion is
         fixed before the game, so it reveals nothing in Agent POV.
+    flag_return_steps : int or None
+        Capture the Flag only: the ticks a dropped flag waits before it goes
+        home by itself (the recorded
+        ``capture_the_flag_dropped_flag_auto_return_steps``, 30 by default).
+        It is a public rule setting fixed before the game, the same in every
+        view, like ``score_threshold``, so the arena may size a dropped flag's
+        countdown with it in Agent POV too. None in every other
+        mode, and required in Capture the Flag.
     """
 
     schema_version: Literal[1]
     episode_id: _Name
     source_frame_index: _Count
     simulator_step_count: _Count
-    task_mode: Literal[0, 1]
+    task_mode: Literal[0, 1, 3]
     score_threshold: _Count
     scores: tuple[_Count, _Count]
     outcome: MatchOutcome
@@ -273,6 +297,9 @@ class MatchSummaryV1(_MatchModel):
     slot_controller_names: (
         Annotated[tuple[_Name | None, ...], Field(min_length=10, max_length=10)] | None
     ) = Field(default_factory=lambda: None)
+    flag_return_steps: Annotated[int, Field(gt=0)] | None = Field(
+        default_factory=lambda: None
+    )
 
     @model_validator(mode="after")
     def _validate_task(self) -> Self:
@@ -303,6 +330,10 @@ class MatchSummaryV1(_MatchModel):
             raise ValueError("match display sides must be opposite or both unavailable")
         if len({death.public_agent_id for death in self.deaths}) != len(self.deaths):
             raise ValueError("match deaths must contain each incoming recipient once")
+        if (self.flag_return_steps is None) != (self.task_mode != 3):
+            raise ValueError(
+                "only Capture the Flag records the flag return ticks, and it must"
+            )
         if self.task_mode == 0:
             if (
                 self.score_threshold != 0
@@ -315,7 +346,9 @@ class MatchSummaryV1(_MatchModel):
             if self.outcome != "not_applicable":
                 raise ValueError("combat diagnostics have no TDM result")
         elif self.score_threshold == 0 or self.outcome == "not_applicable":
-            raise ValueError("TDM requires its configured threshold and result scope")
+            raise ValueError(
+                "a scored mode requires its configured threshold and result scope"
+            )
         return self
 
 
@@ -463,8 +496,12 @@ def _death_contributors(
     # Explicit CPU placement avoids touching the researcher's training GPU.
     import jax
 
-    cpu = cast(Any, jax.devices("cpu")[0])
-    credit = _combat_credit()(*jax.device_put(inputs, cpu))
+    try:
+        device = cast(Any, jax.devices("cpu")[0])
+    except RuntimeError:
+        # JAX_PLATFORMS=cuda can disable the CPU backend entirely.
+        device = cast(Any, jax.devices()[0])
+    credit = _combat_credit()(*jax.device_put(inputs, device))
     contributions = cast("NDArray[np.bool_]", np.asarray(credit.kill_contributions))
     result: dict[int, tuple[MatchAgentV1, ...]] = {}
     for recipient in sorted(dead_slots):
@@ -620,9 +657,14 @@ def build_match_summary_v1(
         Team A then Team B, current, previous and 10-ticks-ago scores,
         outcome, incoming deaths with home-fall flags, returning agents, and
         available map/seed/episode metadata. Missing attribution is None, not
-        a claimed zero. ``episode_limit`` is the game's last tick in Team Deathmatch
-        (``maximum_episode_steps``, also for a game that starts mid-way) and
-        the expected number of transitions in combat diagnostics. Team names
+        a claimed zero. ``episode_limit`` is the game's last tick in a scored
+        mode, Team Deathmatch or Capture the Flag (``maximum_episode_steps``,
+        also for a game that starts mid-way), and the expected number of
+        transitions in combat diagnostics. In Capture the Flag the scores are
+        captures, the threshold is the captures to win, and the outcome comes
+        from the ``capture_the_flag_completed`` event, and
+        ``flag_return_steps`` is the recorded return ticks (None in every
+        other mode). Team names
         and ``slot_controller_names`` are the recorded controller names,
         exactly as recorded; records without per-slot names give
         ``slot_controller_names`` None and keep their team names or older
@@ -656,17 +698,24 @@ def build_match_summary_v1(
     if (
         frame.frame_index == 0
         and scores_ten_ticks_ago is not None
-        and tuple(scores_ten_ticks_ago) != tuple(frame.snapshot.team_deathmatch_scores)
+        and tuple(scores_ten_ticks_ago) != recorded_team_scores(frame.snapshot)
     ):
         raise ValueError("on frame zero the scores ten ticks ago are the scores")
     incoming_transition_id = f"{frame.episode_id}:transition:{frame.frame_index - 1}"
     task_mode = context.resolved_env_config.task_mode
-    outcome: MatchOutcome = "in_progress" if task_mode == 1 else "not_applicable"
+    scored = task_mode in (1, 3)
+    outcome: MatchOutcome = "in_progress" if scored else "not_applicable"
     completed = tuple(
         event
         for event in incoming_events
         if isinstance(
-            event, (TeamDeathmatchCompletedEventV1, TeamDeathmatchCompletedEventV2)
+            event,
+            (
+                TeamDeathmatchCompletedEventV1,
+                TeamDeathmatchCompletedEventV2,
+                CaptureTheFlagCompletedEventV1,
+                CaptureTheFlagCompletedEventV2,
+            ),
         )
     )
     if len(completed) > 1:
@@ -732,25 +781,28 @@ def build_match_summary_v1(
                 "match return must belong to the frame's incoming transition"
             )
         returned_slots.add(event.agent_global_slot)
-    scores = cast("tuple[int, int]", frame.snapshot.team_deathmatch_scores)
+    scores = recorded_team_scores(frame.snapshot)
     if transition_start_frame is not None:
-        previous_scores = cast(
-            "tuple[int, int]", transition_start_frame.snapshot.team_deathmatch_scores
-        )
+        previous_scores = recorded_team_scores(transition_start_frame.snapshot)
     else:
         previous = list(scores)
         for event in incoming_events:
-            if not isinstance(
+            if isinstance(
                 event,
                 (TeamDeathmatchScoreChangedEventV1, TeamDeathmatchScoreChangedEventV2),
             ):
+                team_index = event.team_index
+            elif isinstance(event, (FlagCapturedEventV1, FlagCapturedEventV2)):
+                # A capture scores for the carrier's team: the flag's enemy.
+                team_index = 1 - event.flag_team_index
+            else:
                 continue
             if (
                 event.transition_id != incoming_transition_id
-                or event.successor_score != scores[event.team_index]
+                or event.successor_score != scores[team_index]
             ):
                 raise ValueError("match score change must join the frame's score")
-            previous[event.team_index] = event.previous_score
+            previous[team_index] = event.previous_score
         previous_scores = (previous[0], previous[1])
     display_sides = _team_display_sides(
         context.resolved_env_config.map_width,
@@ -809,7 +861,7 @@ def build_match_summary_v1(
         source_frame_index=frame.frame_index,
         simulator_step_count=frame.simulator_step_count,
         task_mode=task_mode,
-        score_threshold=context.resolved_env_config.team_deathmatch_score_threshold,
+        score_threshold=recorded_score_threshold(context.resolved_env_config),
         scores=scores,
         previous_scores=previous_scores,
         scores_ten_ticks_ago=(
@@ -827,18 +879,27 @@ def build_match_summary_v1(
         ),
         map=recorded_map(context),
         observation_mode=context.execution_information_mode,
-        # The tick at which the game ends: in Team Deathmatch the configured
-        # last tick (validation proves initial tick + expected_horizon equals
-        # it, so a game started mid-way, such as at tick 91, still reads "of
-        # 300"); otherwise the expected number of transitions.
+        # The tick at which the game ends: in a scored mode (Team Deathmatch or
+        # Capture the Flag) the configured last tick (validation proves initial
+        # tick + expected_horizon equals it, so a game started mid-way, such as
+        # at tick 91, still reads "of 300"); otherwise the expected number of
+        # transitions.
         episode_limit=(
             context.resolved_env_config.maximum_episode_steps
-            if task_mode == 1
+            if scored
             else context.expected_horizon
         ),
         root_seed=context.seed_protocol.root_seed,
         episode_seed=context.seed_protocol.episode_seed,
         slot_controller_names=slot_names,
+        # Capture the Flag's public return ticks (None in every other mode).
+        flag_return_steps=(
+            context.resolved_env_config.capture_the_flag_dropped_flag_auto_return_steps
+            if isinstance(
+                context.resolved_env_config, ResolvedEnvConfigCaptureTheFlagV3
+            )
+            else None
+        ),
     )
 
 

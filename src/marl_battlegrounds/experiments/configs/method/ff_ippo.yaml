@@ -19,3 +19,8 @@ ppo:
   spawn_frame: left
   value_normalization: true
   parameter_sharing: all
+  critic_use_uncontrolled: false
+  greedy_eval: false
+  agent_model: null
+  bm_poam: null
+  hypermarl: null

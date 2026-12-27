@@ -9,12 +9,14 @@
 # Apptainer. It uploads, attaches and pushes nothing.
 # Publishing a GitHub Release runs the publishing jobs: build the wheel and
 # sdist, check them, write one constraints file per GPU choice from uv.lock,
-# install the wheel on Linux and macOS (the publish guard), upload to PyPI by
+# install the wheel on Linux (the publish guard), upload to PyPI by
 # Trusted Publishing, attach the files to the Release, and build, check and
-# push the two Docker images to GHCR: ghcr.io/arm-2-lab/marl-battlegrounds:
+# push the two Docker images to GHCR: ghcr.io/ulixes-8/marl-battlegrounds:
 # <version> (CPU, amd64 and arm64) and :<version>-cuda12 (NVIDIA, amd64). Their
 # builds download the six Season 0 models, so the Hugging Face repositories
-# must be public first.
+# must be public first. GitHub makes a new image private: after the first push
+# under a new owner, set the marl-battlegrounds package to Public by hand, then
+# pull it on a computer that is not logged in.
 # The tag must equal "v" plus the version in pyproject.toml.
 name: Release
 
@@ -36,7 +38,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.16"
 
@@ -94,7 +96,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.16"
 
@@ -120,16 +122,17 @@ jobs:
           path: constraints/
           if-no-files-found: error
 
-  # A release runs only the publish guard (Python 3.14 on Linux and macOS); the
-  # dry run on the same commit already ran every cell. On a Mac, the dry run's
-  # pip checks run in the mac-install job instead (macOS minutes cost 10x).
+  # A release runs only the publish guard (Python 3.14 on Linux), because the
+  # dry run on the same commit already ran every cell, and a Mac machine can take
+  # an hour to come or never come. On a Mac, the dry run's pip checks run in the
+  # mac-install job instead (macOS minutes cost 10x).
   smoke-test:
     name: pip install (${{ matrix.os }}, Python ${{ matrix.python }})
     needs: [build, constraints]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'release' && '{"include":[{"os":"ubuntu-latest","python":"3.14"},{"os":"macos-latest","python":"3.14"}]}' || '{"os":["ubuntu-latest","ubuntu-24.04-arm"],"python":["3.12","3.13","3.14"]}') }}
+      matrix: ${{ fromJSON(github.event_name == 'release' && '{"include":[{"os":"ubuntu-latest","python":"3.14"}]}' || '{"os":["ubuntu-latest","ubuntu-24.04-arm"],"python":["3.12","3.13","3.14"]}') }}
 
     steps:
       - name: Check out repository
@@ -138,7 +141,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.16"
 
@@ -297,7 +300,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/arm-2-lab/marl-battlegrounds
+      IMAGE: ghcr.io/ulixes-8/marl-battlegrounds
 
     steps:
       - name: Check out repository
@@ -343,7 +346,7 @@ jobs:
         run: |
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker buildx build -f docker/Dockerfile --platform linux/amd64,linux/arm64 --push \
-            --label org.opencontainers.image.source=https://github.com/arm-2-lab/MARL-BattleGrounds \
+            --label org.opencontainers.image.source=https://github.com/Ulixes-8/MARL-BattleGrounds \
             --label "org.opencontainers.image.description=MARL-BattleGrounds ${VERSION}, CPU" \
             --label org.opencontainers.image.licenses=Apache-2.0 \
             -t "${IMAGE}:${VERSION}" .
@@ -373,7 +376,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/arm-2-lab/marl-battlegrounds
+      IMAGE: ghcr.io/ulixes-8/marl-battlegrounds
 
     steps:
       - name: Check out repository
@@ -396,7 +399,7 @@ jobs:
       - name: Build and check it as a user runs it, on the CPU
         run: |
           docker build -f docker/Dockerfile --build-arg BUILD=cuda12 \
-            --label org.opencontainers.image.source=https://github.com/arm-2-lab/MARL-BattleGrounds \
+            --label org.opencontainers.image.source=https://github.com/Ulixes-8/MARL-BattleGrounds \
             --label "org.opencontainers.image.description=MARL-BattleGrounds ${VERSION}, NVIDIA CUDA 12" \
             --label org.opencontainers.image.licenses=Apache-2.0 \
             -t "${IMAGE}:${VERSION}" .

@@ -268,9 +268,9 @@ covers the rules, the map's obstacles, who the agent is ("You are ally_0, the
 Mage."), every visible unit under its roster name and the legal menu
 ([llm_prompt.json](results/llm_prompt.json)): Team A's Mage may stay or move in
 eight directions, and may skip combat, use its Ultimate or hit enemy 2 with its
-Basic ability. On a GPU the unit positions can differ in their last digits,
-because floating-point arithmetic rounds differently there; the committed
-example is the CPU's output.
+Basic ability. On a GPU, or with the newer JAX of version 1.1.0, the unit
+positions can differ in their last digits, because floating-point arithmetic
+rounds differently there; the committed example is version 1.0.4's output on the CPU.
 
 ## Zero-Shot Coordination With Recurrent IPPO
 
@@ -357,8 +357,8 @@ method's mean change in point margin per game over its five classes.
    MAPPO for the largest cost (−4.11 and −4.08 points per game).
 4. **Where a stranger stands follows its cost.** Within each class, the farther
    a stranger stands from its teammates, the more points the team loses (mean
-   rank correlation −0.84; exact p = 0.00002 from shuffling strangers within
-   every class), and the worst fits also deal less damage (+0.82), receive less
+   rank correlation −0.84; exact p = 0.042 from shuffling whole methods, the
+   same shuffle in every class), and the worst fits also deal less damage (+0.82), receive less
    useful healing (+0.78), help fewer kills (+0.76) and take less damage
    (+0.76). The link is closest for the classes whose aura or heals reach only
    nearby teammates (Mage and Priest −1.0, Warrior −0.9) and loosest for the
@@ -389,7 +389,8 @@ kept with its interval, the Priest's useful healing per point of damage taken,
 the home spacing and the distance beyond it),
 `results/zero_shot_coordination_classes.csv` (finding 2),
 `results/zero_shot_coordination_newcomers.csv` (findings 3 and 5),
-`results/zero_shot_coordination_fit_drivers.csv` (finding 4),
+`results/zero_shot_coordination_fit_drivers.csv` (finding 4; its `p_value`
+shuffles each class on its own),
 `results/zero_shot_coordination_by_opponent.csv` (each method's change against
 each opponent) and `results/zero_shot_coordination_map_ends.csv` (every team's
 margin, results and each class's distance to its teammates against each

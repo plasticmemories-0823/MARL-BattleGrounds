@@ -5,6 +5,10 @@ owns synchronous Orbax payloads, file integrity, publication and checked numeric
 restore. Restore reads everything before the optional recording recovery helper
 can rewind evaluation files. Actor exports need neither training content nor a learner.
 All methods share the file layout; the saved model schema names the method.
+Frozen JAX opponent-pool and partner-pool member parameters are omitted from
+``state/`` (marked ``omitted_pool_members=True``) and rebound from the verified
+collection on restore, while earlier checkpoints without that flag restore all
+pool leaves directly from ``state/``.
 A QMIX learner checkpoint's actor payload holds only the Q-network parameters;
 its epsilon, targets, mixer, optimizer and replay are in the state payload.
 A PQN-VDN actor payload is Flax's ``{"params", "batch_stats"}`` dictionary,
@@ -17,6 +21,8 @@ Artifacts saved before Red Zone use actor input schema 1 (5,164 features).
 load_system still loads them, through the schema-1 System hooks, so they play
 exactly as before and keep their identities. They cannot be exported again,
 and their learner checkpoints cannot resume training in this version.
+Learners saved before the Capture the Flag and King of the Hills fields
+existed (all Team Deathmatch) restore with those fields at their neutral values.
 
 load_initial_actor also starts a new run from a portable model file or a
 released model: the file's weights rebuild the same System load_system gives
@@ -31,8 +37,8 @@ import json
 import math
 import os
 import shutil
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from functools import lru_cache, partial
 from hashlib import sha256
@@ -46,6 +52,19 @@ import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp  # pyright: ignore[reportMissingTypeStubs]
 
+from marl_battlegrounds._task_settings import TaskName
+from marl_battlegrounds.baselines.agent_models.config import (
+    AgentModelConfig,
+    HyperMARLConfig,
+    saved_agent_model,
+    saved_hypermarl,
+)
+from marl_battlegrounds.baselines.agent_models.hosts import (
+    join_variables,
+    joined_sizes,
+    make_model_ppo_system,
+    model_spec,
+)
 from marl_battlegrounds.baselines.config import (
     DEFAULT_PPO_CONFIG,
     DEFAULT_PQN_CONFIG,
@@ -54,6 +73,8 @@ from marl_battlegrounds.baselines.config import (
     PQNConfig,
     QMIXConfig,
     _pqn_normalization,  # pyright: ignore[reportPrivateUsage]
+    tarmac_message_rounds,
+    tarmac_messages,
     with_later_settings,
 )
 from marl_battlegrounds.baselines.inputs import (
@@ -62,11 +83,14 @@ from marl_battlegrounds.baselines.inputs import (
     ACTOR_INPUT_SCHEMA_VERSION,
 )
 from marl_battlegrounds.baselines.methods import (
+    Q_METHODS,
     is_ppo_method,
+    is_pqn_method,
     validate_training_method,
 )
 from marl_battlegrounds.baselines.ppo import (
     _parameter_sharing,  # pyright: ignore[reportPrivateUsage]
+    _tarmac_rounds,  # pyright: ignore[reportPrivateUsage]
     initialize_ppo,
     make_ppo_system,
     validate_ppo_method,
@@ -82,6 +106,7 @@ from marl_battlegrounds.baselines.qmix import (
     make_qmix_system,
     qmix_actor_template,
 )
+from marl_battlegrounds.core.config import neutral_objective_fields
 from marl_battlegrounds.evaluation.recording_identity import tree_digest
 from marl_battlegrounds.training._checkpoint_metadata import (
     _ACTOR_DESCRIPTION as _ACTOR_DESCRIPTION,
@@ -108,7 +133,22 @@ from marl_battlegrounds.training._checkpoint_metadata import (
 )
 from marl_battlegrounds.training._checkpoint_metadata import _SCHEMAS as _SCHEMAS
 from marl_battlegrounds.training._checkpoint_metadata import (
+    _actor_agent_model as _actor_agent_model,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _actor_greedy as _actor_greedy,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _actor_hypermarl as _actor_hypermarl,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
     _actor_input_scale as _actor_input_scale,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _actor_message_rounds as _actor_message_rounds,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _actor_messages as _actor_messages,
 )
 from marl_battlegrounds.training._checkpoint_metadata import (
     _actor_normalization as _actor_normalization,
@@ -129,13 +169,31 @@ from marl_battlegrounds.training._checkpoint_metadata import (
     _check_context as _check_context,
 )
 from marl_battlegrounds.training._checkpoint_metadata import (
+    _config_agent_model as _config_agent_model,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _config_agent_specific_state as _config_agent_specific_state,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _config_hypermarl as _config_hypermarl,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
     _config_input_scale as _config_input_scale,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _config_message_rounds as _config_message_rounds,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _config_messages as _config_messages,
 )
 from marl_battlegrounds.training._checkpoint_metadata import (
     _config_method as _config_method,
 )
 from marl_battlegrounds.training._checkpoint_metadata import (
     _config_spawn_frame as _config_spawn_frame,
+)
+from marl_battlegrounds.training._checkpoint_metadata import (
+    _current_schemas as _current_schemas,
 )
 from marl_battlegrounds.training._checkpoint_metadata import _digest as _digest
 from marl_battlegrounds.training._checkpoint_metadata import _directory as _directory
@@ -176,7 +234,11 @@ from marl_battlegrounds.training._checkpoint_metadata import (
 from marl_battlegrounds.training._checkpoint_metadata import (
     saved_training_config as saved_training_config,
 )
-from marl_battlegrounds.training._compilation import execution_identity
+from marl_battlegrounds.training._compilation import (
+    continuation_compiler_change,
+    execution_identity,
+)
+from marl_battlegrounds.training.config import saved_learner_slots
 
 if TYPE_CHECKING:
     from marl_battlegrounds.evaluation.policy_execution import System
@@ -199,8 +261,9 @@ class RestoredCheckpoint:
     """Hold a fully checked learner before any recording or log rewind.
 
     state is the complete restored numerical learner: a PPO LearnerState for
-    the four PPO methods, a QMIXLearnerState for ``method="qmix"`` or a
-    PQNLearnerState for ``method="pqn_vdn"``, as the saved model schema says.
+    the six PPO methods, a QMIXLearnerState for ``method="qmix"`` or a
+    PQNLearnerState for ``method="pqn_vdn"`` or ``"pqn_iql"``, as the saved
+    model schema says.
     It is typed ``Any`` so existing PPO code keeps reading its fields without
     casts; check the method (or use isinstance) when a caller handles more
     than one. details is checked JSON metadata; path is the
@@ -540,6 +603,181 @@ def _layout(tree: Tree) -> list[dict[str, object]]:
     return rows
 
 
+def _row_field(row: Mapping[str, object]) -> str:
+    """Return the last field name in a layout row's path; "" when it ends in a key."""
+    return cast(list[dict[str, str]], row["path"])[-1].get("field", "")
+
+
+def _saved_row_numbers(
+    saved: list[dict[str, object]], current: list[dict[str, object]]
+) -> list[int | None]:
+    """Match each current learner row to its row number in a saved checkpoint.
+
+    A Team Deathmatch learner saved before ``EnvConfig`` and ``EnvState``
+    gained the Capture the Flag and King of the Hills fields has every current
+    row except those fields' leaves. Restore fills them with the values from
+    ``neutral_objective_fields``, which are Team Deathmatch's own: only Team
+    Deathmatch learners existed then, and restore has already required the
+    saved and current configs to be equal.
+
+    Parameters
+    ----------
+    saved : list of dict
+        The checkpoint's recorded ``layout`` (rows from ``_layout``).
+    current : list of dict
+        ``_layout`` of the fresh template built by this code.
+
+    Returns
+    -------
+    list of int or None
+        One entry per row of ``current``: the saved row number that holds the
+        array, or None for an objective field the checkpoint predates. Equal
+        layouts give ``0, 1, 2, ...`` with no None.
+
+    Raises
+    ------
+    ValueError
+        The layouts differ in any other way: a missing, extra, reordered or
+        reshaped row.
+    """
+    if saved == current:
+        return list(range(len(current)))
+    objective = neutral_objective_fields(host=True).keys()
+    numbers: list[int | None] = []
+    kept: list[dict[str, object]] = []
+    for row in current:
+        if _row_field(row) in objective:
+            numbers.append(None)
+        else:
+            numbers.append(len(kept))
+            kept.append(row)
+    if kept != saved:
+        raise ValueError("Checkpoint array paths, shapes or dtypes differ")
+    return numbers
+
+
+_OPPONENT_MEMBERS_PREFIX: list[dict[str, object]] = [
+    {"field": "carry"},
+    {"field": "pinned_opponent"},
+    {"index": 0},
+    {"field": "members"},
+]
+_PARTNER_MEMBERS_PREFIX: list[dict[str, object]] = [
+    {"field": "carry"},
+    {"field": "partner_values"},
+    {"index": 0},
+    {"field": "members"},
+]
+
+
+def _pool_member_kind(
+    row: Mapping[str, object], collection: TrainingCollection
+) -> str | None:
+    """Identify static frozen JAX opponent/partner pool member rows by path.
+
+    Parameters
+    ----------
+    row : mapping of str to object
+        One entry produced by ``_layout`` for a learner state leaf.
+    collection : TrainingCollection
+        Active collection descriptor declaring any frozen opponent or partner
+        member pools. Single pinned Systems (empty ``opponent_records``) and
+        host pools are never matched.
+
+    Returns
+    -------
+    {"opponent", "partner"} or None
+        ``"opponent"`` for frozen JAX opponent pool member parameters under
+        ``carry.pinned_opponent[0].members``, ``"partner"`` for frozen JAX
+        partner pool member parameters under ``carry.partner_values[0].members``,
+        or ``None`` for every other leaf (including dynamic per-lane choices
+        and recurrent memories).
+    """
+    path = cast(list[object], row["path"])
+    if (
+        collection.opponent_records
+        and collection.host_opponent is None
+        and path[:4] == _OPPONENT_MEMBERS_PREFIX
+    ):
+        return "opponent"
+    if (
+        collection.partner_records
+        and collection.host_partners is None
+        and path[:4] == _PARTNER_MEMBERS_PREFIX
+    ):
+        return "partner"
+    return None
+
+
+def _strip_rebound_pool_members(
+    payload: dict[str, Any],
+    layout: Sequence[Mapping[str, object]],
+    collection: TrainingCollection,
+) -> bool:
+    """Remove static frozen JAX pool member leaves from a state payload in place.
+
+    Parameters
+    ----------
+    payload : dict of str to Any
+        Flattened state payload mapping ``"leaf_XXXXX"`` to array leaves,
+        mutated in place.
+    layout : sequence of mapping
+        Full ``_layout(state)`` rows in exact leaf order.
+    collection : TrainingCollection
+        Checked collection whose verified frozen ``opponent_systems`` and
+        ``partner_systems`` supply those member weights again on restore.
+
+    Returns
+    -------
+    bool
+        ``True`` when at least one non-empty pool-member leaf was removed from
+        ``payload``, otherwise ``False``.
+    """
+    omitted = False
+    for index, row in enumerate(layout):
+        if _pool_member_kind(row, collection) is not None:
+            key = f"leaf_{index:05d}"
+            if key in payload:
+                del payload[key]
+                omitted = True
+    return omitted
+
+
+def _rebound_pool_leaves(
+    collection: TrainingCollection,
+) -> dict[str, Iterator[Any]]:
+    """Return leaf iterators for frozen JAX pool members bound on ``collection``.
+
+    Parameters
+    ----------
+    collection : TrainingCollection
+        Compatibility-checked collection holding the verified frozen
+        ``opponent_systems`` and ``partner_systems`` in alias order.
+
+    Returns
+    -------
+    dict of str to Iterator
+        Iterators under ``"opponent"`` and ``"partner"`` matching the exact
+        PyTree leaf order of ``_CompositionVariables.members`` for each active
+        frozen JAX pool, or empty iterators when a pool is absent or host-run.
+    """
+    opponents = (
+        jax.tree.leaves(
+            tuple(member.variables for member in collection.opponent_systems)
+        )
+        if collection.opponent_records and collection.host_opponent is None
+        else []
+    )
+    partners = (
+        jax.tree.leaves(
+            tuple(member.variables for member in collection.partner_systems)
+        )
+        if collection.partner_records and collection.host_partners is None
+        else []
+    )
+    return {"opponent": iter(opponents), "partner": iter(partners)}
+
+
 def _is_actor(row: dict[str, object], method: str = "mappo") -> bool:
     """Identify the learner's actor payload rows by their exact record path.
 
@@ -552,7 +790,7 @@ def _is_actor(row: dict[str, object], method: str = "mappo") -> bool:
     path = cast(list[object], row["path"])
     if method == "qmix":
         return path[:4] == [*prefix, {"field": "params"}]
-    if method == "pqn_vdn":
+    if is_pqn_method(method):
         return path[:4] == [*prefix, {"field": "network"}]
     return path[:3] == prefix
 
@@ -589,7 +827,7 @@ def _actor_payload(state: Tree, method: str = "mappo") -> Tree:
     (``_pqn_actor_item`` of the current network).
     """
     current = state.carry.history.current_variables
-    if method == "pqn_vdn":
+    if is_pqn_method(method):
         return _pqn_actor_item(current.network)
     return current.params if method == "qmix" else current
 
@@ -622,7 +860,7 @@ def _counters(state: Tree, games: int, method: str) -> dict[str, int]:
         "updates": int(state.completed_updates),
         "env_steps": int(state.carry.progress.rounds) * games,
     }
-    if method in ("qmix", "pqn_vdn"):
+    if method in Q_METHODS:
         counters["completed_blocks"] = int(state.completed_blocks)
         counters["learning_blocks"] = int(state.learning_blocks)
     return counters
@@ -676,7 +914,7 @@ def _check_pqn_counters(
     *,
     continuation: LearnerContinuation | None = None,
 ) -> None:
-    """Check saved PQN-VDN counters from metadata alone, before arrays are read.
+    """Check saved PQN-VDN/PQN-IQL counters from metadata alone before reading arrays.
 
     Parameters
     ----------
@@ -689,6 +927,9 @@ def _check_pqn_counters(
         Number of games B; env_steps must be a whole number of rounds r.
     total_rounds : int
         The run's declared total rounds R.
+    continuation : LearnerContinuation or None, default=None
+        Optional resolved continuation schedule for an extended child run,
+        allowing child boundaries to account for parent segment offsets.
 
     Raises
     ------
@@ -757,21 +998,22 @@ def _check_method_settings(
 ) -> None:
     """Refuse settings objects that belong to another method.
 
-    qmix may be given only for "qmix" and pqn only for "pqn_vdn". Raises
+    qmix may be given only for "qmix" and pqn only for PQN methods ("pqn_vdn"
+    or "pqn_iql"). Raises
     ValueError naming the method family ("PPO checkpoints take no QMIX
     settings" keeps its historical words). Reads and writes nothing.
     """
     family = "PPO" if is_ppo_method(method) else method.upper().replace("_", "-")
     if method != "qmix" and qmix is not None:
         raise ValueError(f"{family} checkpoints take no QMIX settings")
-    if method != "pqn_vdn" and pqn is not None:
+    if not is_pqn_method(method) and pqn is not None:
         raise ValueError(f"{family} checkpoints take no PQN settings")
 
 
 def _targets(tree: Tree, device: object | None) -> Tree:
     """Build explicit array restore targets on the caller's selected device."""
     selected = cast(Any, jax.devices()[0] if device is None else device)
-    sharding = jax.sharding.SingleDeviceSharding(selected)
+    sharding = jax.sharding.make_single_device_sharding(selected)
 
     def target(value: Tree) -> jax.ShapeDtypeStruct:
         """Place one abstract array on the chosen device, preserving typed keys."""
@@ -842,7 +1084,7 @@ def _collection_details(collection: TrainingCollection) -> dict[str, Any]:
     if collection.opponent_names:
         details["opponent_members"] = list(collection.opponent_records)
     if collection.learner_slots is not None:
-        details["learner_slots"] = list(collection.learner_slots)
+        details["learner_slots"] = saved_learner_slots(collection.learner_slots)
         details["partner_members"] = list(collection.partner_records)
     if collection.pinned_opponent is not None:
         details["pinned_opponent"] = collection.pinned_opponent
@@ -897,9 +1139,16 @@ def _check_collection_compatibility(
     """Check bound members and collection rules without arrays, hashes or writes.
 
     details is an already checked learner description. Preserve historical
-    defaults and compare all collection settings. Only identical saved artifacts
-    may change their reload path; checked saved exposure stays attached to those
-    members. Return a collection carrying the current paths and preserved facts.
+    defaults and compare all collection settings. A saved content binding that
+    differs from the installed one must match it scientifically: its
+    scientific_projection, read through read_saved_binding (so Season 0's Core
+    rules count as this Core's), must equal the installed binding's. Display
+    wording, packaging hashes and equivalent Core rules may then differ, and
+    the returned collection keeps the saved binding, so every record of the
+    run, history actors included, keeps one binding. Only identical saved
+    artifacts may change their reload path; checked saved exposure stays
+    attached to those members. Return a collection carrying the current paths
+    and preserved facts.
     Reuse this preflight before output setup and inside numerical restore so both
     routes enforce the same rule. No member is loaded or called here.
     """
@@ -936,6 +1185,22 @@ def _check_collection_compatibility(
             current[key] = previous
     saved.pop("pinned_opponent", None)
     current.pop("pinned_opponent", None)
+    if saved.get("content_binding") != current["content_binding"]:
+        from marl_battlegrounds.evaluation.models import (
+            canonical_digest_sha256,
+            canonical_json_bytes,
+        )
+        from marl_battlegrounds.training._content import read_saved_binding
+
+        kept = read_saved_binding(saved["content_binding"])
+        if canonical_digest_sha256(
+            kept.scientific_projection()
+        ) != canonical_digest_sha256(collection.binding.scientific_projection()):
+            raise ValueError("Checkpoint content or collection settings differ")
+        replacements["binding"] = type(kept).model_validate_json(
+            canonical_json_bytes(saved["content_binding"])
+        )
+        current["content_binding"] = saved["content_binding"]
     if saved != current:
         raise ValueError("Checkpoint content or collection settings differ")
     return replace(collection, **replacements)
@@ -1020,11 +1285,13 @@ def save_checkpoint(
         pass_id, policies, checkpoint_id and details from original registration.
     ppo : PPOConfig, default DEFAULT_PPO_CONFIG
         Existing numerical learner settings used by boundary validation. Its
-        input scale, spawn frame and value-normalization setting must equal the
+        input scale, spawn frame, value-normalization setting, TarMAC's
+        messages and message_rounds and agent_specific_state must equal the
         saved config's, and the state must carry matching statistics, else the
-        save is refused before any file changes. The default's frame is "left".
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "qmix", "pqn_vdn"}, \
-default="mappo"
+        save is refused before any file changes.
+        The default's frame is "left".
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac", "qmix", \
+"pqn_vdn", "pqn_iql"}, default="mappo"
         Static learner method, matching metadata.config.method and the complete
         numerical state. Missing historical config method means MAPPO. Conflicts
         fail before obtaining a writer token or writing any payload.
@@ -1034,10 +1301,10 @@ default="mappo"
         and validate_qmix_learner checks the state with it. It must be None
         for other methods, whose ppo argument is ignored for QMIX.
     pqn : PQNConfig or None, default=None
-        PQN-VDN settings; None means DEFAULT_PQN_CONFIG. Used only when
-        method is "pqn_vdn": every field must equal the saved config's "pqn"
-        block, and validate_pqn_learner checks the state with it. It must be
-        None for other methods.
+        PQN settings; None means DEFAULT_PQN_CONFIG. Used only when
+        method is "pqn_vdn" or "pqn_iql": every field must equal the saved
+        config's "pqn" block, and validate_pqn_learner checks the state with
+        it. It must be None for other methods.
 
     Returns
     -------
@@ -1055,6 +1322,8 @@ default="mappo"
     OSError
         Saving or publication fails. Earlier checkpoints remain intact. Caught
         failures remove this call's unfinished payload and ownership receipt.
+        Folders above run_dir that this user may not list are skipped when
+        folder entries are made durable; any other failure there is raised.
         A renamed complete artifact survives later pointer or sync failures.
         The old pointer stays unchanged until its atomic replacement; a failure
         after replacement may leave the new complete checkpoint as latest.
@@ -1064,6 +1333,15 @@ default="mappo"
 
     Notes
     -----
+    Frozen JAX opponent-pool and partner-pool member parameters (declared in
+    ``collection.opponent_records`` and ``collection.partner_records``) are
+    omitted from ``state/`` and marked with ``omitted_pool_members=True`` in
+    ``checkpoint_details.json``; restore rebinds them from the verified
+    ``collection`` and checks every member's digest. Dynamic per-lane pool
+    choices, recurrent memories, single pinned Systems and host pools stay
+    serialized in ``state/``. Callers must not mutate frozen pool member
+    weights in ``state.carry``.
+
     After an abrupt process exit, the runner checks temporary-write receipts
     under its existing run lock, after validating recovery inputs. It removes
     only unfinished writes whose original process is known to have exited.
@@ -1087,7 +1365,7 @@ default="mappo"
             qmix=settings,
             recheck_installed_content=False,
         )
-    elif method == "pqn_vdn":
+    elif is_pqn_method(method):
         from marl_battlegrounds.training.pqn_learner import validate_pqn_learner
 
         chosen = DEFAULT_PQN_CONFIG if pqn is None else pqn
@@ -1097,6 +1375,7 @@ default="mappo"
             cast("PQNLearnerState", state),
             pqn=chosen,
             recheck_installed_content=False,
+            independent=method == "pqn_iql",
         )
     else:
         from marl_battlegrounds.training.learner import validate_learner
@@ -1109,6 +1388,25 @@ default="mappo"
             raise ValueError(
                 "Checkpoint config value_normalization differs from PPO settings"
             )
+        if _config_messages(context["config"]) != ppo.messages:
+            raise ValueError("Checkpoint config messages differs from PPO settings")
+        if _config_message_rounds(context["config"]) != ppo.message_rounds:
+            raise ValueError(
+                "Checkpoint config message_rounds differs from PPO settings"
+            )
+        if _config_agent_specific_state(context["config"]) != ppo.agent_specific_state:
+            raise ValueError(
+                "Checkpoint config agent_specific_state differs from PPO settings"
+            )
+        if _config_agent_model(context["config"]) != ppo.agent_model:
+            raise ValueError("Checkpoint config agent_model differs from PPO settings")
+        expected_hyper = (
+            ppo.hypermarl
+            if (ppo.hypermarl is not None and ppo.hypermarl.enabled)
+            else None
+        )
+        if _config_hypermarl(context["config"]) != expected_hyper:
+            raise ValueError("Checkpoint config hypermarl differs from PPO settings")
         validate_learner(
             collection,
             cast("LearnerState", state),
@@ -1137,21 +1435,28 @@ default="mappo"
         directory, kind="learner", attempt_id=context.get("attempt_id")
     ) as temporary:
         actor = _actor_payload(state, method)
+        layout = _layout(state)
+        state_payload = _state_payload(state, method)
+        omitted_pool_members = _strip_rebound_pool_members(
+            state_payload, layout, collection
+        )
         _save_arrays(temporary / "actor", actor)
-        _save_arrays(temporary / "state", _state_payload(state, method))
+        _save_arrays(temporary / "state", state_payload)
         details: dict[str, Any] = {
             "schema_version": 1,
             "kind": "learner",
-            "schemas": checkpoint_schemas(method),
+            "schemas": checkpoint_schemas(method, collection.task),
             "metadata": context,
             "collection": _collection_details(collection),
-            "layout": _layout(state),
+            "layout": layout,
             "actor_layout": _layout(actor),
             "actor_digest": tree_digest(actor),
             "recording_token": token,
             "counters": _counters(state, collection.schedule.num_envs, method),
             "files": _inventory(temporary),
         }
+        if omitted_pool_members:
+            details["omitted_pool_members"] = True
         identifier = sha256(_json_bytes(details)).hexdigest()
         details["checkpoint_id"] = identifier
         _atomic_json(temporary / _DESCRIPTION, details)
@@ -1180,8 +1485,11 @@ default="mappo"
                 "relative_path": str(destination.relative_to(root)),
             },
         )
-        for ancestor in (root, *root.parents):
-            _sync_dir(ancestor)
+        _sync_dir(root)
+        # A shared parent, such as another user's folder, may not be listable.
+        for ancestor in root.parents:
+            with suppress(PermissionError):
+                _sync_dir(ancestor)
         return destination
 
 
@@ -1258,6 +1566,7 @@ def restore_checkpoint(
     qmix: QMIXConfig | None = None,
     pqn: PQNConfig | None = None,
     _source_compatibility: Mapping[str, object] | None = None,
+    _compiler_change: Mapping[str, object] | None = None,
 ) -> RestoredCheckpoint:
     """Fully validate and restore numerical state without changing any files.
 
@@ -1282,6 +1591,8 @@ def restore_checkpoint(
         Missing historical ppo.spawn_frame means "world" on both sides; a
         checkpoint saved in another frame must be resumed in that frame.
         Missing historical ppo.value_normalization means False on both sides.
+        Missing historical ppo.agent_specific_state means False on both sides;
+        an agent-specific critic resumes only with the choice on.
         Enabled checkpoints carry three scalar statistics; disabled checkpoints
         retain their historical array paths and payload keys.
         Missing validation_opponents and slot_diagnostic_actor mean None.
@@ -1299,12 +1610,13 @@ def restore_checkpoint(
         keys are equality assertions; attempt/parent IDs usually are omitted.
     ppo : PPOConfig, default DEFAULT_PPO_CONFIG
         Matched numerical update settings for restored-boundary validation. Its
-        input scale, spawn frame and value-normalization setting must equal the
-        checkpoint's, else restore
-        is refused before arrays are read. The default's frame is "left", so a
+        input scale, spawn frame, value-normalization setting, TarMAC's
+        messages and message_rounds, agent_specific_state, agent_model and
+        hypermarl (disabled counts as None) must equal the checkpoint's, else
+        restore is refused before arrays are read. The default's frame is "left", so a
         checkpoint trained in "world" needs the matching config passed here.
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "qmix", "pqn_vdn"}, \
-default="mappo"
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac", "qmix", \
+"pqn_vdn", "pqn_iql"}, default="mappo"
         Static requested method. It must agree with saved/expected config and
         the model schema before any numerical arrays are restored. Missing
         historical config method means MAPPO, never a guess from array shapes.
@@ -1315,8 +1627,8 @@ default="mappo"
         possible for these settings (``_check_qmix_counters``), all before any
         array is read. It must be None for other methods.
     pqn : PQNConfig or None, default=None
-        PQN-VDN settings (None means DEFAULT_PQN_CONFIG), used only for
-        "pqn_vdn", with the same metadata-only checks: scale, frame, every
+        PQN settings (None means DEFAULT_PQN_CONFIG), used only for
+        "pqn_vdn" and "pqn_iql", with the same metadata-only checks: scale, frame, every
         field of the saved "pqn" block, and counters that describe a reachable
         boundary of the collection's total (``_check_pqn_counters``). The
         actor item is reinserted into the full state by name (parameters,
@@ -1332,7 +1644,14 @@ default="mappo"
         Private checked continuation transition. None keeps exact source
         equality. The separate continuation route supplies a record from
         continuation_source_compatibility; this function verifies it again.
-        Dependencies, execution, scientific config and payload checks stay exact.
+        Dependencies, scientific config and payload checks stay exact.
+    _compiler_change : mapping or None, default=None
+        Private checked execution transition. None keeps exact execution
+        equality, as a plain resume needs. The separate continuation route
+        supplies a record from continuation_compiler_change; this function
+        verifies it again against the saved and expected identities, then
+        accepts a saved execution that differs only in its compiler options
+        (and in an nvidia-cublas version the parent never recorded).
 
     Returns
     -------
@@ -1348,6 +1667,18 @@ default="mappo"
         A learner saved before Red Zone (actor input schema 1) is refused by
         _require_current_schemas right after the checkpoint kind check.
         No recording files or trainer logs have been changed.
+
+    Notes
+    -----
+    A Team Deathmatch learner saved before ``EnvConfig`` and ``EnvState``
+    gained the Capture the Flag and King of the Hills fields restores with
+    those fields at their neutral values from ``neutral_objective_fields``.
+    Every other row of its layout must match the template exactly. When
+    ``omitted_pool_members`` is ``True``, frozen JAX opponent-pool and
+    partner-pool member parameters are rebound from ``collection`` (so
+    shape-only templates work for QMIX, PQN-VDN and continuation) and verified
+    against the saved member digests. Earlier checkpoints without
+    ``omitted_pool_members`` restore all pool leaves directly from ``state/``.
     """
     method = validate_training_method(method)
     root = _directory(Path(path))
@@ -1394,11 +1725,18 @@ default="mappo"
         )
         if dict(_source_compatibility) != checked_transition:
             raise ValueError("Continuation source compatibility evidence differs")
+    if _compiler_change is not None and dict(
+        _compiler_change
+    ) != continuation_compiler_change(
+        saved_metadata.get("execution"), expected["execution"]
+    ):
+        raise ValueError("Continuation compiler change evidence differs")
     for key, value in expected.items():
         if saved_metadata.get(key) != value and not (
-            key == "source" and _source_compatibility is not None
+            (key == "source" and _source_compatibility is not None)
+            or (key == "execution" and _compiler_change is not None)
         ):
-            raise ValueError("Checkpoint execution metadata differs")
+            raise ValueError(f"Checkpoint execution metadata differs for {key!r}")
     _check_method_settings(method, qmix, pqn)
     settings = DEFAULT_QMIX_CONFIG if qmix is None else qmix
     chosen = DEFAULT_PQN_CONFIG if pqn is None else pqn
@@ -1418,7 +1756,7 @@ default="mappo"
             collection.schedule.num_envs,
             continuation=schedule_continuation(collection.schedule),
         )
-    elif method == "pqn_vdn":
+    elif is_pqn_method(method):
         if _actor_input_scale(details) != chosen.input_scale:
             raise ValueError("Checkpoint input_scale differs from PQN settings")
         if _actor_spawn_frame(details) != chosen.spawn_frame:
@@ -1445,6 +1783,26 @@ default="mappo"
             != ppo.value_normalization
         ):
             raise ValueError("Checkpoint value_normalization differs from PPO settings")
+        if _actor_messages(details) != ppo.messages:
+            raise ValueError("Checkpoint messages differs from PPO settings")
+        if _actor_message_rounds(details) != ppo.message_rounds:
+            raise ValueError("Checkpoint message_rounds differs from PPO settings")
+        if (
+            _config_agent_specific_state(details["metadata"]["config"])
+            != ppo.agent_specific_state
+        ):
+            raise ValueError(
+                "Checkpoint agent_specific_state differs from PPO settings"
+            )
+        if _actor_agent_model(details) != ppo.agent_model:
+            raise ValueError("Checkpoint agent_model differs from PPO settings")
+        expected_hyper = (
+            ppo.hypermarl
+            if (ppo.hypermarl is not None and ppo.hypermarl.enabled)
+            else None
+        )
+        if _actor_hypermarl(details) != expected_hyper:
+            raise ValueError("Checkpoint hypermarl differs from PPO settings")
     collection = _check_collection_compatibility(details, collection)
     recorded = details["metadata"].get("recording")
     if collection.recording != (recorded is not None):
@@ -1454,9 +1812,9 @@ default="mappo"
         _check_recording_registration(
             record, _relative(root.parent.parent, record["relative_path"])
         )
-    if details["layout"] != _layout(template) or details["actor_layout"] != _layout(
-        _actor_payload(template, method)
-    ):
+    layout = _layout(template)
+    saved_rows = _saved_row_numbers(details["layout"], layout)
+    if details["actor_layout"] != _layout(_actor_payload(template, method)):
         raise ValueError("Checkpoint array paths, shapes or dtypes differ")
     selected_device = cast(Any, jax.devices()[0] if device is None else device)
     runtime = expected["execution"]["runtime"]
@@ -1470,31 +1828,76 @@ default="mappo"
     )
     if tree_digest(actor) != details["actor_digest"]:
         raise ValueError("Restored actor digest differs")
+    initials = jax.tree.leaves(template)
+    omitted_pool_members = bool(details.get("omitted_pool_members", False))
+    rebound_pool = _rebound_pool_leaves(collection) if omitted_pool_members else None
+    # Payload keys are the saved row numbers (see _state_payload).
     payload = _restore_arrays(
-        root / "state", _state_payload(template, method), selected_device
+        root / "state",
+        {
+            f"leaf_{saved:05d}": initial
+            for saved, row, initial in zip(saved_rows, layout, initials, strict=True)
+            if saved is not None
+            and not _is_actor(row, method)
+            and not (
+                omitted_pool_members and _pool_member_kind(row, collection) is not None
+            )
+            and initial.size
+        },
+        selected_device,
     )
     # A PQN-VDN item's leaves are in sorted-key order (statistics first); the
     # full state holds the network in NamedTuple order, so rebuild it by name.
     actor_leaves = iter(
-        jax.tree.leaves(_pqn_network(actor) if method == "pqn_vdn" else actor)
+        jax.tree.leaves(_pqn_network(actor) if is_pqn_method(method) else actor)
     )
+    neutral = neutral_objective_fields(host=True)
     leaves: list[Any] = []
-    for index, (row, initial) in enumerate(
-        zip(details["layout"], jax.tree.leaves(template), strict=True)
-    ):
-        if _is_actor(row, method):
+    rebound_nonempty = 0
+    for saved, row, initial in zip(saved_rows, layout, initials, strict=True):
+        if saved is None:
+            value = np.asarray(neutral[_row_field(row)], initial.dtype)
+            leaves.append(
+                jax.device_put(np.broadcast_to(value, initial.shape), selected_device)
+            )
+        elif _is_actor(row, method):
             leaves.append(next(actor_leaves))
+        elif (
+            rebound_pool is not None
+            and (kind := _pool_member_kind(row, collection)) is not None
+        ):
+            try:
+                member_leaf = next(rebound_pool[kind])
+            except StopIteration as error:
+                raise ValueError(
+                    "Checkpoint omitted pool members differ from collection"
+                ) from error
+            if member_leaf.shape != initial.shape or member_leaf.dtype != initial.dtype:
+                raise ValueError(
+                    "Checkpoint omitted pool members differ from collection"
+                )
+            if initial.size:
+                rebound_nonempty += 1
+            leaves.append(jax.device_put(member_leaf, selected_device))
         elif initial.size == 0:
             leaves.append(
                 jax.device_put(np.empty(initial.shape, initial.dtype), selected_device)
             )
         else:
-            leaves.append(payload[f"leaf_{index:05d}"])
+            leaves.append(payload[f"leaf_{saved:05d}"])
+    if rebound_pool is not None:
+        sentinel = object()
+        if (
+            rebound_nonempty == 0
+            or next(rebound_pool["opponent"], sentinel) is not sentinel
+            or next(rebound_pool["partner"], sentinel) is not sentinel
+        ):
+            raise ValueError("Checkpoint omitted pool members differ from collection")
     state = cast(
         "LearnerState | QMIXLearnerState | PQNLearnerState",
         jax.tree.unflatten(cast(Any, jax.tree.structure(template)), leaves),
     )
-    if _layout(state) != details["layout"]:
+    if _layout(state) != layout:
         raise ValueError("Restored array schema differs")
     # The pinned checks read a few restored arrays; they run before the full
     # learner validation, which re-checks the installed content and is slow.
@@ -1505,10 +1908,15 @@ default="mappo"
         validate_qmix_learner(
             collection, cast("QMIXLearnerState", state), qmix=settings
         )
-    elif method == "pqn_vdn":
+    elif is_pqn_method(method):
         from marl_battlegrounds.training.pqn_learner import validate_pqn_learner
 
-        validate_pqn_learner(collection, cast("PQNLearnerState", state), pqn=chosen)
+        validate_pqn_learner(
+            collection,
+            cast("PQNLearnerState", state),
+            pqn=chosen,
+            independent=method == "pqn_iql",
+        )
     else:
         from marl_battlegrounds.training.learner import validate_learner
 
@@ -1677,22 +2085,28 @@ def _actor_template(
     actor_input_schema: int = ACTOR_INPUT_SCHEMA_VERSION,
     parameter_sharing: str = "all",
     normalization: str = "batch_norm",
+    message_rounds: int = 1,
+    agent_model: AgentModelConfig | None = None,
+    hypermarl: HyperMARLConfig | None = None,
 ) -> Tree:
     """Cache actor shapes/dtypes for one checked method and actor input schema.
 
     Parameters
     ----------
     method : str, default="mappo"
-        Training method: "mappo", "ippo", "ff_mappo", "ff_ippo", "qmix" or
-        "pqn_vdn".
+        Training method: "mappo", "ippo", "ff_mappo", "ff_ippo", "happo",
+        "tarmac", "qmix", "pqn_vdn" or "pqn_iql". TarMAC's tree is TarMACActor's.
     actor_input_schema : int, default=ACTOR_INPUT_SCHEMA_VERSION
-        2 for the current 5,165-feature actors, or 1 for actors saved before
-        Red Zone (5,164 features).
+        2 for 5,165-feature actors, which every mode records (the default), or
+        1 for actors saved before Red Zone (5,164 features).
     parameter_sharing : {"all", "class", "none"}, default="all"
         Actor weight ownership; grouped modes add a leading axis of five.
-    normalization : {"batch_norm", "layer_norm"}, default="batch_norm"
-        PQN-VDN hidden-layer normalization, which changes its parameter and
+    normalization : {"batch_norm", "layer_norm", "all_layer_norm"}, default="batch_norm"
+        PQN-VDN or PQN-IQL normalization, which changes its parameter and
         statistic layout. Other methods accept only "batch_norm".
+    message_rounds : {1, 2}, default=1
+        TarMAC's message rounds; 2 adds the second round's layer. Other
+        methods accept only 1.
 
     Returns
     -------
@@ -1713,8 +2127,9 @@ def _actor_template(
     ------
     ValueError
         The method is unknown, actor_input_schema is not the int 1 or 2, the
-        sharing or normalization value is unknown, or a non-PQN method names
-        "layer_norm". Raised before tracing.
+        sharing or normalization value is unknown, a non-PQN method names
+        "layer_norm", or a non-TarMAC method names 2 message rounds. Raised
+        before tracing.
 
     Notes
     -----
@@ -1729,23 +2144,39 @@ def _actor_template(
         or actor_input_schema not in ACTOR_FEATURE_SIZES
     ):
         raise ValueError("actor_input_schema must be 1 or 2.")
-    if _pqn_normalization(normalization) != "batch_norm" and method != "pqn_vdn":
-        raise ValueError("Only PQN-VDN models have a normalization choice")
+    if _pqn_normalization(normalization) != "batch_norm" and not is_pqn_method(method):
+        raise ValueError("Only PQN models have a normalization choice")
+    if tarmac_message_rounds(message_rounds) != 1 and method != "tarmac":
+        raise ValueError("Only TarMAC models have message rounds")
     if method == "qmix":
         template = qmix_actor_template(QMIXConfig(parameter_sharing=sharing))
-    elif method == "pqn_vdn":
+    elif is_pqn_method(method):
         template = _pqn_actor_item(
             pqn_actor_template(parameter_sharing=sharing, normalization=normalization)
         )
     else:
+        # TarMAC's message choice changes no parameter shape; its round count
+        # does (the second round's layer).
+        active_hyper = (
+            hypermarl if (hypermarl is not None and hypermarl.enabled) else None
+        )
+        config = PPOConfig(
+            parameter_sharing=sharing,
+            message_rounds=message_rounds,
+            agent_model=agent_model,
+            hypermarl=active_hyper,
+        )
         template = jax.eval_shape(
             partial(
                 initialize_ppo,
-                config=PPOConfig(parameter_sharing=sharing),
+                config=config,
                 method=validate_ppo_method(method),
+                joined_sizes=joined_sizes(agent_model),
             ),
             jax.random.key(0),
         ).actor_params
+        if agent_model is not None:
+            template = join_variables(template, model_spec(agent_model)[0])
     width = ACTOR_FEATURE_SIZES[actor_input_schema]
     if width == ACTOR_FEATURE_SIZE:
         return template
@@ -1774,7 +2205,7 @@ def _check_actor_provenance(metadata: object, method: str) -> dict[str, Any]:
         raise ValueError("Actor run ID must be nonempty")
     counts = (
         ("seed", "env_steps", "optimizer_steps")
-        if method in ("qmix", "pqn_vdn")
+        if method in Q_METHODS
         else (
             "seed",
             "env_steps",
@@ -1817,6 +2248,90 @@ def _check_actor_provenance(metadata: object, method: str) -> dict[str, Any]:
     return context
 
 
+def actor_inference_fields(
+    method: str,
+    task: TaskName,
+    actor_digest: str,
+    *,
+    input_scale: float,
+    spawn_frame: str = "world",
+    parameter_sharing: str = "all",
+    normalization: str = "batch_norm",
+    messages: str = "attention",
+    message_rounds: int = 1,
+    greedy: bool = False,
+    agent_model: AgentModelConfig | None = None,
+    hypermarl: HyperMARLConfig | None = None,
+) -> dict[str, Any]:
+    """Build the canonical inference-identity fields shared by exports and digests.
+
+    Parameters
+    ----------
+    method : str
+        Canonical training method name (for example ``"ippo"``, ``"tarmac"``,
+        ``"qmix"``, ``"pqn_vdn"``, or ``"pqn_iql"``).
+    task : TaskName
+        Game mode recorded in ``schemas`` (``"tdm"``, ``"ctf"``, or ``"koth"``).
+    actor_digest : str
+        Hex SHA-256 digest of the exported actor variable tree.
+    input_scale : float
+        Positive observation scaling factor stored on the actor record.
+    spawn_frame : SpawnFrame, default="world"
+        Observation coordinate frame (``"world"`` or ``"left"``).
+        Omitted for default ``"world"`` on non-PQN methods to match schema 1.
+    parameter_sharing : ParameterSharing, default="all"
+        Weight-sharing mode (``"all"``, ``"class"``, or ``"none"``); omitted
+        when ``"all"``.
+    normalization : PQNNormalization, default="batch_norm"
+        PQN layer normalization mode (``"batch_norm"``, ``"layer_norm"``, or
+        ``"all_layer_norm"``); omitted when ``"batch_norm"``.
+    messages : TarMACMessages, default="attention"
+        TarMAC message mixing mode; omitted when ``"attention"``.
+    message_rounds : int, default=1
+        TarMAC communication rounds; omitted when ``1``.
+    greedy : bool, default=False
+        Whether a PPO actor acts greedily at evaluation; omitted when False.
+    agent_model : AgentModelConfig or None, default=None
+        Active partner-model configuration when present.
+    hypermarl : HyperMARLConfig or None, default=None
+        Active HyperMARL configuration (only recorded when ``enabled`` is True).
+
+    Returns
+    -------
+    dict of (str, Any)
+        Dictionary containing ``kind``, ``schemas``, ``actor_digest``,
+        ``input_scale``, and every non-default inference option hashed by
+        ``_inference_digest``.
+    """
+    active_hyper = hypermarl if hypermarl is not None and hypermarl.enabled else None
+    fields: dict[str, Any] = {
+        "kind": "actor",
+        "schemas": checkpoint_schemas(method, task),
+        "actor_digest": actor_digest,
+        "input_scale": input_scale,
+    }
+    if parameter_sharing != "all":
+        fields["parameter_sharing"] = parameter_sharing
+    if normalization != "batch_norm":
+        fields["normalization"] = normalization
+    if messages != "attention":
+        fields["messages"] = messages
+    if message_rounds != 1:
+        fields["message_rounds"] = message_rounds
+    if greedy:
+        fields["greedy"] = True
+    if agent_model is not None:
+        fields["agent_model"] = saved_agent_model(agent_model)
+    if active_hyper is not None:
+        fields["hypermarl"] = saved_hypermarl(active_hyper)
+    if method in Q_METHODS:
+        fields["epsilon"] = 0.0
+        fields["tie_rule"] = QMIX_TIE_RULE
+    if spawn_frame != "world" or is_pqn_method(method):
+        fields["spawn_frame"] = spawn_frame
+    return fields
+
+
 def export_system(
     actor_variables: Tree,
     destination: str | Path,
@@ -1827,8 +2342,14 @@ def export_system(
     method: str = "mappo",
     parameter_sharing: str = "all",
     normalization: str = "batch_norm",
+    task: TaskName = "tdm",
+    messages: str = "attention",
+    message_rounds: int = 1,
+    greedy: bool = False,
+    agent_model: AgentModelConfig | None = None,
+    hypermarl: HyperMARLConfig | None = None,
 ) -> Path:
-    """Publish a standalone immutable actor artifact (sampled PPO, greedy Q-values).
+    """Publish a standalone immutable actor (sampled or greedy PPO, greedy Q-values).
 
     Parameters
     ----------
@@ -1846,7 +2367,9 @@ def export_system(
         A capture origin records capture_id, update_index, the content binding
         and sampled exploration (epsilon, or None for PPO). It does not claim a
         complete learner checkpoint exists. QMIX and PQN-VDN also need a
-        nonnegative integer optimizer_steps. Extra facts are retained.
+        nonnegative integer optimizer_steps. Extra facts are retained; the
+        trainer adds "task" for a mode other than Team Deathmatch, which
+        export_model copies into a portable file.
     input_scale : float, default=1.0
         Finite positive factor applied before the actor's first Dense layer.
         Use the originating learner config's value. It is part of
@@ -1860,8 +2383,8 @@ def export_system(
         the description and the inference identity; "world" writes no key, so
         world exports keep their historical description bytes. PQN-VDN
         exports always write the frame.
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "qmix", "pqn_vdn"}, \
-default="mappo"
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac", "qmix", \
+"pqn_vdn", "pqn_iql"}, default="mappo"
         Method that trained these weights. Its model schema is the export's
         sole method authority. Equal actor shapes/bytes do not make different
         methods interchangeable; an existing different-method path is rejected.
@@ -1870,11 +2393,41 @@ default="mappo"
     parameter_sharing : {"all", "class", "none"}, default="all"
         Actor weight ownership used in training. Only grouped modes write a
         "parameter_sharing" key.
-    normalization : {"batch_norm", "layer_norm"}, default="batch_norm"
-        PQN-VDN hidden-layer normalization used in training
-        (``PQNConfig.normalization``). Only "layer_norm" writes a
-        "normalization" key, so BatchNorm exports keep their historical
-        description bytes. Other methods accept only "batch_norm".
+    normalization : {"batch_norm", "layer_norm", "all_layer_norm"}, default="batch_norm"
+        PQN-VDN or PQN-IQL normalization used in training
+        (``PQNConfig.normalization``). Non-default choices ("layer_norm" and
+        "all_layer_norm") write a "normalization" key, so BatchNorm exports
+        keep their historical description bytes. Other methods accept only
+        "batch_norm".
+    task : str, default="tdm"
+        The training run's mode name, as TrainConfig.task holds it. The
+        description records that task's schemas (checkpoint_schemas), so a
+        Team Deathmatch export keeps its bytes. The caller validates the name.
+    messages : {"attention", "mean", "blocked"}, default="attention"
+        TarMAC's message choice used in training (PPOConfig.messages). Only
+        "mean" and "blocked" write a "messages" key, so the choice is part of
+        the description and the inference identity. Other methods accept only
+        "attention".
+    message_rounds : {1, 2}, default=1
+        TarMAC's message rounds used in training (PPOConfig.message_rounds),
+        which the weights' layout must match. Only 2 writes a "message_rounds"
+        key, so every earlier export keeps its description. Other methods
+        accept only 1.
+    greedy : bool, default=False
+        PPO only (PPOConfig.greedy_eval). True writes a "greedy": true key, so
+        loading the export gives a System that plays each actor's most likely
+        legal action, and the choice is part of the inference identity. False
+        writes no key, so every sampled export keeps its description. QMIX and
+        PQN-VDN exports are always greedy and accept only False here.
+    agent_model : AgentModelConfig or None, default=None
+        PPO only (PPOConfig.agent_model): the agent model trained with the
+        actor, whose joined inputs the weights' layout must match. None writes
+        no key; a model is part of the description and the inference identity.
+    hypermarl : HyperMARLConfig or None, default=None
+        PPO only (PPOConfig.hypermarl): the generated-head settings used in
+        training, which the weights' layout must match. None or a disabled
+        config writes no key; an enabled one is part of the description and
+        the inference identity.
 
     Returns
     -------
@@ -1887,10 +2440,13 @@ default="mappo"
         PQN-VDN variables are not a PQNInferenceVariables record.
     ValueError
         Variables, scale, frame or provenance are invalid (for PQN-VDN this
-        includes a negative BatchNorm running variance), or the destination
-        conflicts. Weights shaped for historical actor input schema 1 (5,164
-        features, saved before Red Zone) are refused with a message saying to
-        keep the original artifact, which load_system reads directly.
+        includes a negative BatchNorm running variance), greedy is not a bool
+        or is True for a method other than PPO, agent_model or an enabled
+        hypermarl is given for a method other than PPO, the weights differ
+        from the selected model schema, or the destination conflicts. Weights
+        shaped for historical actor input schema 1 (5,164 features, saved
+        before Red Zone) are refused with a message saying to keep the original
+        artifact, which load_system reads directly.
     OSError
         A required directory or payload cannot be read or written.
 
@@ -1909,11 +2465,29 @@ default="mappo"
     method = validate_training_method(method)
     sharing = _parameter_sharing(parameter_sharing)
     normalization = _pqn_normalization(normalization)
-    if normalization != "batch_norm" and method != "pqn_vdn":
-        raise ValueError("Only PQN-VDN models have a normalization choice")
-    if method == "pqn_vdn":
+    if normalization != "batch_norm" and not is_pqn_method(method):
+        raise ValueError("Only PQN models have a normalization choice")
+    messages = tarmac_messages(messages)
+    if messages != "attention" and method != "tarmac":
+        raise ValueError("Only TarMAC models have a messages choice")
+    if tarmac_message_rounds(message_rounds) != 1 and method != "tarmac":
+        raise ValueError("Only TarMAC models have message rounds")
+    if type(greedy) is not bool or (greedy and not is_ppo_method(method)):
+        raise ValueError("greedy must be a bool, and True only for PPO methods")
+    active_hyper = hypermarl if (hypermarl is not None and hypermarl.enabled) else None
+    if agent_model is not None and not is_ppo_method(method):
+        raise ValueError("Only PPO models have an agent model")
+    if active_hyper is not None and not is_ppo_method(method):
+        raise ValueError("Only PPO models have HyperMARL heads")
+    if method == "tarmac" and _tarmac_rounds(actor_variables) != message_rounds:
+        raise ValueError(
+            f"The weights have {_tarmac_rounds(actor_variables)} message rounds; "
+            f"message_rounds is {message_rounds}"
+        )
+    if is_pqn_method(method):
         if not isinstance(cast(object, actor_variables), PQNInferenceVariables):
-            raise TypeError("A PQN-VDN export takes PQNInferenceVariables")
+            label = "PQN-IQL" if method == "pqn_iql" else "PQN-VDN"
+            raise TypeError(f"A {label} export takes PQNInferenceVariables")
         actor_variables = _pqn_actor_item(actor_variables)
     input_scale = _input_scale(input_scale)
     spawn_frame = _spawn_frame(spawn_frame)
@@ -1928,17 +2502,25 @@ default="mappo"
             "which load_system reads directly."
         )
     if layout != _layout(
-        _actor_template(method, parameter_sharing=sharing, normalization=normalization)
+        _actor_template(
+            method,
+            parameter_sharing=sharing,
+            normalization=normalization,
+            message_rounds=message_rounds,
+            agent_model=agent_model,
+            hypermarl=active_hyper,
+        )
     ):
         raise ValueError("Actor variables differ from the selected model schema")
     if not all(
         bool(jnp.all(jnp.isfinite(value))) for value in jax.tree.leaves(actor_variables)
     ):
         raise ValueError("Actor variables must be finite")
-    if method == "pqn_vdn" and not _nonnegative_variances(
+    if is_pqn_method(method) and not _nonnegative_variances(
         actor_variables["batch_stats"]
     ):
-        raise ValueError("A PQN-VDN running variance is negative")
+        label = "PQN-IQL" if method == "pqn_iql" else "PQN-VDN"
+        raise ValueError(f"A {label} running variance is negative")
     target = Path(destination).absolute()
     parent = _directory(target.parent)
     digest = tree_digest(actor_variables)
@@ -1946,12 +2528,17 @@ default="mappo"
         saved = read_checkpoint_details(target)
         if (
             saved["kind"] == "actor"
-            and saved["schemas"] == checkpoint_schemas(method)
+            and saved["schemas"] == checkpoint_schemas(method, task)
             and saved["actor_digest"] == digest
             and _actor_input_scale(saved) == input_scale
             and _actor_spawn_frame(saved) == spawn_frame
             and _actor_parameter_sharing(saved) == sharing
             and _actor_normalization(saved) == normalization
+            and _actor_messages(saved) == messages
+            and _actor_message_rounds(saved) == message_rounds
+            and _actor_greedy(saved) == greedy
+            and _actor_agent_model(saved) == agent_model
+            and _actor_hypermarl(saved) == active_hyper
             and saved["metadata"] == context
         ):
             return target
@@ -1962,23 +2549,24 @@ default="mappo"
         _save_arrays(temporary / "actor", actor_variables)
         details: dict[str, Any] = {
             "schema_version": 1,
-            "kind": "actor",
-            "schemas": checkpoint_schemas(method),
+            **actor_inference_fields(
+                method,
+                task,
+                digest,
+                input_scale=input_scale,
+                spawn_frame=spawn_frame,
+                parameter_sharing=sharing,
+                normalization=normalization,
+                messages=messages,
+                message_rounds=message_rounds,
+                greedy=greedy,
+                agent_model=agent_model,
+                hypermarl=active_hyper,
+            ),
             "metadata": context,
             "actor_layout": _layout(actor_variables),
-            "actor_digest": digest,
-            "input_scale": input_scale,
             "files": _inventory(temporary),
         }
-        if sharing != "all":
-            details["parameter_sharing"] = sharing
-        if normalization != "batch_norm":
-            details["normalization"] = normalization
-        if method in ("qmix", "pqn_vdn"):
-            details["epsilon"] = 0.0
-            details["tie_rule"] = QMIX_TIE_RULE
-        if spawn_frame != "world" or method == "pqn_vdn":
-            details["spawn_frame"] = spawn_frame
         details["checkpoint_id"] = sha256(_json_bytes(details)).hexdigest()
         _atomic_json(temporary / _ACTOR_DESCRIPTION, details)
         _sync_tree(temporary)
@@ -2009,6 +2597,10 @@ def export_actor(
         description. Unsafe or unclassified required metadata is refused.
         Ordinary trainer checkpoints often contain private host paths; this
         narrow route does not silently strip those records or approve release.
+        Execution identities saved with ``--xla_load_autotune_cache_from``
+        record the table's ``sha256:<digest>`` token and
+        ``autotune_cache_sha256`` instead of the local file path, so those
+        checkpoints pass anonymous export cleanly.
 
     Returns
     -------
@@ -2030,7 +2622,8 @@ def export_actor(
     No arrays, optimizer, replay buffer or learner are restored. Full learner
     verification still reads its payload from disk. Only actor bytes are copied,
     including PQN running statistics. Q exports play greedily. Schema, sharing,
-    scale, frame and known exposure provenance remain unchanged. Published
+    scale, frame, TarMAC's messages, PPO's greedy choice and known exposure
+    provenance remain unchanged. Published
     artifacts survive later sync failures; unpublished writes clean themselves.
     The caller must serialize writers to the same destination.
     """
@@ -2062,6 +2655,7 @@ def export_actor(
             "dependencies": metadata.get("dependencies"),
             "attempt_id": metadata.get("attempt_id"),
             "initial_actor": metadata.get("initial_actor"),
+            **({"task": task} if (task := metadata["config"].get("task")) else {}),
             "opponent_members": metadata.get("used_opponent_members", []),
             "partner_members": metadata.get("used_partner_members", []),
             "pinned_opponent": (
@@ -2070,7 +2664,7 @@ def export_actor(
                 else details["collection"].get("pinned_opponent")
             ),
         }
-        if method in ("qmix", "pqn_vdn"):
+        if method in Q_METHODS:
             context["optimizer_steps"] = details["counters"]["updates"]
         actor = {
             "schema_version": details["schema_version"],
@@ -2092,9 +2686,21 @@ def export_actor(
             actor["parameter_sharing"] = sharing
         if _actor_normalization(details) != "batch_norm":
             actor["normalization"] = _actor_normalization(details)
-        if method in ("qmix", "pqn_vdn"):
+        if _actor_messages(details) != "attention":
+            actor["messages"] = _actor_messages(details)
+        if _actor_message_rounds(details) != 1:
+            actor["message_rounds"] = _actor_message_rounds(details)
+        if _actor_greedy(details):
+            actor["greedy"] = True
+        agent_model = _actor_agent_model(details)
+        if agent_model is not None:
+            actor["agent_model"] = saved_agent_model(agent_model)
+        active_hyper = _actor_hypermarl(details)
+        if active_hyper is not None:
+            actor["hypermarl"] = saved_hypermarl(active_hyper)
+        if method in Q_METHODS:
             actor.update(epsilon=0.0, tie_rule=QMIX_TIE_RULE)
-        if frame != "world" or method == "pqn_vdn":
+        if frame != "world" or is_pqn_method(method):
             actor["spawn_frame"] = frame
         actor["checkpoint_id"] = sha256(_json_bytes(actor)).hexdigest()
         _check_actor_origin(actor, details)
@@ -2164,10 +2770,10 @@ def artifact_identity(path: str | Path) -> dict[str, Any]:
         schema (1 for artifacts saved before Red Zone, whose identities keep
         their original bytes). seed and env_steps come from an export's
         metadata or a learner's config and counters; seed may be None. PPO
-        results carry no separate method field. QMIX and PQN-VDN results add
-        "method" ("qmix" or "pqn_vdn") and the integer "optimizer_steps" (the
-        export's recorded count, or a learner's saved "updates" counter),
-        which validation summaries and selection use.
+        results carry no separate method field. QMIX, PQN-VDN and PQN-IQL
+        results add "method" ("qmix", "pqn_vdn" or "pqn_iql") and the integer
+        "optimizer_steps" (the export's recorded count, or a learner's saved
+        "updates" counter), which validation summaries and selection use.
 
     Raises
     ------
@@ -2203,7 +2809,8 @@ def load_system(checkpoint: str | Path) -> System:
         inference digest as the checkpoint label. The validated model schema
         chooses the actor architecture. Each evaluator creates fresh recurrent
         memory or empty feedforward memory. A PPO
-        actor samples legal masked actions; a QMIX or PQN-VDN actor plays
+        actor samples legal masked actions (or, saved greedy, plays its most
+        likely legal action); a QMIX or PQN-VDN actor plays
         greedily (epsilon 0, first legal maximum), PQN-VDN with its saved
         BatchNorm statistics. No critic, mixer, target, replay, optimizer,
         kept row or training-only input array is restored. Integrity checks still
@@ -2230,8 +2837,14 @@ def load_system(checkpoint: str | Path) -> System:
     restored the same way and is never inferred from a model's results; a
     missing frame means "world". A PQN-VDN model is rebuilt with its saved
     hidden normalization (an export's "normalization" key or its learner
-    config's ``pqn.normalization``); a missing value means "batch_norm".
-    Neither route rewrites weights. The saved actor input schema picks the
+    config's ``pqn.normalization``); a missing value means "batch_norm". A
+    TarMAC model is rebuilt with its saved message choice (an export's
+    "messages" key or its learner config's ``ppo.messages``); a missing value
+    means "attention". A PPO model plays its most likely legal action when it
+    was saved greedy (an export's "greedy" key or its learner config's
+    ``ppo.greedy_eval``); a missing value means it samples. Neither route
+    rewrites weights. The saved actor input
+    schema picks the
     template and the System route: an artifact
     saved before Red Zone (schema 1, 5,164 features) is restored with the
     schema-1 template and built with actor_input_schema=1, so it plays
@@ -2249,15 +2862,25 @@ def _checked_actor_template(details: dict[str, Any]) -> Tree:
     """Build the installed actor template that a saved description needs.
 
     details is a checked actor or learner description. Its method, actor input
-    schema, parameter sharing and normalization choose the template; its saved
-    actor_layout must equal the template's layout. Returns the template tree
-    (shapes and dtypes only). Raises ValueError when the layouts differ.
+    schema, parameter sharing, normalization and message rounds choose the
+    template; its saved actor_layout must equal the template's layout. Returns
+    the template tree (shapes and dtypes only). Raises ValueError when the
+    layouts differ.
     """
     method = _schema_method(details["schemas"])
     schema = cast(int, details["schemas"]["actor_input"])
     sharing = _actor_parameter_sharing(details)
     normalization = _actor_normalization(details)
-    template = _actor_template(method, schema, sharing, normalization)
+    rounds = _actor_message_rounds(details)
+    template = _actor_template(
+        method,
+        schema,
+        sharing,
+        normalization,
+        rounds,
+        agent_model=_actor_agent_model(details),
+        hypermarl=_actor_hypermarl(details),
+    )
     if details["actor_layout"] != _layout(template):
         raise ValueError("Actor artifact schema differs from the installed model")
     return template
@@ -2278,8 +2901,9 @@ def _actor_system(details: dict[str, Any], actor: Tree) -> System:
     -------
     System
         The same System load_system builds for that description: PPO samples
-        legal actions, QMIX and PQN-VDN play greedily, labelled with the
-        inference digest.
+        legal actions (or plays its most likely legal action when the saved
+        greedy choice is set), QMIX and PQN-VDN play greedily, labeled with
+        the inference digest.
 
     Raises
     ------
@@ -2299,8 +2923,9 @@ def _actor_system(details: dict[str, Any], actor: Tree) -> System:
         bool(jnp.all(jnp.isfinite(value))) for value in jax.tree.leaves(actor)
     ):
         raise ValueError("Restored actor is nonfinite or its digest differs")
-    if method == "pqn_vdn" and not _nonnegative_variances(actor["batch_stats"]):
-        raise ValueError("A PQN-VDN running variance is negative")
+    if is_pqn_method(method) and not _nonnegative_variances(actor["batch_stats"]):
+        label = "PQN-IQL" if method == "pqn_iql" else "PQN-VDN"
+        raise ValueError(f"A {label} running variance is negative")
     display_name = details.get("metadata", {}).get("display_name")
     if not isinstance(display_name, str) or not display_name.strip():
         display_name = None
@@ -2315,10 +2940,10 @@ def _actor_system(details: dict[str, Any], actor: Tree) -> System:
             actor_input_schema=schema,
             parameter_sharing=sharing,
         )
-    if method == "pqn_vdn":
+    if is_pqn_method(method):
         return make_pqn_system(
             _pqn_network(actor),
-            name=display_name or "PQN-VDN",
+            name=display_name or ("PQN-IQL" if method == "pqn_iql" else "PQN-VDN"),
             epsilon=0.0,
             checkpoint=_inference_digest(details),
             input_scale=_actor_input_scale(details),
@@ -2326,6 +2951,26 @@ def _actor_system(details: dict[str, Any], actor: Tree) -> System:
             actor_input_schema=schema,
             parameter_sharing=sharing,
             normalization=normalization,
+        )
+    agent_model = _actor_agent_model(details)
+    active_hyper = _actor_hypermarl(details)
+    if agent_model is not None:
+        return make_model_ppo_system(
+            actor,
+            config=PPOConfig(
+                input_scale=_actor_input_scale(details),
+                spawn_frame=_actor_spawn_frame(details),
+                parameter_sharing=sharing,
+                messages=_actor_messages(details),
+                message_rounds=_actor_message_rounds(details),
+                agent_model=agent_model,
+                hypermarl=active_hyper,
+            ),
+            agent_model=agent_model,
+            method=method,
+            name=display_name,
+            checkpoint=_inference_digest(details),
+            greedy=_actor_greedy(details),
         )
     return make_ppo_system(
         actor,
@@ -2336,6 +2981,9 @@ def _actor_system(details: dict[str, Any], actor: Tree) -> System:
         spawn_frame=_actor_spawn_frame(details),
         actor_input_schema=schema,
         parameter_sharing=sharing,
+        messages=_actor_messages(details),
+        greedy=_actor_greedy(details),
+        hypermarl=active_hyper,
     )
 
 
@@ -2368,6 +3016,8 @@ def load_initial_actor(
     spawn_frame: str,
     parameter_sharing: str = "all",
     normalization: str = "batch_norm",
+    messages: str = "attention",
+    message_rounds: int = 1,
 ) -> tuple[System, dict[str, Any]]:
     """Load compatible built-in weights before a new training run opens files.
 
@@ -2375,8 +3025,10 @@ def load_initial_actor(
     file, a released model name (such as
     ``"MARL-BattleGrounds/tdm-season-0-qmix@final"``), its exact ``hf://``
     address or a local released-layout folder. Only its actor is imported. The
-    method, current actor schema, input scale, spawn frame, parameter sharing
-    and (for PQN-VDN) hidden normalization must match. For a folder,
+    method, current actor schema, input scale, spawn frame, parameter sharing,
+    (for PQN-VDN) hidden normalization and (for TarMAC) the message choice
+    (``messages``, default "attention") and round count (``message_rounds``,
+    default 1) must match. For a folder,
     load_system checks layout, dtypes, payload hashes and values. For a model
     file, portable_models.portable_actor_variables rebuilds the actor variables
     from the file's weights and checks them against the embedded original
@@ -2412,7 +3064,7 @@ def load_initial_actor(
         details = read_checkpoint_description(path)
     if _schema_method(details["schemas"]) != method:
         raise ValueError("Initial actor method differs from the new learner")
-    if details["schemas"] != checkpoint_schemas(method):
+    if details["schemas"] not in _current_schemas(method):
         raise ValueError("Initial actor schema differs from the installed learner")
     if _actor_input_scale(details) != input_scale:
         raise ValueError("Initial actor input_scale differs from the new learner")
@@ -2422,6 +3074,16 @@ def load_initial_actor(
         raise ValueError("Initial actor parameter_sharing differs from the new learner")
     if _actor_normalization(details) != _pqn_normalization(normalization):
         raise ValueError("Initial actor normalization differs from the new learner")
+    if _actor_messages(details) != tarmac_messages(messages):
+        raise ValueError("Initial actor messages differ from the new learner")
+    if _actor_message_rounds(details) != tarmac_message_rounds(message_rounds):
+        raise ValueError("Initial actor message_rounds differ from the new learner")
+    if _actor_agent_model(details) is not None:
+        raise ValueError("Initial actor has an agent model, which a new run cannot use")
+    if _actor_hypermarl(details) is not None:
+        raise ValueError(
+            "Initial actor has HyperMARL heads, which a new run cannot use"
+        )
     if model_file is not None:
         if _layout(actor) != details["actor_layout"]:
             raise ValueError("Initial actor weights differ from their saved layout")
@@ -2439,9 +3101,9 @@ def checkpoint_dependencies(method: str = "mappo") -> dict[str, str]:
 
     Parameters
     ----------
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "qmix", "pqn_vdn"}, \
-default="mappo"
-        Training method. QMIX also records Flashbax; PPO and PQN-VDN record
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac", "qmix", \
+"pqn_vdn", "pqn_iql"}, default="mappo"
+        Training method. QMIX also records Flashbax; PPO and PQN record
         exactly the historical set, so PPO identities keep their bytes.
 
     Returns

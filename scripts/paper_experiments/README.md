@@ -1,20 +1,114 @@
 # Reproduce the Paper
 
-This folder holds everything needed to repeat the paper's experiments with the
-public MARL-BGs API: the frozen search declarations, four launch scripts, the
-result tables and the write-ups. The [Hydra guide](../../docs/hydra.md) teaches
-the settings, overrides and studies these commands use.
+This folder covers the ten training runs of nine methods, their round robin,
+scenario, stranger and message games, the settings searches and the speed
+measurements. For each it holds the launch files, the result tables and the
+write-ups, all made with the public MARL-BGs API. The
+[Hydra guide](../../docs/hydra.md) teaches the settings, overrides and studies
+these commands use.
 
 | Path | What It Holds |
 |---|---|
+| [`tdm_baselines/`](tdm_baselines/) | Ten training runs of nine methods: launch files and scripts |
 | [`hyperparameter_search.md`](hyperparameter_search.md) | The six-method search: design, every decision and the results |
 | [`findings.md`](findings.md) | The five experiments that run as Hydra stages: method, results, limits |
+| [`speed/`](speed/) | Speed and memory of the simulator, evaluation, training and a whole run |
 | [`results/`](results/) | The result tables those write-ups cite |
 | [`hyperparameter_search/`](hyperparameter_search/) | The search's frozen declarations (never edited) |
-| `prepare.py`, `train.py`, `select.py`, `analyze.py` | Launchers for the search's protocol, training, selection and analysis |
+| `prepare.py`, `train.py`, `select_checkpoints.py`, `analyze.py` | Launchers for the search's protocol, training, selection and analysis |
 
 Install the `training` and `hydra` extras. Every launcher prints its settings
 without starting work: `python scripts/paper_experiments/train.py --help`.
+
+## The Ten Training Runs of Nine Methods
+
+[`tdm_baselines/`](tdm_baselines/) holds the settings searches, the 90 training
+runs, their games on the test maps and every table and figure made from them.
+`make_tables.py --help` lists the tables.
+
+### Play the Games Again
+
+The trained teams are on Hugging Face; PQN-IQL's follow on January 1, 2027. These
+commands download them, play the
+games and read them into result files of your own, here under `/data/ten-runs`:
+
+```bash
+cd scripts/paper_experiments/tdm_baselines
+export XLA_FLAGS=--xla_gpu_deterministic_ops=true
+python make_field.py /data/ten-runs/teams
+python round_robin.py /data/ten-runs/teams/field.json /data/ten-runs/round-robin
+python collect_games.py round-robin /data/ten-runs/round-robin \
+  /data/ten-runs/teams/field.json /data/ten-runs/results
+python make_tables.py ranking --results /data/ten-runs/results
+```
+
+| Games | Command | RTX 5090 Time | Disk Space |
+|---|---|---|---|
+| Round robin, 400,500 games | `round_robin.py FIELD OUTPUT` | 5.1 hours | 24 GB |
+| Scenarios, 204,800 games | `extra_games.py scenarios FIELD OUTPUT` | 0.2 hours | 5 GB |
+| Strangers, 891,000 games | `extra_games.py strangers FIELD OUTPUT` | 1.3 hours | 3 GB |
+| Messages, 280,000 games | `extra_games.py messages FIELD OUTPUT` | 0.5 hours | 17 GB |
+
+The last three times are for two processes that share one card. `collect_games.py`
+reads each of them under the same name as `extra_games.py`.
+`make_field.py` also writes `tournament.json`, which plays the same field with
+`python -m marl_battlegrounds tournament --config` and keeps its Elo table.
+After the last game, that command computes the ratings and their intervals for about
+10 minutes on the processor and prints nothing meanwhile.
+A stopped command starts again where it stopped, and `--part 1/2` with
+`--part 2/2` shares the work between two processes or cards. In XLA's
+deterministic mode the same card model, code and JAX version repeat every game;
+another card can turn some games the other way.
+
+### Train the Methods Again
+
+`tdm_baselines/final/` has one launch file per method with its ten seeds, and
+`tdm_baselines/search/` has the settings searches:
+
+```bash
+XLA_PYTHON_CLIENT_PREALLOCATE=false python -m marl_battlegrounds study start \
+  --config scripts/paper_experiments/tdm_baselines/final/happo.yaml \
+  --output-dir /data/ten-runs/happo
+python -m marl_battlegrounds study status /data/ten-runs/happo --progress --follow
+```
+
+A run of 250,675,200 game steps takes 1.3 to 2.6 hours on one RTX 5090, by
+method, and a study trains its seeds one after another. The training opponents
+are saves of the six Season 0 models, which the first start downloads. Training
+runs in XLA's normal mode, so a new run follows the same recipe but does not end
+with the same weights. `collect_games.py curves RESULTS happo=/data/ten-runs/happo`
+reads the validation checks of finished studies.
+
+### Measure the Speed Again
+
+[`speed/`](speed/) times the simulator, evaluation, training and a whole run on your
+card and adds its rows to one CSV file. The paper's is
+[`results/speed_rtx5090.csv`](results/speed_rtx5090.csv).
+
+```bash
+cd scripts/paper_experiments/speed
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export XLA_FLAGS="--xla_gpu_enable_pdl=false --xla_gpu_enable_pdl_launch=false"
+python measure_simulator.py 1024 speed.csv
+python measure_training.py mappo 512 speed.csv --run-dir /data/speed/mappo
+python measure_training.py happo 512 speed.csv --run-dir /data/speed/happo \
+  --full-run --updates 611 --warm-up 90
+python measure_evaluation.py 1024 speed.csv --team TEAM --opponent OPPONENT
+```
+
+The first command plays 1,024 parallel games with random legal actions and builds every
+agent's observations at every tick. The second trains recurrent MAPPO for 40 updates with
+the paper's settings and opponents. The third also keeps the paper's saves and
+validation checks and computes the time of a whole run. The fourth plays two saved teams
+on the five test maps, 1,024 games at a time; `field.json` above lists the folders of the
+90 teams. Start each measurement in its own process, because the memory column is the
+peak of the whole process.
+
+`--runs-at-once 2` in the second command trains two equal runs on the card at the same
+time and counts only the updates that both shared. Start NVIDIA's MPS service first
+(`nvidia-cuda-mps-control -d`), so that the runs do not take turns. In the paper's file the
+`program` column names each measurement; `training, paper, run 1 of 2` is the first of
+two runs that shared the card.
 
 ## The Six-Method Hyperparameter Search
 
@@ -29,8 +123,9 @@ source changes under them.
 
 Retraining follows the same recipes but does not give the same weights:
 training runs in XLA's normal GPU mode, where sums can round differently from
-run to run. The tournament runs in deterministic mode, so the released models
-repeat the reported tournament game for game.
+run to run. The tournament ran in deterministic mode, so with MARL-BGs 1.0.4
+(JAX 0.10.1) the released models repeat the reported tournament game for game.
+Version 1.1.0 uses a newer JAX: it repeats its own games, but not those.
 
 | File in `hyperparameter_search/` | Step | What It Holds |
 |---|---|---|
@@ -45,7 +140,12 @@ All steps write under one search root, here `/data/hyperparameter-search`, with
 one folder per step: `shapes-and-ppo/`, `q-settings/`, `ff-mappo-levers/`,
 `250m/` and `tournament-250m/` (and `opponents/` for the bundle). Leave out
 `opponent_bundle` and `prepare.py` downloads the released training opponents from
-Hugging Face into `OUTPUT_DIR/opponents/` and checks them the same way.
+Hugging Face into `OUTPUT_DIR/opponents/training-opponents/` and checks them the
+same way. Pass that folder as `opponent_bundle` in the later steps.
+
+The launch files name the GPUs we used. Before each `study start`, put the ids of
+your own GPUs under `resources` in that step's `protocol/study.yaml`;
+`nvidia-smi --query-gpu=uuid --format=csv,noheader` prints them.
 
 ### Step 1: Shapes and PPO Recipes (54 Runs, About 45 GPU-Hours)
 
@@ -139,8 +239,8 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_FLAGS=--xla_gpu_deterministic_ops=true \
 ```
 
 The deterministic flag makes two runs of the same field play the same games on
-the same hardware and software; keep the default of 128 games at a time to
-repeat ours exactly (see "Same Seed, Same Game" in the
+the same hardware and software. To repeat the reported games exactly, use MARL-BGs 1.0.4
+(JAX 0.10.1) and keep the default of 128 games at a time (see "Same Seed, Same Game" in the
 [evaluation guide](../../docs/evaluation.md)). The run folder holds
 `tournament_results.csv` (Elo with its 95% interval, wins, draws and losses),
 `matchup_results.csv`, `map_results.csv`, `match_results.csv` and

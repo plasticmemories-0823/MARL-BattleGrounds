@@ -11,11 +11,14 @@ games. Another valid export at the selected path must fail before any game
 writer is created or recovered. Returned summaries cannot hide a different
 actor, and final exports must match their completed learner descriptions.
 Fresh processes check CPU metadata placement, restoration after errors, lazy
-status and the separate CPU controller and GPU worker environments. Declaring
+status and the separate CPU controller and GPU worker environments. Identity
+readers also work when JAX_PLATFORMS=cuda leaves out the CPU backend. Declaring
 settings uses host-only config owners and must not import numerical readers.
 The declaration pins red_zone_depth 0.0 (the study's one-point scoring), every
 training config and assessment request carries it, assessment plays at the
 request's depth, and a summary at another depth is rejected unpublished.
+A resumed study drops the old stop reason, a second fault shows its own, and an
+expired resume shows the deadline.
 """
 
 from __future__ import annotations
@@ -519,11 +522,24 @@ def test_infrastructure_failure_stops_before_selection_and_can_resume(
     with pytest.raises(OSError, match="writer"):
         search.execute_search(root)
     assert len(calls) == 2
-    assert search._read(root / "study.json")["status"] == "incomplete"
+    stopped = search._read(root / "study.json")
+    assert stopped["status"] == "incomplete"
+    assert stopped["error"].startswith("OSError: ")
     assert not (root / "final_selection.json").exists()
     original_clock = search._read(root / "launch_time.json")
+
+    def second_fault(*args: object, **kwargs: object) -> None:
+        assert "error" not in search._read(root / "study.json")
+        raise OSError("second fault")
+
+    monkeypatch.setattr(search, "_run_job", second_fault)
+    with pytest.raises(OSError, match="second fault"):
+        search.execute_search(root)
+    stopped = search._read(root / "study.json")
+    assert stopped["error"] == "OSError: second fault"
     monkeypatch.setattr(search, "_run_job", _fake_worker(calls))
     assert search.execute_search(root)["status"] == "complete"
+    assert "error" not in search._read(root / "study.json")
     assert calls.count(order[0]["name"]) == 1
     assert search._read(root / "launch_time.json") == original_clock
 
@@ -582,8 +598,13 @@ def test_changed_or_expired_clock_cannot_start_a_worker(
     for key in ("started_at_seconds", "numerical_deadline", "hard_deadline"):
         clock[key] -= 100_000
     atomic_json(root / "launch_time.json", clock)
-    atomic_json(root / "study.json", {"status": "starting", "jobs": {}, **clock})
-    assert search.execute_search(root)["status"] == "incomplete"
+    atomic_json(
+        root / "study.json",
+        {"status": "incomplete", "error": "OSError: old", "jobs": {}, **clock},
+    )
+    expired = search.execute_search(root)
+    assert expired["status"] == "incomplete"
+    assert expired["error"] == "Original numerical deadline reached"
     assert calls == []
 
 
@@ -870,7 +891,7 @@ def test_cli_reserves_complete_cleanup_before_declared_deadline(
     assert environment["XLA_PYTHON_CLIENT_PREALLOCATE"] == "false"
     if action == "job":
         assert environment["CUDA_VISIBLE_DEVICES"] == "GPU-test"
-        assert environment["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.85"
+        assert environment["XLA_CLIENT_MEM_FRACTION"] == "0.85"
         assert environment["JAX_COMPILATION_CACHE_DIR"] == str(
             tmp_path / "compilation-cache"
         )
@@ -916,6 +937,28 @@ assert 'jax' not in sys.modules
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_identity_readers_need_no_cpu_backend(
+    actor_exports: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jax
+
+    from marl_battlegrounds.training import study
+
+    expected = search._actor_identity(actor_exports[0])
+    devices = cast(list[object], jax.devices())
+
+    def without_cpu(backend: str | None = None) -> list[object]:
+        if backend == "cpu":
+            raise RuntimeError("Unknown backend cpu")
+        return devices
+
+    monkeypatch.setattr(jax, "devices", without_cpu)
+    assert search._actor_identity(actor_exports[0]) == expected
+    # The reader of learner checkpoints gets as far as naming the wrong kind.
+    with pytest.raises(ValueError, match="requires a full learner checkpoint"):
+        study._checkpoint_identity(str(actor_exports[0]))
 
 
 @pytest.mark.parametrize(

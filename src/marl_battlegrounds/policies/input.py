@@ -6,10 +6,11 @@ build_actor_input provides the compatible all-actor route with default permissio
 A source is another actor's sensor row; it is not access to hidden Core state.
 Policy masks and random keys remain separate arguments.
 
-The optional mirror helpers reflect one team's permitted view and its move
-choices about the map's vertical centerline, so a method can always see the
-game as if its team started on one bank. They are an input convention a method
-may adopt; Core, the evaluator and the tournament never apply them.
+The optional mirror helpers reflect one team's permitted view (or any agent's base
+observation, for training targets) and its move choices about the map's vertical
+centerline, so a method can always see the game as if its team started on one bank.
+They are an input convention a method may adopt; Core, the evaluator and the tournament
+never apply them.
 obstacle_mirror_partners is the one quadratic piece, the per-table check of
 which obstacle rows already have their mirror image present; a caller whose
 rows share one table per game computes it once per game and passes it in.
@@ -28,6 +29,8 @@ from marl_battlegrounds.core.types import (
     AGENT_FEATURE_ALIVE,
     AGENT_FEATURE_X,
     CONTEXT_FEATURE_MAP_WIDTH,
+    OBJECTIVE_FEATURE_IS_ACTIVE,
+    OBJECTIVE_FEATURE_X,
     OBSTACLE_FEATURE_ACTIVE,
     OBSTACLE_FEATURE_HEIGHT,
     OBSTACLE_FEATURE_RADIUS,
@@ -40,6 +43,7 @@ from marl_battlegrounds.core.types import (
     ActionMask,
     EnvConfig,
     Observation,
+    PreviousTimestepActionObservation,
 )
 from marl_battlegrounds.policies.shared_obs import (
     SharedObsSensorSourceBankV2,
@@ -326,14 +330,27 @@ def _historical_team_on_right(  # pyright: ignore[reportUnusedFunction]
     return own_x > width / 2
 
 
-def _reflect_unit_rows(rows: Array, width: Array, flag: Array) -> Array:
-    """Reflect the x column of active 58-wide unit rows in flagged actors' views."""
-    x = rows[..., AGENT_FEATURE_X]
-    present = rows[..., AGENT_FEATURE_ACTIVE] > 0
+def _reflect_rows(
+    rows: Array,
+    width: Array,
+    flag: Array,
+    *,
+    active: int = AGENT_FEATURE_ACTIVE,
+    x_column: int = AGENT_FEATURE_X,
+) -> Array:
+    """Reflect the x column of active rows in flagged actors' views.
+
+    rows has the actors' leading shape plus any row axes and a feature axis;
+    active and x_column name its active-flag and x columns, the 58-wide unit
+    rows' by default (objective rows pass OBJECTIVE_FEATURE_IS_ACTIVE and
+    OBJECTIVE_FEATURE_X). A row is reflected, x becoming width minus x, when
+    its actor is flagged and its active column is above 0; every other value
+    is kept, so inactive and all-zero rows stay as they are.
+    """
+    x = rows[..., x_column]
+    present = rows[..., active] > 0
     select = _trail(flag, x.ndim) & present
-    return rows.at[..., AGENT_FEATURE_X].set(
-        jnp.where(select, _trail(width, x.ndim) - x, x)
-    )
+    return rows.at[..., x_column].set(jnp.where(select, _trail(width, x.ndim) - x, x))
 
 
 _OBSTACLE_MATCH_TOLERANCE = 1e-3
@@ -465,6 +482,114 @@ def _permute_moves(values: Array, flag: Array) -> Array:
     )
 
 
+def _mirror_previous_actions(
+    previous: PreviousTimestepActionObservation, flag: Array
+) -> PreviousTimestepActionObservation:
+    """Mirror the move columns of action rows for flagged views.
+
+    Parameters
+    ----------
+    previous : PreviousTimestepActionObservation
+        Action rows with leading shape L, then (5, part size) per field: last
+        tick's actions from an observation, or the current-action oracle's handed
+        rows.
+    flag : Array
+        Boolean array of shape L. True selects a view that ``mirror_team_view``
+        reflects.
+
+    Returns
+    -------
+    PreviousTimestepActionObservation
+        The same rows with both move fields reordered by MOVE_MIRROR in flagged
+        views. Target and Ultimate rows, and unflagged views, are unchanged.
+    """
+    return previous._replace(
+        ally_previous_timestep_move_actions_one_hot=_permute_moves(
+            previous.ally_previous_timestep_move_actions_one_hot, flag
+        ),
+        enemy_previous_timestep_move_actions_one_hot=_permute_moves(
+            previous.enemy_previous_timestep_move_actions_one_hot, flag
+        ),
+    )
+
+
+def mirror_observation(
+    observation: Observation,
+    flag: Array,
+    *,
+    obstacle_partners: Array | None = None,
+) -> Observation:
+    """Reflect flagged observation rows about the map's centerline.
+
+    Parameters
+    ----------
+    observation : Observation
+        Observation rows with any leading shape L, for example (B, 5) or
+        (T, B, 10). Rows are treated independently.
+    flag : Array
+        Boolean array of shape L. True rows are reflected; False rows are
+        returned unchanged. A row need not be reflected for its own spawn side:
+        a learner that plays in a reflected view reflects another agent's row
+        with its own flag, so the row is in the frame the learner sees.
+    obstacle_partners : Array or None, default=None
+        As in mirror_team_view, for these rows' own obstacle tables.
+
+    Returns
+    -------
+    Observation
+        The reflected rows, as mirror_team_view documents for an actor's own
+        observation.
+
+    Raises
+    ------
+    TypeError, ValueError
+        As in mirror_team_view.
+
+    Notes
+    -----
+    Single owner of base ``Observation`` centerline reflection (called by
+    ``mirror_actor_input`` and ``mirror_team_view``, reusing ``_reflect_rows``,
+    ``_reflect_obstacles``, ``_mirror_previous_actions``, and
+    ``_reflect_pads``). Pure JAX; works under jit and vmap with no host work.
+    """
+    leading = observation.self_features.shape[:-1]
+    _check_flag(flag, leading)
+    width = observation.context_features[..., CONTEXT_FEATURE_MAP_WIDTH]
+    table = observation.map_obstacle_features
+    if obstacle_partners is None:
+        partners = obstacle_mirror_partners(table, width)
+    else:
+        if obstacle_partners.dtype != jnp.bool_:
+            raise TypeError("obstacle_partners must be a Boolean array.")
+        if obstacle_partners.shape != table.shape[:-1]:
+            raise ValueError(
+                "obstacle_partners must have the actors' leading shape plus (32,)."
+            )
+        partners = obstacle_partners
+    previous = observation.previous_timestep_actions
+    return observation._replace(
+        self_features=_reflect_rows(observation.self_features, width, flag),
+        ally_unit_features=_reflect_rows(observation.ally_unit_features, width, flag),
+        enemy_unit_features=_reflect_rows(observation.enemy_unit_features, width, flag),
+        map_obstacle_features=_reflect_obstacles(table, width, flag, partners),
+        objective_features=_reflect_rows(
+            observation.objective_features,
+            width,
+            flag,
+            active=OBJECTIVE_FEATURE_IS_ACTIVE,
+            x_column=OBJECTIVE_FEATURE_X,
+        ),
+        previous_timestep_actions=_mirror_previous_actions(previous, flag),
+        spawn_lifecycle=observation.spawn_lifecycle._replace(
+            spawn_pad_positions_by_agent_by_team=_reflect_pads(
+                observation.spawn_lifecycle.spawn_pad_positions_by_agent_by_team,
+                width,
+                flag,
+            )
+        ),
+    )
+
+
 def mirror_team_view(
     actors: ActorInput,
     mask: ActionMask,
@@ -472,7 +597,7 @@ def mirror_team_view(
     *,
     obstacle_partners: Array | None = None,
 ) -> tuple[ActorInput, ActionMask]:
-    """Reflect flagged actors' Team Deathmatch view and move mask about the centerline.
+    """Reflect flagged actors' view and move mask about the map's centerline.
 
     Parameters
     ----------
@@ -497,8 +622,10 @@ def mirror_team_view(
     -------
     tuple[ActorInput, ActionMask]
         Reflected copies. In flagged rows the x column of every active unit row
-        (self, allies, enemies and shared-sensor rows) becomes map width minus
-        x, every spawn pad's x is reflected, an active obstacle row whose
+        (self, allies, enemies and shared-sensor rows) and of every active
+        objective row (flags, flag homes and hills, in the actor's own rows and
+        the shared sources') becomes map width minus x, every spawn pad's x is
+        reflected, an active obstacle row whose
         mirror image is not already in the table has x reflected and its angle
         negated while a row whose mirror image is present (itself included)
         stays as authored, and the ally and enemy previous-move one-hots and
@@ -507,9 +634,11 @@ def mirror_team_view(
         mirror images, the obstacle table is therefore unchanged and both
         spawn ends encode identically. Every other field is returned
         by reference: targets and Ultimates are roster relations, the joint
-        combat mask is frame-free, context and lifecycle fields carry no x, and
-        objective features are zero in Team Deathmatch. All-zero hidden rows,
-        unavailable sources and unused obstacles stay zero.
+        combat mask is frame-free, and context and lifecycle fields carry no x.
+        Objective rows keep their order: hill rows are already by side, and a
+        flag carrier's one-hot names unit rows, which keep their slots. All-zero
+        hidden rows, inactive objective rows (every objective row in Team
+        Deathmatch), unavailable sources and unused obstacles stay zero.
 
     Raises
     ------
@@ -521,7 +650,14 @@ def mirror_team_view(
 
     Notes
     -----
-    Pure JAX; works under jit and vmap with no host work. The map width comes
+    An unused roster slot has map width 0 but keeps the game's obstacle rows, so its
+    flag should be False: reflected about width 0, those rows mean nothing.
+
+    Single owner of base ``Observation`` centerline reflection (called by
+    ``mirror_actor_input`` and ``mirror_team_view``, reusing ``_reflect_rows``,
+    ``_reflect_obstacles``, ``_mirror_previous_actions``, and
+    ``_reflect_pads``). Pure JAX; works under jit and vmap with no host work.
+    The map width comes
     from each actor's own context features and the reflection line is half of
     it. Reflected coordinates carry float32 rounding; the move permutations are
     exact. Rows keep their slots; obstacle rows are matched against their own
@@ -532,54 +668,34 @@ def mirror_team_view(
     elementwise over the permitted view; the obstacle matching is the only
     quadratic part, and obstacle_partners lets a caller pay it once per game.
     """
-    observation = actors.observation
-    leading = observation.self_features.shape[:-1]
-    _check_flag(flag, leading)
-    width = observation.context_features[..., CONTEXT_FEATURE_MAP_WIDTH]
-    table = observation.map_obstacle_features
-    if obstacle_partners is None:
-        partners = obstacle_mirror_partners(table, width)
-    else:
-        if obstacle_partners.dtype != jnp.bool_:
-            raise TypeError("obstacle_partners must be a Boolean array.")
-        if obstacle_partners.shape != table.shape[:-1]:
-            raise ValueError(
-                "obstacle_partners must have the actors' leading shape plus (32,)."
-            )
-        partners = obstacle_partners
-    previous = observation.previous_timestep_actions
-    observation = observation._replace(
-        self_features=_reflect_unit_rows(observation.self_features, width, flag),
-        ally_unit_features=_reflect_unit_rows(
-            observation.ally_unit_features, width, flag
-        ),
-        enemy_unit_features=_reflect_unit_rows(
-            observation.enemy_unit_features, width, flag
-        ),
-        map_obstacle_features=_reflect_obstacles(table, width, flag, partners),
-        previous_timestep_actions=previous._replace(
-            ally_previous_timestep_move_actions_one_hot=_permute_moves(
-                previous.ally_previous_timestep_move_actions_one_hot, flag
-            ),
-            enemy_previous_timestep_move_actions_one_hot=_permute_moves(
-                previous.enemy_previous_timestep_move_actions_one_hot, flag
-            ),
-        ),
-        spawn_lifecycle=observation.spawn_lifecycle._replace(
-            spawn_pad_positions_by_agent_by_team=_reflect_pads(
-                observation.spawn_lifecycle.spawn_pad_positions_by_agent_by_team,
-                width,
-                flag,
-            )
-        ),
+    reflected = mirror_actor_input(actors, flag, obstacle_partners=obstacle_partners)
+    return reflected, mask._replace(move_mask=_permute_moves(mask.move_mask, flag))
+
+
+def mirror_actor_input(
+    actors: ActorInput, flag: Array, *, obstacle_partners: Array | None = None
+) -> ActorInput:
+    """Reflect flagged actors' permitted views; mirror_team_view without the mask.
+
+    Parameters, errors and results are mirror_team_view's, for its actors part.
+    """
+    width = actors.observation.context_features[..., CONTEXT_FEATURE_MAP_WIDTH]
+    observation = mirror_observation(
+        actors.observation, flag, obstacle_partners=obstacle_partners
     )
     bank = actors.source_bank._replace(
-        unit_features_by_source_and_candidate=_reflect_unit_rows(
+        unit_features_by_source_and_candidate=_reflect_rows(
             actors.source_bank.unit_features_by_source_and_candidate, width, flag
-        )
+        ),
+        objective_features_by_source=_reflect_rows(
+            actors.source_bank.objective_features_by_source,
+            width,
+            flag,
+            active=OBJECTIVE_FEATURE_IS_ACTIVE,
+            x_column=OBJECTIVE_FEATURE_X,
+        ),
     )
-    reflected = ActorInput(observation, bank, actors.source_availability)
-    return reflected, mask._replace(move_mask=_permute_moves(mask.move_mask, flag))
+    return ActorInput(observation, bank, actors.source_availability)
 
 
 def mirror_move(move: Array, flag: Array) -> Array:
@@ -591,7 +707,8 @@ def mirror_move(move: Array, flag: Array) -> Array:
         Integer move categories 0..8 with any shape L.
     flag : Array
         Boolean array of shape L, or broadcastable to it. True rows are mapped
-        through MOVE_MIRROR; False rows are returned unchanged.
+        through MOVE_MIRROR; False rows are returned unchanged. A move outside 0..8
+        is returned unchanged in both, so the game refuses it on either side.
 
     Returns
     -------
@@ -608,7 +725,8 @@ def mirror_move(move: Array, flag: Array) -> Array:
         raise TypeError("Move categories must be an integer array.")
     if flag.dtype != jnp.bool_:
         raise TypeError("The mirror flag must be a Boolean array.")
-    return jnp.where(flag, MOVE_MIRROR[move].astype(move.dtype), move)
+    known = (move >= 0) & (move < MOVE_MIRROR.shape[0])
+    return jnp.where(flag & known, MOVE_MIRROR[move].astype(move.dtype), move)
 
 
 __all__ = (

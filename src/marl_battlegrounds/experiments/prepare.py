@@ -3,7 +3,7 @@
 Three routes write a protocol/ folder that later stages read:
 
 - analysis_software_check copies labelled synthetic saved results.
-- software_check verifies the frozen opponent pool and writes a six-method
+- software_check verifies the frozen opponent pool and writes an every-method
   wiring-check declaration with small settings.
 - declared_study verifies an opponent bundle against a committed list of
   expected identities, binds a committed study declaration's public opponent
@@ -37,6 +37,7 @@ from typing import Any, cast
 # Import the optional adapter first for its clear installation error.
 # isort: off
 from marl_battlegrounds.experiments.hydra import prepare_hydra, resolve_training_config
+from marl_battlegrounds.policies import BUILTIN_POLICY_NAMES
 
 import hydra
 from hydra.utils import to_absolute_path
@@ -250,7 +251,7 @@ def _publish_protocol(root: Path, records: Mapping[str, str]) -> Path:
 
 
 def prepare_software_check(opponent_bundle: str | Path, output_dir: str | Path) -> Path:
-    """Prepare the six-method wiring check from an explicit frozen opponent pool.
+    """Prepare the every-method wiring check from an explicit frozen opponent pool.
 
     opponent_bundle names a local folder containing pool.json and its declared
     actors. Verify the selected eight identities and three scripted names before
@@ -262,9 +263,9 @@ def prepare_software_check(opponent_bundle: str | Path, output_dir: str | Path) 
     refused before any write. Load only the validator to obtain its panel identity;
     run no games or learning. Use JAX_PLATFORMS=cpu for this preparation command.
     Missing/corrupt inputs raise before publication. These fixed small settings
-    test software and are never presented as paper hyperparameters. The four
-    PPO methods use combat_support_reward; QMIX and PQN-VDN, which train on one
-    team reward, use its team form combat_support_team_reward. The bundle check
+    test software and are never presented as paper hyperparameters. MAPPO, IPPO,
+    their feedforward forms, HAPPO and TarMAC use combat_support_reward; QMIX
+    and PQN-VDN use its team form combat_support_team_reward. The bundle check
     and publication are shared with prepare_declared_study.
     """
     from marl_battlegrounds.experiments.hydra import (
@@ -305,11 +306,21 @@ def prepare_software_check(opponent_bundle: str | Path, output_dir: str | Path) 
         panel = training.create_panel(opponents=[validator], output_dir=temporary)
     relative = {
         name: os.path.relpath(value, destination)
-        if name not in ("tdm-alpha", "tdm-beta", "tdm-gamma")
+        if name not in BUILTIN_POLICY_NAMES
         else value
         for name, value in references.items()
     }
-    order = ("mappo", "ff_mappo", "ippo", "ff_ippo", "qmix", "pqn_vdn")
+    order = (
+        "mappo",
+        "ff_mappo",
+        "ippo",
+        "ff_ippo",
+        "happo",
+        "tarmac",
+        "qmix",
+        "pqn_vdn",
+        "pqn_iql",
+    )
     if set(order) != set(TRAINING_METHODS):
         raise ValueError("Software-check method census differs from training methods")
     cases: list[dict[str, Any]] = []
@@ -372,7 +383,7 @@ def prepare_software_check(opponent_bundle: str | Path, output_dir: str | Path) 
         )
     study = {
         "schema_version": 1,
-        "name": "Six Method Software Check",
+        "name": "Built-In Method Software Check",
         "failure_policy": "stop",
         "cases": cases,
     }
@@ -517,8 +528,8 @@ def _same_setting(cases: Sequence[Mapping[str, Any]], name: str, default: Any) -
 
     cases are declared training cases; name is a TrainConfig field; default
     is used where a case omits it (the API default). Grouping and checkpoint
-    selection compare runs on one panel, map list, depth and game count, so
-    the values must agree. Raise ValueError when they differ.
+    selection compare runs on one mode, panel, map list, depth and game count,
+    so the values must agree. Raise ValueError when they differ.
     """
     values = {
         json.dumps(case["config"].get(name, default), sort_keys=True) for case in cases
@@ -547,10 +558,11 @@ def prepare_declared_study(
     - study.yaml: the declaration with every actor name bound to its checked
       folder, as a path relative to protocol/ (runtime.opponents and
       runtime.validation_opponents). Scripted names stay names. Nothing else
-      changes.
+      changes; a runtime.matchmaking descriptor is kept as declared.
     - grouping.yaml: schema 2, point margin, the shared validation maps, the
-      panel's opponent labels and digest, one group per case with one unit per
-      seed, and run folders ../study/cases/<case>--seed-<seed>/run. A
+      panel's opponent labels and digest, the shared resolved Red Zone depth,
+      the task when it is not Team Deathmatch, one group per case with one
+      unit per seed, and run folders ../study/cases/<case>--seed-<seed>/run. A
       recipe_selection file adds its declared recipe picks.
     - checkpoint-selection.yaml: rule point_margin with the shared
       confirmation_seed_pairs.
@@ -564,12 +576,16 @@ def prepare_declared_study(
     declaration : str or Path
         Committed JSON or YAML study declaration (training.run_study format).
         Every case must be a training case. It must not bind runtime.opponents
-        itself, and must not use config.validation_opponents or
+        itself; it may give runtime.matchmaking (a factory and kwargs, such
+        as an opponent schedule), copied unchanged. It must not use
+        config.validation_opponents or
         config.validation_panel. Its config.opponents names must be exactly the
         expected members with the "training" role; its
         runtime.validation_opponents must list exactly the "validation"
-        members in the expected order. Every case must share validation_maps,
-        red_zone_depth and confirmation_seed_pairs.
+        members in the expected order. Every case must share task,
+        validation_maps, red_zone_depth and confirmation_seed_pairs; an omitted
+        or null red_zone_depth means the task's default (5.0 for "tdm", 0.0
+        for "ctf"), so a study never mixes modes or depths.
     opponent_bundle : str or Path
         Local bundle folder with pool.json and the actor folders it names. Its
         members must match the expected opponents one for one, in order.
@@ -613,7 +629,7 @@ def prepare_declared_study(
 
     See Also
     --------
-    prepare_software_check : The small six-method wiring check.
+    prepare_software_check : The small every-method wiring check.
     marl_battlegrounds.training.preview_study : Lists the prepared runs.
     """
     from marl_battlegrounds.experiments.hydra import (
@@ -622,6 +638,7 @@ def prepare_declared_study(
 
     bundle, root = _preparation_paths(opponent_bundle, output_dir)
     from marl_battlegrounds import training
+    from marl_battlegrounds._task_settings import DEFAULT_RED_ZONE_DEPTHS
     from marl_battlegrounds.training._launch import read_declaration
     from marl_battlegrounds.training.checkpoints import runtime_identity
     from marl_battlegrounds.training.validation import VALIDATION_MAPS
@@ -679,13 +696,14 @@ def prepare_declared_study(
         if not isinstance(config, dict) or not isinstance(runtime, dict):
             raise ValueError(f"Case {case.get('id')} needs config and runtime objects")
         config, runtime = cast(dict[str, Any], config), cast(dict[str, Any], runtime)
-        if set(runtime) != {"validation_opponents"} or any(
+        if set(runtime) - {"matchmaking"} != {"validation_opponents"} or any(
             config.get(name) is not None
             for name in ("validation_opponents", "validation_panel")
         ):
             raise ValueError(
                 f"Case {case.get('id')} must name its panel only in "
-                "runtime.validation_opponents; preparation binds opponents"
+                "runtime.validation_opponents (runtime.matchmaking is the only "
+                "other runtime key); preparation binds opponents"
             )
         opponents = config.get("opponents")
         if (
@@ -708,13 +726,26 @@ def prepare_declared_study(
                 if name in relative and relative[name] != name
             },
             "validation_opponents": [relative[name] for name in panel_names],
+            **(
+                {"matchmaking": runtime["matchmaking"]}
+                if "matchmaking" in runtime
+                else {}
+            ),
         }
     cases = cast(list[dict[str, Any]], cases)
     # The study owner checks every setting, ID, seed and resource now. Preview
     # only parses paths; the bound paths were checked above.
     training.preview_study(study, output_dir=root / "study")
     maps = _same_setting(cases, "validation_maps", list(VALIDATION_MAPS))
-    depth = _same_setting(cases, "red_zone_depth", 5.0)
+    task = _same_setting(cases, "task", "tdm")
+    # An omitted or null depth means the task's own default, as in TrainConfig.
+    depths = {
+        float(DEFAULT_RED_ZONE_DEPTHS[task] if value is None else value)
+        for value in (case["config"].get("red_zone_depth") for case in cases)
+    }
+    if len(depths) != 1:
+        raise ValueError("Every case must declare the same red_zone_depth")
+    (depth,) = depths
     pairs = _same_setting(cases, "confirmation_seed_pairs", 50)
     # The shared panel owner determines labels and identity. Its path is not part
     # of the digest; each run independently creates the same declared panel.
@@ -751,7 +782,8 @@ def prepare_declared_study(
         "maps": maps,
         "opponents": [member.name for member in panel.members],
         "panel_digest": panel.digest,
-        "red_zone_depth": float(depth),
+        "red_zone_depth": depth,
+        **({} if task == "tdm" else {"task": task}),
         "runs": run_rows,
         "comparisons": [],
     }

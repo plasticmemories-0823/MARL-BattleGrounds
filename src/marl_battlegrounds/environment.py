@@ -23,17 +23,22 @@ from jax import Array
 from jax.core import Tracer
 from numpy.typing import NDArray
 
+from marl_battlegrounds._task_settings import TaskName, check_task_name
 from marl_battlegrounds.core import env as core
 from marl_battlegrounds.core.types import (
     MAX_AGENT_SLOTS,
+    TASK_MODE_CTF,
+    TASK_MODE_KOTH,
     TEAM_A_ID,
     TEAM_B_ID,
     Action,
     ActionMask,
+    CaptureTheFlagTransitionFacts,
     DoneFlags,
     EnvConfig,
     EnvState,
     Info,
+    KingOfTheHillsTransitionFacts,
     Observation,
     Reward,
 )
@@ -55,7 +60,7 @@ from marl_battlegrounds.evaluation._replays.replay_capture import (
     capture_packets,
 )
 from marl_battlegrounds.evaluation.evaluation_conditions import OMITTED, Omitted
-from marl_battlegrounds.evaluation.metric_catalog import FULL_METRIC_NAMES
+from marl_battlegrounds.evaluation.metric_catalog import metric_columns_for_task_mode
 from marl_battlegrounds.policies.actor import (
     ActorAction,
     build_joint_action_from_actor_actions,
@@ -76,12 +81,13 @@ from marl_battlegrounds.spaces import (
     observation_space as describe_observation_space,
 )
 from marl_battlegrounds.tasks import (
-    DEFAULT_TDM_RED_ZONE_DEPTH,
+    TASK_MODES,
     AgentClassName,
     TDMScenario,
     balanced_spawn_configs,
     canonical_tournament_rosters,
-    make_standard_team_deathmatch_config,
+    check_config_task,
+    make_standard_config,
     prepare_exact_env_config,
 )
 
@@ -243,11 +249,20 @@ class TrainingFacts(NamedTuple):
         Float32 (10,) health immediately after combat, before regeneration.
         Environment always supplies it. None means an older manual constructor
         did not supply this fact; recipes requiring it reject that input.
+    capture_the_flag_facts : CaptureTheFlagTransitionFacts or None, default=None
+        Core's whole Capture the Flag record for this transition (pickups,
+        drops, returns, captures, timer returns, outcome). A Capture the Flag
+        handle always supplies it; every other handle leaves it None, so its
+        rollouts store nothing new. Recipes that need it reject None.
+    king_of_the_hills_facts : KingOfTheHillsTransitionFacts or None, default=None
+        Core's whole King of the Hills record, supplied the same way on a King
+        of the Hills handle and None elsewhere.
 
     Notes
     -----
     This immutable tuple selects existing arrays without copying or changing
-    them. It retains 391 numerical bytes per game per step when returned.
+    them. It retains 391 numerical bytes per game per step when returned, and
+    46 more on a Capture the Flag handle.
     Padding has recipient IDs -1 and other values zero/False. Terminal facts
     describe the old game even if AutoReset returns a replacement state.
     The normal recording path excludes this optional training-only payload.
@@ -266,10 +281,16 @@ class TrainingFacts(NamedTuple):
     attributed_death_damage_by_source: Array
     combat_effect_has_recipient_by_source: Array | None = None
     health_after_combat_resolution_by_recipient: Array | None = None
+    capture_the_flag_facts: CaptureTheFlagTransitionFacts | None = None
+    king_of_the_hills_facts: KingOfTheHillsTransitionFacts | None = None
 
 
-def _training_facts(info: Info) -> TrainingFacts:
-    """Select existing combat/death arrays without recomputing any Core fact."""
+def _training_facts(info: Info, task_mode: int) -> TrainingFacts:
+    """Select existing Core facts without recomputing any of them.
+
+    task_mode is the handle's fixed Python int: only its own mode's objective
+    record is kept, so a Team Deathmatch rollout stores no objective facts.
+    """
     facts = info.transition_facts
     combat, deaths = facts.combat_transition_facts, facts.death_facts
     return TrainingFacts(
@@ -286,7 +307,80 @@ def _training_facts(info: Info) -> TrainingFacts:
         deaths.attributed_death_damage_by_source,
         combat.combat_effect_has_recipient_by_source,
         combat.health_after_combat_resolution_by_recipient,
+        facts.capture_the_flag_facts if task_mode == TASK_MODE_CTF else None,
+        facts.king_of_the_hills_facts if task_mode == TASK_MODE_KOTH else None,
     )
+
+
+def team_scores_for_mode(core_state: EnvState, task_mode: int) -> Array:
+    """Return each team's score in one mode.
+
+    Parameters
+    ----------
+    core_state : EnvState
+        Core state after the transition, with any leading axes.
+    task_mode : int
+        A Python mode constant, such as a handle's fixed mode, so the branch is
+        chosen at trace time and a Team Deathmatch program stays exactly as
+        before.
+
+    Returns
+    -------
+    Array
+        Int32 (..., 2) in Team A, Team B order: points from kills in Team
+        Deathmatch (and the neutral mode), captures in Capture the Flag, hill
+        points in King of the Hills.
+
+    See Also
+    --------
+    score_threshold_for_mode : The score in the same mode that wins.
+    """
+    if task_mode == TASK_MODE_CTF:
+        return core_state.capture_the_flag_scores
+    if task_mode == TASK_MODE_KOTH:
+        return core_state.king_of_the_hills_scores
+    return core_state.team_deathmatch_scores
+
+
+def outcome_for_mode(info: Info, task_mode: int) -> Array:
+    """Return Core's categorical result in one mode.
+
+    0 ongoing, 1 Team A wins, 2 Team B wins, 3 draw, read from the mode's own
+    facts record; task_mode is a Python mode constant, such as a handle's
+    fixed mode, so the branch is chosen at trace time.
+    """
+    facts = info.transition_facts
+    if task_mode == TASK_MODE_CTF:
+        return facts.capture_the_flag_facts.outcome
+    if task_mode == TASK_MODE_KOTH:
+        return facts.king_of_the_hills_facts.outcome
+    return facts.team_deathmatch_facts.outcome
+
+
+def score_threshold_for_mode(config: EnvConfig, task_mode: int) -> Array:
+    """Return the score that wins a game in one mode.
+
+    Parameters
+    ----------
+    config : EnvConfig
+        A config or config batch, with any leading axes.
+    task_mode : int
+        A Python mode constant, such as a handle's fixed mode, chosen at trace
+        time like team_scores_for_mode.
+
+    Returns
+    -------
+    Array
+        Int32 with the config's leading axes: points in Team Deathmatch (and
+        the neutral mode, whose threshold is 0), captures in Capture the Flag,
+        hill points in King of the Hills. It is the value the mode's
+        team_scores_for_mode must reach.
+    """
+    if task_mode == TASK_MODE_CTF:
+        return jnp.asarray(config.capture_the_flag_score_threshold)
+    if task_mode == TASK_MODE_KOTH:
+        return jnp.asarray(config.king_of_the_hills_score_threshold)
+    return jnp.asarray(config.team_deathmatch_score_threshold)
 
 
 class EpisodeInfo(NamedTuple):
@@ -302,13 +396,17 @@ class EpisodeInfo(NamedTuple):
     completed : Array
         Boolean scalar or ``(B,)``; true only on its final real step.
     outcome : Array
-        Core's outcome code, meaningful for completed games.
+        Core's outcome code for the handle's mode, meaningful for completed
+        games: 0 ongoing, 1 Team A wins, 2 Team B wins, 3 draw.
     config : EnvConfig
         The producing game's exact EnvConfig, for participant ownership.
     priority : MetricValues | None
         Named metric values and validity flags, or None if disabled.
     full : MetricValues | None
-        Named full values and validity flags, or None if disabled.
+        Named full values and validity flags, or None if disabled. Their last
+        axis is the handle's mode's full column list,
+        len(metric_columns_for_task_mode(mode)): Capture the Flag games have
+        their own list.
     replay : ReplayPackets | None
         Selected numerical replay packets, or None if capture is disabled.
     decision_step : Array
@@ -318,8 +416,10 @@ class EpisodeInfo(NamedTuple):
         Int32 number of real transitions since this episode's start, including
         the current transition. Reset calls and terminal padding do not count.
     team_scores : Array
-        Int32 resulting scores, shaped ``(..., 2)`` in Team A/Team B order.
-        These include authored starting scores; they are not observed kills.
+        Int32 resulting scores in the handle's mode, shaped ``(..., 2)`` in
+        Team A/Team B order: points in Team Deathmatch, captures in Capture the
+        Flag, hill points in King of the Hills. These include authored starting
+        scores; they are not observed kills.
     lifecycle_error : Array
         Boolean sticky wrapper failure, including invalid IDs and exhausted
         counters. Recording must reject it even without a completed episode.
@@ -494,6 +594,13 @@ class _Execution:
         Number of distinct explicitly selected full-metric episode IDs.
     replay_capacity : int
         Number of distinct explicitly selected replay episode IDs.
+    task : TaskName
+        The task name make was called with, "tdm" or "ctf". It follows from
+        task_mode (a neutral handle plays "tdm"), so it adds no compiled
+        version.
+    task_mode : int
+        The one task mode every game on this handle plays, a Core TASK_MODE_*
+        value fixed by make. Core receives it as an int32 constant.
     training_facts : bool
         Whether step retains the optional privileged training-facts view.
 
@@ -508,6 +615,8 @@ class _Execution:
     metrics: MetricMode
     full_capacity: int
     replay_capacity: int
+    task: TaskName
+    task_mode: int
     training_facts: bool = False
 
 
@@ -525,6 +634,8 @@ class Environment:
     Pass each returned state onward and supply distinct random keys as needed.
     Prepared config values are dynamic; batch shape, metric mode and capture
     capacities and optional training facts determine the compiled structure.
+    One handle plays one task mode, which Core receives as a constant, so the
+    compiled program keeps only that mode's code.
     """
 
     _execution: _Execution = field(metadata={"static": True})
@@ -548,6 +659,16 @@ class Environment:
     def training_facts(self) -> bool:
         """Whether steps return selected privileged facts for training feedback."""
         return self._execution.training_facts
+
+    @property
+    def task(self) -> TaskName:
+        """The task name this handle plays, fixed by make: "tdm" or "ctf".
+
+        A "tdm" handle given a neutral config still reports "tdm". The task's
+        Core mode number is ``TASK_MODES[env.task]``; the mode readers, such as
+        score_threshold_for_mode, read a neutral game as Team Deathmatch.
+        """
+        return self._execution.task
 
     @property
     def full_metrics_episodes(self) -> tuple[int, ...]:
@@ -799,6 +920,20 @@ class Environment:
         """
         return state.core_state
 
+    def _core_config(self, config: EnvConfig) -> EnvConfig:
+        """Give Core this handle's task mode as a constant for one scalar game.
+
+        config is one game's config, a lane inside vmap whose task_mode may be a
+        batched value. Core receives an int32 constant instead, so the compiler
+        drops the other modes' code and a mode branch stays a branch under vmap.
+        make and reset have already checked that the configs hold this mode.
+        """
+        # Core reads the mode as an array in compiled code; EnvConfig's int
+        # annotation describes host configs.
+        return config._replace(
+            task_mode=cast(int, jnp.int32(self._execution.task_mode))
+        )
+
     def _reset_one(
         self, key: Array, config: EnvConfig, episode_id: Array
     ) -> EnvironmentState:
@@ -809,7 +944,9 @@ class Environment:
         The returned EnvironmentState adds fresh metric and lifecycle fields without
         writing a record or changing constructor defaults.
         """
-        core_state, observation, action_mask, _ = core.reset(config, key)
+        core_state, observation, action_mask, _ = core.reset(
+            self._core_config(config), key
+        )
         return self._initialize_one(
             config, episode_id, core_state, observation, action_mask
         )
@@ -848,7 +985,7 @@ class Environment:
             initialize_priority()
             if self.metrics != "none" or self._execution.full_capacity
             else None,
-            initialize_full(config, core_state)
+            initialize_full(config, core_state, task_mode=self._execution.task_mode)
             if self.metrics == "full" or self._execution.full_capacity
             else None,
             build_default_shared_obs_information_availability(
@@ -926,8 +1063,10 @@ class Environment:
         ValueError
             No configuration is available; mask/ID shapes or values
             are invalid; native IDs conflict; scenario inputs conflict; or
-            scenario= is requested while tracing a compiled call; or a native
-            random-key array has the wrong shape.
+            scenario= is requested while tracing a compiled call; a native
+            random-key array has the wrong shape; or a supplied env_config's
+            task mode differs from the one this handle plays (checked on the
+            host, not for a config traced inside jit).
         TypeError
             A supplied config has an unsupported structure or dtype.
             Core's existing validators also reject invalid concrete configs.
@@ -937,8 +1076,12 @@ class Environment:
         This call consumes no transition and writes no records. Exact overrides
         are retained by later resets that reuse state. Config values may change
         inside jit/scan when selected from a source pool validated on the host;
-        there are no per-step Python callbacks. Compiled callers also own valid
-        paired initial snapshots and nonconflicting explicit IDs. Out-of-range
+        there are no per-step Python callbacks. Every game plays this handle's
+        task mode: a host config with another mode is refused, but a config
+        traced inside jit cannot be read and plays this handle's mode, so a
+        compiled caller selects only configs of that mode, for example by making
+        the handle from them (make(..., env_config=...)). Compiled callers also
+        own valid paired initial snapshots and nonconflicting explicit IDs. Out-of-range
         numerical IDs or exhausted int32 counters set sticky lifecycle_error.
         Resetting zero lanes reserves no IDs. Separate native batches or external
         vmap contexts do not share an allocator; use explicit schedule IDs when
@@ -986,6 +1129,12 @@ class Environment:
             origin = RESET_AUTHORED
         if env_config is not None:
             config = prepare_exact_env_config(env_config, num_envs=self.num_envs)
+            mode = _config_task_mode(config)
+            if mode is not None and mode != self._execution.task_mode:
+                raise ValueError(
+                    f"env_config has task_mode {mode}, but this environment plays "
+                    f"task_mode {self._execution.task_mode}"
+                )
         elif state is not None:
             config = state.config
             if initial is None:
@@ -1209,6 +1358,42 @@ class Environment:
         """
         return Observations(state.observation, state.source_availability)
 
+    def _observe(
+        self, state: EnvironmentState
+    ) -> tuple[Observations, EnvironmentState]:
+        """Rebuild every game's observation and action mask from its current state.
+
+        Parameters
+        ----------
+        state : EnvironmentState
+            This handle's state, scalar or batched, after any reset merge.
+
+        Returns
+        -------
+        tuple of Observations and EnvironmentState
+            The decision inputs, as get_observations reads them, and the state
+            with its observation and action mask replaced by the rebuilt ones.
+            Every other leaf, source_availability included, is unchanged.
+
+        Notes
+        -----
+        Core builds each game with this handle's task mode as a constant, as
+        reset and step do, so the values equal the ones they store. Training
+        calls this once a round, so the observations reset and step build go
+        unused and jit lowering removes them.
+        """
+
+        def one(
+            config: EnvConfig, core_state: EnvState
+        ) -> tuple[Observation, ActionMask]:
+            """Build one scalar game's observation and mask in Core."""
+            return core.observe(self._core_config(config), core_state)
+
+        build = one if self.num_envs is None else jax.vmap(one)
+        observation, action_mask = build(state.config, state.core_state)
+        state = state._replace(observation=observation, action_mask=action_mask)
+        return self.get_observations(state), state
+
     def _step_one(
         self, key: Array, state: EnvironmentState, actions: Action
     ) -> tuple[EnvironmentState, Reward, EpisodeInfo, Info]:
@@ -1222,7 +1407,11 @@ class Environment:
         def advance() -> CoreStepResult:
             """Pass one game's exact state, mask, submitted actions and key to Core."""
             return core.step(
-                state.config, state.core_state, state.action_mask, actions, key
+                self._core_config(state.config),
+                state.core_state,
+                state.action_mask,
+                actions,
+                key,
             )
 
         def pad() -> CoreStepResult:
@@ -1253,7 +1442,8 @@ class Environment:
                 core_state,
                 state.initial_step_count,
                 totals,
-                info.transition_facts.team_deathmatch_facts.outcome,
+                outcome_for_mode(info, self._execution.task_mode),
+                team_scores_for_mode(core_state, self._execution.task_mode),
             )
             values = values._replace(valid=values.valid & state.collect_metrics)
         advances, overflow = _checked_increment(
@@ -1270,10 +1460,11 @@ class Environment:
             cumulative_transition_count=advances,
             lifecycle_error=state.lifecycle_error | overflow,
         )
+        mode = self._execution.task_mode
         result = EpisodeInfo(
             state.episode_id,
             completed,
-            info.transition_facts.team_deathmatch_facts.outcome,
+            outcome_for_mode(info, mode),
             state.config,
             values,
             None,
@@ -1284,9 +1475,9 @@ class Environment:
                 jnp.asarray(-1, jnp.int32),
             ),
             core_state.step_count - state.initial_step_count,
-            core_state.team_deathmatch_scores,
+            team_scores_for_mode(core_state, mode),
             successor.lifecycle_error,
-            training_facts=_training_facts(info) if self.training_facts else None,
+            training_facts=_training_facts(info, mode) if self.training_facts else None,
         )
         return successor, reward, result, info
 
@@ -1308,10 +1499,8 @@ class Environment:
         totals = update_full(
             state.full, state.config, state.core_state, state.action_mask, facts
         )
-        empty = MetricValues(
-            jnp.zeros(len(FULL_METRIC_NAMES), jnp.float32),
-            jnp.zeros(len(FULL_METRIC_NAMES), bool),
-        )
+        width = len(metric_columns_for_task_mode(self._execution.task_mode))
+        empty = MetricValues(jnp.zeros(width, jnp.float32), jnp.zeros(width, bool))
         values = cast(
             MetricValues,
             jax.lax.cond(
@@ -1341,7 +1530,10 @@ class Environment:
         """
         if state.full is None:
             return successor, result
-        shape = (*state.episode_id.shape, len(FULL_METRIC_NAMES))
+        shape = (
+            *state.episode_id.shape,
+            len(metric_columns_for_task_mode(self._execution.task_mode)),
+        )
         empty = MetricValues(jnp.zeros(shape, jnp.float32), jnp.zeros(shape, bool))
         selected = state.collect_full_metrics & ~state.done.done
         if self.num_envs is None:
@@ -1512,6 +1704,24 @@ def _sample_actions(env: Environment, key: Array, state: EnvironmentState) -> Ac
     return jax.vmap(_sample_one)(keys, state.observation, state.action_mask)
 
 
+def _config_task_mode(config: EnvConfig) -> int | None:
+    """Return the one task mode a scalar or batched host config holds.
+
+    Return None for a config traced inside jit, whose values cannot be read.
+    Raise ValueError when a batch mixes modes, because one handle plays one
+    mode. Reading a device batch copies its B mode values to the host.
+    """
+    if isinstance(config.task_mode, Tracer):
+        return None
+    modes = np.unique(np.asarray(config.task_mode))
+    if modes.size != 1:
+        raise ValueError(
+            f"env_config mixes task modes {modes.tolist()}; one environment plays "
+            "one task mode"
+        )
+    return int(modes[0])
+
+
 @jax.jit
 def _reset_environment(
     env: Environment,
@@ -1560,7 +1770,7 @@ def make(
     env_config: EnvConfig | None = None,
     team_a_roster: Sequence[AgentClassName] | None = None,
     team_b_roster: Sequence[AgentClassName] | None = None,
-    score_threshold: int = 20,
+    score_threshold: int | None = None,
     max_steps: int = 300,
     red_zone_depth: float | Omitted = OMITTED,
     num_envs: int | None = None,
@@ -1575,24 +1785,31 @@ def make(
     Parameters
     ----------
     task : str
-        Supported task name, currently ``"tdm"``.
+        A supported task name: ``"tdm"`` (Team Deathmatch) or ``"ctf"``
+        (Capture the Flag). The handle plays that mode only.
+        Only "tdm" can be played in this release.
     map_id : int | None, default=None
-        Public map ID from list_tdm_maps. Omission with no env_config
-        makes an unconfigured handle that needs an exact config at reset.
+        Public map ID from the mode's list (list_tdm_maps or list_ctf_maps).
+        Omission with no env_config makes an unconfigured handle that needs an
+        exact config of the task's mode at reset.
     env_config : EnvConfig | None, default=None
-        Exact EnvConfig or ready batch. Scalar values broadcast to
-        num_envs; batched leaves must all match it. Bypasses automatic spawn
-        balance. Cannot accompany map_id, rosters or nondefault game rules.
+        Exact EnvConfig or ready batch in the task's mode: Team Deathmatch or
+        neutral for ``"tdm"``, Capture the Flag for ``"ctf"``. Scalar values
+        broadcast to num_envs; batched leaves must all match it. Bypasses
+        automatic spawn balance. Cannot accompany map_id, rosters or game rules.
     team_a_roster : Sequence[AgentClassName] | None, default=None
         Ordered class names for Team A in map-based setup. Defaults
         to the first canonical_tournament_rosters entry. One to five agents;
         repeated classes are distinct agents. Supplied order fills first slots.
     team_b_roster : Sequence[AgentClassName] | None, default=None
         Same rule for Team B; defaults to the second canonical entry.
-    score_threshold : int, default=20
-        Map-based TDM winning score. Exact Python int in 1..16,777,212 at
-        red_zone_depth 0.0, or 1..16,777,207 at a positive depth (so also at
-        the default 5.0); default 20.
+    score_threshold : int | None, default=None
+        Map-based winning score in the task's mode; None uses the mode's
+        default. Team Deathmatch counts points (default 20), an exact Python
+        int in 1..16,777,212 at red_zone_depth 0.0, or 1..16,777,207 at a
+        positive depth (so also at the default 5.0). Capture the Flag counts
+        captures (default 3, DEFAULT_CTF_SCORE_THRESHOLD), within Core's
+        bound.
     max_steps : int, default=300
         Map-based episode limit in transitions. Exact Python int in
         1..16,777,216; default 300.
@@ -1603,7 +1820,9 @@ def make(
         gets 2 points instead of 1; it is still one kill and one death. 0.0
         keeps one point per death. Omit it for the default. Supplying any
         value, including 5.0, together with env_config raises ValueError,
-        because an exact config owns its rules.
+        because an exact config owns its rules. None raises TypeError; 0.0
+        turns the Red Zone off. A Team Deathmatch rule only:
+        supplying it with ``"ctf"`` raises ValueError.
     num_envs : int | None, default=None
         Exact Python int B in 1..2,147,483,647, or None for scalar execution.
         This integer bound is not a memory-capacity promise. Batch size is
@@ -1634,12 +1853,20 @@ def make(
     Environment
         An immutable Environment. Map/exact-config handles are ready for
         ``env.reset(key)``. No game has started and no hidden RNG is allocated.
+        It plays one task mode: the task's, or for ``"tdm"`` with a neutral
+        env_config, the neutral mode. reset refuses a later env_config with a
+        different mode.
 
     Raises
     ------
     ValueError
-        Unsupported task/mode, invalid batch or selection IDs,
-        conflicting setup inputs, or invalid map/roster/config values.
+        An unsupported task name (the message lists the supported ones), a game
+        mode that is not released yet (the message says when it arrives), an
+        env_config in another mode than the task's, invalid batch or selection
+        IDs (a map with spawn balance on needs an even num_envs; the message
+        for one game shows the call with balance_spawn_locations=False),
+        conflicting setup inputs, red_zone_depth with ``"ctf"``, invalid
+        map/roster/config values, or an env_config batch that mixes task modes.
     TypeError
         Unsupported config/roster structure or a non-Boolean balance/facts
         setting. Physical validation uses the existing Core validators.
@@ -1662,8 +1889,7 @@ def make(
     >>> actions = env.sample_actions(jax.random.key(1), state)
     >>> obs, state, reward, done, info = env.step(jax.random.key(2), state, actions)
     """
-    if task != "tdm":
-        raise ValueError("the supported task is 'tdm'")
+    task = check_task_name(task)
     if num_envs is not None and (
         type(num_envs) is not int or not 1 <= num_envs <= np.iinfo(np.int32).max
     ):
@@ -1674,10 +1900,14 @@ def make(
         raise TypeError("balance_spawn_locations must be a boolean")
     if type(training_facts) is not bool:
         raise TypeError("training_facts must be a boolean")
+    if cast(object, red_zone_depth) is None:
+        raise TypeError("red_zone_depth must be a Python float, not NoneType")
+    if task == "ctf" and not isinstance(red_zone_depth, Omitted):
+        raise ValueError("red_zone_depth is a Team Deathmatch rule; ctf has none")
     has_rules = (
         team_a_roster is not None
         or team_b_roster is not None
-        or score_threshold != 20
+        or score_threshold not in ((None, 20) if task == "tdm" else (None,))
         or max_steps != 300
         or not isinstance(red_zone_depth, Omitted)
     )
@@ -1691,22 +1921,26 @@ def make(
     defaults = None
     if map_id is not None:
         rosters = canonical_tournament_rosters()
-        source = make_standard_team_deathmatch_config(
+        team_a = rosters[0] if team_a_roster is None else team_a_roster
+        team_b = rosters[1] if team_b_roster is None else team_b_roster
+        source = make_standard_config(
+            task,
             map_id=map_id,
-            team_a_roster=rosters[0] if team_a_roster is None else team_a_roster,
-            team_b_roster=rosters[1] if team_b_roster is None else team_b_roster,
+            team_a_roster=team_a,
+            team_b_roster=team_b,
             score_threshold=score_threshold,
             max_steps=max_steps,
-            red_zone_depth=(
-                DEFAULT_TDM_RED_ZONE_DEPTH
-                if isinstance(red_zone_depth, Omitted)
-                else red_zone_depth
-            ),
+            red_zone_depth=None
+            if isinstance(red_zone_depth, Omitted)
+            else red_zone_depth,
         )
         if balance_spawn_locations:
             if num_envs is None:
                 raise ValueError(
-                    "automatic spawn balance requires a positive even batch"
+                    "make balances spawn ends across an even num_envs by "
+                    "default, so one game (num_envs=None) needs "
+                    "balance_spawn_locations=False, for example "
+                    f"make({task!r}, map_id={map_id}, balance_spawn_locations=False)"
                 )
             defaults = balanced_spawn_configs(source, num_envs=num_envs)
         else:
@@ -1722,8 +1956,22 @@ def make(
     replay_array = np.asarray(replay_ids, np.int32)
     full_array.flags.writeable = False
     replay_array.flags.writeable = False
+    task_mode = TASK_MODES[task]
+    if defaults is not None:
+        config_mode = _config_task_mode(defaults)
+        assert config_mode is not None  # make runs on the host; never traced
+        check_config_task(task, config_mode, neutral=task == "tdm")
+        task_mode = config_mode
     return Environment(
-        _Execution(num_envs, metrics, len(full_ids), len(replay_ids), training_facts),
+        _Execution(
+            num_envs,
+            metrics,
+            len(full_ids),
+            len(replay_ids),
+            task,
+            task_mode,
+            training_facts,
+        ),
         full_array,
         replay_array,
         defaults,

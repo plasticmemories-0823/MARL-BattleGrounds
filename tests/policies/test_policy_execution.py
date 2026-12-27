@@ -32,6 +32,13 @@ from marl_battlegrounds.evaluation.policy_execution import (
     policy,
     select_policy_carry,
 )
+from marl_battlegrounds.modes.team_deathmatch.bots.alpha import (
+    reactive_tdm_alpha_policy,
+)
+from marl_battlegrounds.modes.team_deathmatch.bots.beta import reactive_tdm_beta_policy
+from marl_battlegrounds.modes.team_deathmatch.bots.gamma import (
+    reactive_tdm_gamma_policy,
+)
 from marl_battlegrounds.policies.actor import (
     ActorAction,
     build_joint_action_from_actor_actions,
@@ -43,9 +50,6 @@ from marl_battlegrounds.policies.input import (
 )
 from marl_battlegrounds.policies.no_shared_obs import execute_no_shared_obs_team_policy
 from marl_battlegrounds.policies.random_valid import random_policy
-from marl_battlegrounds.policies.reactive_tdm_alpha import reactive_tdm_alpha_policy
-from marl_battlegrounds.policies.reactive_tdm_beta import reactive_tdm_beta_policy
-from marl_battlegrounds.policies.reactive_tdm_gamma import reactive_tdm_gamma_policy
 from marl_battlegrounds.policies.shared_obs import (
     build_shared_obs_sensor_source_bank,
     execute_shared_obs_team_policy,
@@ -312,8 +316,6 @@ def test_dynamic_variables_and_recurrent_memory_do_not_retrace_or_share_actors()
 
 
 def test_recurrent_mixture_scan_and_partial_reset_reuse_compilation() -> None:
-    env = make("tdm", num_envs=2, metrics="none")
-
     def stack(first: Array, second: Array) -> Array:
         return jnp.stack((first, second))
 
@@ -322,6 +324,7 @@ def test_recurrent_mixture_scan_and_partial_reset_reuse_compilation() -> None:
         evaluation_env_config(team_sizes=(3, 2), max_steps=1),
         evaluation_env_config(team_sizes=(1, 5), max_steps=3),
     )
+    env = make("tdm", env_config=configs, num_envs=2, metrics="none")
     traces: list[int] = []
 
     def mixture(

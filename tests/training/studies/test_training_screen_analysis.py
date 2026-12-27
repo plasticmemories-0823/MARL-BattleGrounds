@@ -208,7 +208,9 @@ def _saved_rows(
         run_id: str | None,
         seed: int | None,
         deployment: Mapping[str, Any] | None = None,
+        run_dir: Path | None = None,
     ) -> tuple[Record, list[Record]]:
+        del run_dir
         assert deployment is None
         rows = sources[result["task_id"]]
         return analysis.summarize_validation(
@@ -335,7 +337,9 @@ def test_complete_screen_keeps_shared_task_once_and_renders_actual_axes(
         run_id: str | None,
         seed: int | None,
         deployment: Mapping[str, Any] | None = None,
+        run_dir: Path | None = None,
     ) -> tuple[Record, list[Record]]:
+        del run_dir
         assert deployment is None
         calls.append(result["task_id"])
         rows = sources[result["task_id"]]
@@ -382,7 +386,9 @@ def test_complete_screen_keeps_shared_task_once_and_renders_actual_axes(
     assert "Elapsed Run Time (Minutes, Including Overhead)" in svg
     assert "Environment Transitions" in svg
     assert "Change in Kills Minus Deaths per Game" in svg
-    assert "Win = 1, Draw = 0.5, Loss = 0" in svg
+    assert "Win Rate Against Random" in svg
+    assert "(Wins / Games)" in svg
+    assert "Draw = 0" not in svg
     assert "Validation Red Zone: Unknown (not recorded)" in svg
     assert all(row["red_zone_depth"] == "" for row in initial_points + cells)
     expected_depth = "" if training_depth is None else "5.0"

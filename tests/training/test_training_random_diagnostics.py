@@ -5,9 +5,15 @@ maps. The checks keep native evaluation records, prove diagnostics do not change
 state or keys, and reject altered shared evidence before recovery writes.
 New Random records retain sampling facts and unavailable public bounds through
 initialization reuse and resume; one paired draw per map is not an interval.
+A finished run moved to another folder, its old folder gone, resumes there
+without new games, and the screen analysis reads a copied run's Random evidence
+inside the copy.
+A run continued from one that reused an initialization keeps that record, although its
+own first weights are trained.
 A PQN-VDN run binds initialization reuse to its greedy identity over both
 parameters and BatchNorm statistics (a statistics-only change is a different
-actor), and its results name the method and optimizer count.
+actor), and its results name the method and optimizer count. Initialization
+reuse asks for a result recorded at the run's own depth and mode ("tdm").
 These are engineering fixtures, not learning or configuration-screen trials.
 The shared runs use red_zone_depth 20.0, as wide as every map, so each death is
 a Red Zone death: every saved Random record (task schema 3) carries the depth
@@ -115,10 +121,11 @@ def test_initialization_reuse_binds_the_selected_method_before_output(
         seed_pairs: int,
         red_zone_depth: float,
         deployment: object,
+        task: str,
     ) -> None:
         assert path == str(tmp_path / "initialization.json") and seed_pairs == 1
-        # The shared result must have been recorded at the run's own depth.
-        assert red_zone_depth == 5.0 and deployment is None
+        # The shared result must have been recorded at the run's own depth and mode.
+        assert red_zone_depth == 5.0 and deployment is None and task == "tdm"
         digests.append(actor_digest)
         raise ValueError("Stop at the initialization identity check")
 
@@ -163,9 +170,10 @@ def test_pqn_initialization_reuse_binds_parameters_and_statistics(
         seed_pairs: int,
         red_zone_depth: float,
         deployment: object,
+        task: str,
     ) -> None:
         del path, seed_pairs
-        assert red_zone_depth == 5.0 and deployment is None
+        assert red_zone_depth == 5.0 and deployment is None and task == "tdm"
         digests.append(actor_digest)
         raise ValueError("Stop at the initialization identity check")
 
@@ -472,11 +480,14 @@ def test_random_capture_publishes_combat_from_existing_host_results(
     run.validation_options = {}
     run.host = {
         "env_steps": 4096,
+        "routine_results": [],
+        "confirmation_results": [],
         "random_results": [_progress_record(0, 1, 4)],
         "training_seconds": 20.0,
         "validation_games": 40,
         "validation_seconds": 1.0,
     }
+    run.inherited = {"records": []}
     run.start = time.monotonic()
     run.prior_elapsed = 40.0
     run.created_at = time.time() - 40
@@ -612,8 +623,11 @@ def test_screen_analysis_reads_real_random_game_evidence(
     run = package / "jobs" / "b4-t1-fixture" / "run"
     run.mkdir(parents=True)
     source = random_runs["first"].run_dir
-    # Keep original absolute actor and evaluation evidence paths. Only small host
-    # records need copying; this one CPU case does not pretend to be the 12-case study.
+    # Copy only the records the screen reads. Their saved absolute paths still name
+    # the source run, as a moved run's do, and the source is away while the screen
+    # reads. This one CPU case does not pretend to be the 12-case study.
+    for name in ("actors", "validation"):
+        shutil.copytree(source / name, run / name)
     for name in (
         "run_details.json",
         "status.json",
@@ -653,7 +667,11 @@ def test_screen_analysis_reads_real_random_game_evidence(
         return {}
 
     monkeypatch.setattr(analysis, "_screen_plot", no_plot)
-    report = analysis.analyze_screen(package)
+    away = source.rename(tmp_path / "away")
+    try:
+        report = analysis.analyze_screen(package)
+    finally:
+        away.rename(source)
     assert report["complete"]
     assert report["evidence_errors"] == []
     assert report["unique_validation_tasks"] == 3
@@ -661,37 +679,62 @@ def test_screen_analysis_reads_real_random_game_evidence(
 
 
 def test_completed_random_games_resume_without_new_experience(
-    random_runs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    random_runs: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = random_runs["reused"].run_dir
-    saved = json.loads((root / "latest_checkpoint.json").read_text())
-    checkpoint = root / saved["relative_path"]
-    description = checkpoints.read_checkpoint_details(checkpoint)
-    assert description["metadata"]["host_state"]["pending"] == {
-        "routine": False,
-        "random": True,
-    }
-    before_rows = (root / "training_updates.jsonl").read_bytes()
-    before_games = {
-        path: path.read_bytes() for path in (root / "validation").rglob("*.csv")
-    }
+    # The finished run resumes from another folder, as a downloaded run does, and
+    # goes back home afterward for the other tests.
+    home = random_runs["reused"].run_dir
     actor_before = checkpoints.artifact_identity(random_runs["reused"].final_actor)
-    collection = import_module("marl_battlegrounds.training.collection")
-    evaluator = import_module("marl_battlegrounds.evaluation.evaluate")
+    root = home.rename(tmp_path / "moved")
+    try:
+        saved = json.loads((root / "latest_checkpoint.json").read_text())
+        checkpoint = root / saved["relative_path"]
+        description = checkpoints.read_checkpoint_details(checkpoint)
+        assert description["metadata"]["host_state"]["pending"] == {
+            "routine": False,
+            "random": True,
+        }
+        before_rows = (root / "training_updates.jsonl").read_bytes()
+        before_games = {
+            path: path.read_bytes() for path in (root / "validation").rglob("*.csv")
+        }
+        collection = import_module("marl_battlegrounds.training.collection")
+        evaluator = import_module("marl_battlegrounds.evaluation.evaluate")
 
-    def forbidden(*args: object, **kwargs: object) -> Any:  # noqa: ANN401
-        pytest.fail("Completed final recovery must not collect or evaluate new games")
+        def forbidden(*args: object, **kwargs: object) -> Any:  # noqa: ANN401
+            pytest.fail(
+                "Completed final recovery must not collect or evaluate new games"
+            )
 
-    monkeypatch.setattr(collection, "collect_training_rollout", forbidden)
-    monkeypatch.setattr(evaluator, "evaluate", forbidden)
-    restored = runner.train(resume_from=checkpoint)
-    assert restored.completed_env_steps == 8
-    assert (root / "training_updates.jsonl").read_bytes() == before_rows
-    assert all(path.read_bytes() == contents for path, contents in before_games.items())
-    assert checkpoints.artifact_identity(restored.final_actor) == actor_before
-    assert not (root / "checkpoint_recovery.json").exists()
-    records = json.loads((root / "random_diagnostics.json").read_text())
-    assert [row["env_steps"] for row in records] == [0, 4, 8]
+        monkeypatch.setattr(runner._Run, "_dispatch_block", forbidden)
+        monkeypatch.setattr(collection, "collect_training_rollout", forbidden)
+        monkeypatch.setattr(evaluator, "evaluate", forbidden)
+        restored = runner.train(resume_from=checkpoint)
+        assert restored.completed_env_steps == 8
+        assert (root / "training_updates.jsonl").read_bytes() == before_rows
+        assert all(
+            path.read_bytes() == contents for path, contents in before_games.items()
+        )
+        assert checkpoints.artifact_identity(restored.final_actor) == actor_before
+        assert not (root / "checkpoint_recovery.json").exists()
+        records = json.loads((root / "random_diagnostics.json").read_text())
+        assert [row["env_steps"] for row in records] == [0, 4, 8]
+    finally:
+        root.rename(home)
+
+
+def test_a_continued_run_keeps_its_ancestors_initialization(
+    random_runs: dict[str, Any], tmp_path: Path
+) -> None:
+    child = runner.extend_training(
+        random_runs["reused"].final_checkpoint,
+        additional_env_steps=4,
+        output_dir=tmp_path / "child",
+    )
+    assert child.completed_env_steps == 12
+    saved = checkpoints.read_checkpoint_details(child.final_checkpoint)
+    reference = saved["metadata"]["config"]["random_initialization_result"]
+    assert reference == str(random_runs["shared"])
 
 
 def test_shared_inference_mismatch_rejects_before_output(
@@ -793,3 +836,30 @@ def test_saved_random_host_state_is_strict(
         host["random_results"][0]["elapsed_seconds"] = host["elapsed_seconds"] + 100
     with pytest.raises(ValueError, match="Random"):
         validate_host_state(root, description, panel=None)
+
+
+def test_moved_shared_random_initialization_verifies(
+    random_runs: dict[str, Any], tmp_path: Path
+) -> None:
+    import shutil
+
+    src_dir: Path = random_runs["directory"]
+    moved_dir = tmp_path / "relocated_study"
+    shutil.copytree(src_dir, moved_dir)
+    hidden = src_dir.with_name(f"{src_dir.name}_hidden_for_relocation_check")
+    src_dir.rename(hidden)
+    try:
+        moved_reused = moved_dir / "reused"
+        pointer = json.loads((moved_reused / "latest_checkpoint.json").read_text())
+        description = checkpoints.read_checkpoint_details(
+            moved_reused / pointer["relative_path"]
+        )
+        validate_host_state(moved_reused, description, panel=None)
+        moved = runner.extend_training(
+            moved_reused / pointer["relative_path"],
+            additional_env_steps=4,
+            output_dir=tmp_path / "child",
+        )
+        assert moved.completed_env_steps == 12
+    finally:
+        hidden.rename(src_dir)

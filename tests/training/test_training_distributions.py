@@ -12,7 +12,7 @@ copied here.
 
 # pyright: reportPrivateUsage=false
 from itertools import permutations
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -22,11 +22,12 @@ from jax import Array
 from jax.typing import ArrayLike
 
 import marl_battlegrounds as marl_bgs
-from marl_battlegrounds import _tdm_assets, tasks
+from marl_battlegrounds import tasks
 from marl_battlegrounds.core.config import resolve_agent_profile
 from marl_battlegrounds.core.types import Action, EnvConfig
 from marl_battlegrounds.environment import EnvironmentState
 from marl_battlegrounds.episode_tracking import StepResult
+from marl_battlegrounds.modes.team_deathmatch import _assets as _tdm_assets
 from marl_battlegrounds.tasks import (
     _source_config_with_class_ids,
     canonical_tournament_rosters,
@@ -676,10 +677,12 @@ def test_dynamic_explicit_rosters_reuse_the_compiled_sampler(bank: EnvConfig) ->
         SampledTrainingConfigs,
         program(bank, jax.random.key(4), jnp.zeros(2, jnp.int32), **values),
     )
+    # Every jit of this function in the process shares one count.
+    compiled = cast(Any, program)._cache_size()
     values["roster_class_ids"] = jnp.asarray([3, 4, 0, 0, 0, 5, 5, 0, 0, 0], jnp.int32)
     second = cast(
         SampledTrainingConfigs,
         program(bank, jax.random.key(4), jnp.zeros(2, jnp.int32), **values),
     )
     assert not np.array_equal(first.source_class_ids, second.source_class_ids)
-    assert program._cache_size() == 1  # pyright: ignore[reportAttributeAccessIssue]
+    assert cast(Any, program)._cache_size() == compiled

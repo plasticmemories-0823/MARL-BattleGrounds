@@ -5,8 +5,9 @@ with unique keys, exact schema versions, and canonical bytes. Paths are opened
 through POSIX directory descriptors without following symlinks. Parent
 directories must already exist; this module does not create them.
 
-Replay V2-V4 are single files; V4 records the Team Deathmatch Red Zone rule
-and older versions keep their original meaning. Legacy V1 bundles publish a
+Replay V2-V5 are single files; V4 records the Team Deathmatch Red Zone rule,
+V5 records a Capture the Flag game, and older versions keep their original
+meaning. Legacy V1 bundles publish a
 separate metric sidecar before the replay that references it. Publication
 never overwrites an existing target; retries can explicitly verify previously
 published cached bytes. Host validation and filesystem durability live here.
@@ -30,20 +31,25 @@ from typing import Literal, cast
 
 from pydantic import ValidationError
 
+from marl_battlegrounds._task_settings import task_for_mode
 from marl_battlegrounds.evaluation._recording.validation import (
     validate_declared_model_tree,
 )
 from marl_battlegrounds.evaluation._replays.pov import (
     ACTOR_POV_ARTIFACT_SCHEMA_ID,
+    ActorPovReplayArtifact,
     ActorPovReplayArtifactV1,
     ActorPovReplayArtifactV2,
     ActorPovReplayArtifactV3,
+    ActorPovReplayArtifactV4,
     validate_actor_pov_replay_against_replay_v1,
     validate_actor_pov_replay_against_replay_v2,
     validate_actor_pov_replay_against_replay_v3,
+    validate_actor_pov_replay_against_replay_v4,
     validate_actor_pov_replay_artifact_v1,
     validate_actor_pov_replay_artifact_v2,
     validate_actor_pov_replay_artifact_v3,
+    validate_actor_pov_replay_artifact_v4,
 )
 from marl_battlegrounds.evaluation._replays.replay import (
     METRIC_REPORT_ARTIFACT_SCHEMA_ID,
@@ -58,6 +64,7 @@ from marl_battlegrounds.evaluation._replays.replay import (
 from marl_battlegrounds.evaluation._replays.replay_v2 import ReplayArtifactV2
 from marl_battlegrounds.evaluation._replays.replay_v3 import ReplayArtifactV3
 from marl_battlegrounds.evaluation._replays.replay_v4 import ReplayArtifactV4
+from marl_battlegrounds.evaluation._replays.replay_v5 import ReplayArtifactV5
 from marl_battlegrounds.evaluation.models import (
     AssignedPolicySlotV1,
     AssignedPolicySlotV2,
@@ -65,6 +72,7 @@ from marl_battlegrounds.evaluation.models import (
     EvaluationFrame,
     EvaluationFrameV1,
     EvaluationModel,
+    EvaluationTransition,
     EvaluationTransitionV1,
     canonical_json_bytes,
 )
@@ -84,6 +92,17 @@ from marl_battlegrounds.evaluation.scenario import (
 )
 
 DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1 = 1024**3
+# Replays that carry their own records, in version order: V2-V4 (Team Deathmatch
+# and neutral games) and V5 (Capture the Flag).
+type _SelfContainedReplay = (
+    ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4 | ReplayArtifactV5
+)
+_SELF_CONTAINED_REPLAY_TYPES = (
+    ReplayArtifactV2,
+    ReplayArtifactV3,
+    ReplayArtifactV4,
+    ReplayArtifactV5,
+)
 DEFAULT_MAX_REPLAY_JSON_DEPTH_V1 = 128
 REPLAY_FILE_SUFFIX_V1 = ".marlbg-replay.json"
 METRIC_REPORT_FILE_SUFFIX_V1 = ".marlbg-metrics.json"
@@ -289,12 +308,14 @@ class LoadedReplay:
 
     Attributes
     ----------
-    replay : ReplayArtifactV1 | ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4
-        ReplayArtifactV1, V2, V3 or V4 (V4 records the Red Zone rule).
+    replay : ReplayArtifactV1 | ReplayArtifactV2 | ReplayArtifactV3 |
+    ReplayArtifactV4 | ReplayArtifactV5
+        ReplayArtifactV1, V2, V3 or V4 (V4 records the Red Zone rule), or V5
+        (a Capture the Flag game).
     metric_report_artifact : EvaluationMetricReportArtifactV1 | None
-        Optional V1 sidecar; defaults to None and is forbidden for V2-V4.
+        Optional V1 sidecar; defaults to None and is forbidden for V2-V5.
     status : Literal['complete', 'metric_report_missing', 'not_recorded']
-        not_recorded for V2-V4 (default); complete or metric_report_missing for V1.
+        not_recorded for V2-V5 (default); complete or metric_report_missing for V1.
 
     Notes
     -----
@@ -302,7 +323,7 @@ class LoadedReplay:
     pairing only.
     """
 
-    replay: ReplayArtifactV1 | ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4
+    replay: ReplayArtifactV1 | _SelfContainedReplay
     metric_report_artifact: EvaluationMetricReportArtifactV1 | None = None
     status: Literal["complete", "metric_report_missing", "not_recorded"] = (
         "not_recorded"
@@ -311,19 +332,14 @@ class LoadedReplay:
     def __post_init__(self) -> None:
         """Require exact replay roots and a sidecar status consistent with that version.
 
-        V2-V4 forbid legacy sidecars and require not_recorded. V1 uses complete only
+        V2-V5 forbid legacy sidecars and require not_recorded. V1 uses complete only
         when
         a sidecar is present. Raise TypeError or ValueError; do not load or validate
         files.
         """
-        if type(self.replay) not in (
-            ReplayArtifactV1,
-            ReplayArtifactV2,
-            ReplayArtifactV3,
-            ReplayArtifactV4,
-        ):
+        if type(self.replay) not in (ReplayArtifactV1, *_SELF_CONTAINED_REPLAY_TYPES):
             raise TypeError("loaded replay requires an exact supported artifact")
-        if type(self.replay) in (ReplayArtifactV2, ReplayArtifactV3, ReplayArtifactV4):
+        if type(self.replay) in _SELF_CONTAINED_REPLAY_TYPES:
             if self.status != "not_recorded" or self.metric_report_artifact is not None:
                 raise ValueError(
                     "Self-contained replay has no legacy metric-report sidecar"
@@ -365,7 +381,7 @@ class LoadedReplay:
             raise IndexError("frame index is outside the captured replay prefix")
         return self.replay.frames[frame_index]
 
-    def incoming_transition_at(self, frame_index: int) -> EvaluationTransitionV1 | None:
+    def incoming_transition_at(self, frame_index: int) -> EvaluationTransition | None:
         """Return the transition that produced one captured frame.
 
         Parameters
@@ -375,7 +391,7 @@ class LoadedReplay:
 
         Returns
         -------
-        EvaluationTransitionV1 | None
+        EvaluationTransition | None
             None at frame zero; otherwise the transition at frame_index minus one.
 
         Raises
@@ -450,8 +466,8 @@ class PreparedReplay:
 
     Attributes
     ----------
-    replay : ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4
-        Exact ReplayArtifactV2, V3 or V4.
+    replay : _SelfContainedReplay
+        Exact ReplayArtifactV2, V3, V4 or V5.
     max_file_size_bytes : int
         Positive per-file cap, default 1 GiB (1024**3 bytes).
     replay_json_bytes : bytes
@@ -465,13 +481,13 @@ class PreparedReplay:
     hash differs in purpose from the artifact's digest field, which excludes itself.
     """
 
-    replay: ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4
+    replay: _SelfContainedReplay
     max_file_size_bytes: int = DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1
     replay_json_bytes: bytes = field(init=False, repr=False)
     replay_payload_sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
-        """Validate exact V2-V4 replay content and cache canonical bytes within the
+        """Validate exact V2-V5 replay content and cache canonical bytes within the
         limit.
 
         Reject invalid limits/types/models before publishing anything. Oversized bytes
@@ -480,11 +496,7 @@ class PreparedReplay:
         size = _require_positive_limit(
             self.max_file_size_bytes, name="max_file_size_bytes"
         )
-        if type(self.replay) not in (
-            ReplayArtifactV2,
-            ReplayArtifactV3,
-            ReplayArtifactV4,
-        ):
+        if type(self.replay) not in _SELF_CONTAINED_REPLAY_TYPES:
             raise TypeError("prepared replay requires an exact supported artifact")
         canonical = validate_declared_model_tree(
             self.replay, record_name="replay", expected_type=type(self.replay)
@@ -492,17 +504,15 @@ class PreparedReplay:
         self._set_payload(canonical, size)
 
     @classmethod
-    def _from_capture(
-        cls, replay: ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4
-    ) -> PreparedReplay:
+    def _from_capture(cls, replay: _SelfContainedReplay) -> PreparedReplay:
         """Prepare freshly validated collector output without a duplicate model-tree
         pass.
 
         Only immediate capture-to-publication uses this trusted path. Require exact
-        replay V2-V4, use the default 1 GiB limit, and cache canonical bytes. Arbitrary
+        replay V2-V5, use the default 1 GiB limit, and cache canonical bytes. Arbitrary
         external models must use the normal strict constructor.
         """
-        if type(replay) not in (ReplayArtifactV2, ReplayArtifactV3, ReplayArtifactV4):
+        if type(replay) not in _SELF_CONTAINED_REPLAY_TYPES:
             raise TypeError(
                 "capture publication requires an exact self-contained replay"
             )
@@ -1243,16 +1253,18 @@ def _load_actor_pov_bytes(
     *,
     path: Path,
     max_json_depth: int,
-    pov_version: Literal[1, 2, 3],
-) -> ActorPovReplayArtifactV1 | ActorPovReplayArtifactV2 | ActorPovReplayArtifactV3:
-    """Admit exact canonical POV bytes of the declared pov_version (1, 2 or 3).
+    pov_version: Literal[1, 2, 3, 4],
+) -> ActorPovReplayArtifact:
+    """Admit exact canonical POV bytes of the declared pov_version (1 to 4).
 
     Check JSON/schema, complete standalone POV validity, and canonical byte equality.
     Bytes of any other POV version fail with unsupported_schema_version. The
     separate source-replay join is optional at the public load boundary.
     """
     model = (
-        ActorPovReplayArtifactV3
+        ActorPovReplayArtifactV4
+        if pov_version == 4
+        else ActorPovReplayArtifactV3
         if pov_version == 3
         else ActorPovReplayArtifactV2
         if pov_version == 2
@@ -1267,7 +1279,9 @@ def _load_actor_pov_bytes(
     )
     try:
         artifact = model.model_validate_json(payload)
-        if type(artifact) is ActorPovReplayArtifactV3:
+        if type(artifact) is ActorPovReplayArtifactV4:
+            validate_actor_pov_replay_artifact_v4(artifact)
+        elif type(artifact) is ActorPovReplayArtifactV3:
             validate_actor_pov_replay_artifact_v3(artifact)
         elif type(artifact) is ActorPovReplayArtifactV2:
             validate_actor_pov_replay_artifact_v2(artifact)
@@ -1756,15 +1770,11 @@ def load_replay(
             payload,
             path=replay_path,
             expected_schema_id=REPLAY_ARTIFACT_SCHEMA_ID,
-            expected_schema_version=(1, 2, 3, 4),
+            expected_schema_version=(1, 2, 3, 4, 5),
             max_json_depth=depth,
         )
-        if root["schema_version"] in (2, 3, 4):
-            model: (
-                type[ReplayArtifactV2] | type[ReplayArtifactV3] | type[ReplayArtifactV4]
-            ) = {2: ReplayArtifactV2, 3: ReplayArtifactV3, 4: ReplayArtifactV4}[
-                cast(int, root["schema_version"])
-            ]
+        if root["schema_version"] in (2, 3, 4, 5):
+            model = _SELF_CONTAINED_REPLAY_TYPES[cast(int, root["schema_version"]) - 2]
             try:
                 replay = model.model_validate_json(payload)
             except (TypeError, ValueError) as error:
@@ -1859,7 +1869,8 @@ def generated_replay_filename(
         map_info.technical_name
         if map_info.map_id is not None
         else (
-            f"tdm_{'custom' if map_info.display_name == 'Custom Map' else 'recorded'}"
+            f"{task_for_mode(context.resolved_env_config.task_mode) or 'tdm'}_"
+            f"{'custom' if map_info.display_name == 'Custom Map' else 'recorded'}"
             f"_map_{context.identity.layout.canonical_digest[:12]}"
         )
     )
@@ -2184,7 +2195,7 @@ def _publish_staged_replays(  # pyright: ignore[reportUnusedFunction]
 
 
 def save_replay(
-    replay: ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4,
+    replay: _SelfContainedReplay,
     path: str | os.PathLike[str],
     *,
     max_file_size_bytes: int = DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1,
@@ -2193,8 +2204,8 @@ def save_replay(
 
     Parameters
     ----------
-    replay : ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4
-        Exact ReplayArtifactV2, V3 or V4, including valid partial prefixes.
+    replay : _SelfContainedReplay
+        Exact ReplayArtifactV2, V3, V4 or V5, including valid partial prefixes.
     path : str | os.PathLike[str]
         Absent nonempty .marlbg-replay.json destination in an existing parent.
     max_file_size_bytes : int
@@ -2229,15 +2240,19 @@ def save_replay(
 def _load_actor_pov_replay_artifact(
     path: str | os.PathLike[str],
     *,
-    source_replay: ReplayArtifactV1 | ReplayArtifactV3 | ReplayArtifactV4 | None,
-    pov_version: Literal[1, 2, 3],
+    source_replay: ReplayArtifactV1
+    | ReplayArtifactV3
+    | ReplayArtifactV4
+    | ReplayArtifactV5
+    | None,
+    pov_version: Literal[1, 2, 3, 4],
     max_file_size_bytes: int = DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1,
     max_json_depth: int = DEFAULT_MAX_REPLAY_JSON_DEPTH_V1,
-) -> ActorPovReplayArtifactV1 | ActorPovReplayArtifactV2 | ActorPovReplayArtifactV3:
+) -> ActorPovReplayArtifact:
     """Read a bounded canonical POV file and optionally join supplied source evidence.
 
-    pov_version selects the only accepted POV version (1, 2 or 3); a supplied
-    source replay must be its paired version (replay V1, V3 or V4). Validate
+    pov_version selects the only accepted POV version (1 to 4); a supplied
+    source replay must be its paired version (replay V1, V3, V4 or V5). Validate
     suffix and positive limits, then wrap byte/model/source-join errors as
     ReplayLoadError. No source replay is discovered from paths or downloaded.
     """
@@ -3160,21 +3175,23 @@ def _save_companion_payload(
 
 
 def _save_actor_pov_replay_artifact(
-    artifact: ActorPovReplayArtifactV1
-    | ActorPovReplayArtifactV2
-    | ActorPovReplayArtifactV3,
-    source_replay: ReplayArtifactV1 | ReplayArtifactV3 | ReplayArtifactV4,
+    artifact: ActorPovReplayArtifact,
+    source_replay: ReplayArtifactV1
+    | ReplayArtifactV3
+    | ReplayArtifactV4
+    | ReplayArtifactV5,
     path: str | os.PathLike[str],
     *,
-    pov_version: Literal[1, 2, 3],
+    pov_version: Literal[1, 2, 3, 4],
     max_file_size_bytes: int = DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1,
 ) -> SavedCompanionArtifactV1:
     """Validate the selected POV version and its source, then publish canonical bytes.
 
-    pov_version selects the only accepted pair: 3 for POV V3 with replay V4, 2 for
-    POV V2 with replay V3, or 1 for historical POV V1 with replay V1. Require a
-    valid .pov suffix, positive byte cap, and absent destination. Wrap source
-    mismatch as invalid_argument and leave source artifacts unchanged.
+    pov_version selects the only accepted pair: 4 for POV V4 with replay V5, 3 for
+    POV V3 with replay V4, 2 for POV V2 with replay V3, or 1 for historical POV V1
+    with replay V1. Require a valid .pov suffix, positive byte cap, and absent
+    destination. Wrap source mismatch as invalid_argument and leave source
+    artifacts unchanged.
     """
     try:
         pov_path = _coerce_path(path)
@@ -3875,20 +3892,28 @@ def save_scenario_evaluation_record_v5(
 
 
 def _validate_actor_pov_source_join(
-    artifact: ActorPovReplayArtifactV1
-    | ActorPovReplayArtifactV2
-    | ActorPovReplayArtifactV3,
-    replay: ReplayArtifactV1 | ReplayArtifactV3 | ReplayArtifactV4,
+    artifact: ActorPovReplayArtifact,
+    replay: ReplayArtifactV1 | ReplayArtifactV3 | ReplayArtifactV4 | ReplayArtifactV5,
     *,
-    pov_version: Literal[1, 2, 3],
+    pov_version: Literal[1, 2, 3, 4],
 ) -> None:
     """Require the supported POV/source version pair and validate every source join.
 
-    pov_version 3 means exact POV V3 with replay V4, 2 means exact POV V2 with
-    replay V3, and 1 means exact POV V1 with replay V1. Raise ValueError for
-    other pairings or projection/content disagreement.
+    pov_version 4 means exact POV V4 with replay V5, 3 means exact POV V3 with
+    replay V4, 2 means exact POV V2 with replay V3, and 1 means exact POV V1 with
+    replay V1. Raise ValueError for other pairings or projection/content
+    disagreement.
     """
-    if pov_version == 3:
+    if pov_version == 4:
+        if (
+            type(artifact) is not ActorPovReplayArtifactV4
+            or type(replay) is not ReplayArtifactV5
+        ):
+            raise ValueError(
+                "Capture the Flag POV evidence requires POV V4 and replay V5"
+            )
+        validate_actor_pov_replay_against_replay_v4(artifact, replay)
+    elif pov_version == 3:
         if (
             type(artifact) is not ActorPovReplayArtifactV3
             or type(replay) is not ReplayArtifactV4
@@ -4197,6 +4222,104 @@ def save_actor_pov_replay_artifact_v3(
     )
 
 
+def load_actor_pov_replay_artifact_v4(
+    path: str | os.PathLike[str],
+    *,
+    source_replay: ReplayArtifactV5 | None = None,
+    max_file_size_bytes: int = DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1,
+    max_json_depth: int = DEFAULT_MAX_REPLAY_JSON_DEPTH_V1,
+) -> ActorPovReplayArtifactV4:
+    """Load canonical actor-view artifact V4 with an optional source check.
+
+    Parameters
+    ----------
+    path : str | os.PathLike[str]
+        Existing regular file with a nonempty .marlbg-pov.json stem.
+    source_replay : ReplayArtifactV5 | None
+        Optional exact ReplayArtifactV5; defaults to None. If supplied,
+        every projected source join is checked.
+    max_file_size_bytes : int
+        Exact positive per-file byte cap; defaults to 1 GiB (1024**3).
+    max_json_depth : int
+        Exact positive nesting cap; defaults to 128.
+
+    Returns
+    -------
+    ActorPovReplayArtifactV4
+        Exact ActorPovReplayArtifactV4 after standalone structure/content validation.
+
+    Raises
+    ------
+    ReplayLoadError
+        Unsafe path, size/depth limit, invalid/noncanonical content,
+        wrong version (POV V1, V2 or V3 bytes are refused), or mismatched
+        optional source.
+
+    Notes
+    -----
+    POV V4 is the actor view of a Capture the Flag game, exported from replay V5;
+    its frames keep the layout of POV V3's. Standalone loading supports sharing
+    only the actor view. Without source_replay it cannot prove equality to
+    unavailable source evidence. No file is written.
+    """
+    return cast(
+        ActorPovReplayArtifactV4,
+        _load_actor_pov_replay_artifact(
+            path,
+            source_replay=source_replay,
+            pov_version=4,
+            max_file_size_bytes=max_file_size_bytes,
+            max_json_depth=max_json_depth,
+        ),
+    )
+
+
+def save_actor_pov_replay_artifact_v4(
+    artifact: ActorPovReplayArtifactV4,
+    source_replay: ReplayArtifactV5,
+    path: str | os.PathLike[str],
+    *,
+    max_file_size_bytes: int = DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1,
+) -> SavedCompanionArtifactV1:
+    """Check a POV V4 artifact against its source and publish it without overwrite.
+
+    Parameters
+    ----------
+    artifact : ActorPovReplayArtifactV4
+        Exact ActorPovReplayArtifactV4.
+    source_replay : ReplayArtifactV5
+        Exact ReplayArtifactV5 from which this view was projected.
+    path : str | os.PathLike[str]
+        Absent .marlbg-pov.json path in an existing secure parent.
+    max_file_size_bytes : int
+        Exact positive byte cap; defaults to 1 GiB.
+
+    Returns
+    -------
+    SavedCompanionArtifactV1
+        SavedCompanionArtifactV1 with path and canonical byte length.
+
+    Raises
+    ------
+    ReplaySaveError
+        Invalid arguments/source join (including a POV V3 artifact or a replay
+        V4 source), unsafe path, size limit, existing target, or atomic
+        publication failure.
+
+    Notes
+    -----
+    Publishes only the actor-view bytes after checking their source. The full
+    privileged replay is not embedded or copied to the destination.
+    """
+    return _save_actor_pov_replay_artifact(
+        artifact,
+        source_replay,
+        path,
+        pov_version=4,
+        max_file_size_bytes=max_file_size_bytes,
+    )
+
+
 __all__ = [
     "ACTOR_POV_FILE_SUFFIX_V1",
     "DEFAULT_MAX_REPLAY_FILE_SIZE_BYTES_V1",
@@ -4226,6 +4349,7 @@ __all__ = [
     "load_actor_pov_replay_artifact_v1",
     "load_actor_pov_replay_artifact_v2",
     "load_actor_pov_replay_artifact_v3",
+    "load_actor_pov_replay_artifact_v4",
     "load_replay",
     "load_replay_artifact_v1",
     "load_replay_bundle_v1",
@@ -4242,6 +4366,7 @@ __all__ = [
     "save_actor_pov_replay_artifact_v1",
     "save_actor_pov_replay_artifact_v2",
     "save_actor_pov_replay_artifact_v3",
+    "save_actor_pov_replay_artifact_v4",
     "save_replay",
     "save_replay_bundle_v1",
     "save_scenario_evaluation_record_v1",

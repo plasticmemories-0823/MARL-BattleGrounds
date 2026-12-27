@@ -7,7 +7,8 @@ Head-to-head views count saved outcomes and points; their matrix is a plain pivo
 ``system_metrics`` shows every System's metric columns from its own side (each
 System as Team A, through ``metric_catalog.mirror_metric``), combines games by
 each column's ``summary_weight`` and resamples whole spawn pairs for intervals.
-``execution_settings`` reports whether deterministic GPU mode was declared.
+``execution_settings`` reports each attempt's compiler options and whether
+deterministic GPU mode was declared.
 ``table("policy_assignments")`` and the member columns of
 ``system_metrics(by="game")`` say which member of a pool or team played each
 slot of each saved game (``_member_labels``, ``_game_members``).
@@ -43,19 +44,23 @@ from marl_battlegrounds.evaluation._metrics.scalar_reports import (
     iter_policy_assignments,
     iter_scalar_rows,
     iter_summary_rows,
+    readable_result_schema,
 )
 from marl_battlegrounds.evaluation._recording.sampling_evidence import (
     CONDITIONAL_INTERVAL_ASSUMPTION,
     CONDITIONAL_INTERVAL_STATUS,
 )
+from marl_battlegrounds.evaluation._tournaments.tournament_schedule import (
+    valid_policy_name,
+)
 from marl_battlegrounds.evaluation.metric_catalog import (
     FULL_METRIC_NAMES,
-    FULL_METRIC_NAMES_BY_SCHEMA_VERSION,
-    METRIC_COLUMNS_BY_NAME,
     METRIC_SCHEMA_ID,
     METRIC_SCHEMA_VERSION,
     PRIORITY_METRIC_NAMES,
+    all_metric_columns_by_name,
     mirror_metric,
+    saved_metric_names,
 )
 from marl_battlegrounds.evaluation.run_writer import (
     ASSIGNMENT_COLUMNS,
@@ -66,6 +71,7 @@ from marl_battlegrounds.evaluation.run_writer import (
 
 if TYPE_CHECKING:
     from marl_battlegrounds.evaluation._replays.replay_v4 import ReplayArtifactV4
+    from marl_battlegrounds.evaluation._replays.replay_v5 import ReplayArtifactV5
     from marl_battlegrounds.evaluation._tournaments.tournament_records import (
         TournamentRecords,
     )
@@ -126,6 +132,8 @@ _TEXT = frozenset(
         "sampling_unit",
         "unavailable_reason",
         "team",
+        "method",
+        "run",
         *_MEMBER_COLUMNS,
     }
 )
@@ -149,6 +157,7 @@ _INTS = frozenset(
         "supported_independent_sampling_units",
         "games_played",
         "games",
+        "runs",
         "completed_pairs",
         "independent_units",
         "bootstrap_draws",
@@ -218,20 +227,11 @@ def _stamp(path: Path) -> tuple[int, int, int, int]:
 def _schema(manifest: Mapping[str, Any]) -> None:
     """Reject unsupported host/scalar pairs before opening any table.
 
-    Host schema 1 accepts scalar schemas 1 to 13. Host schema 2 accepts each
-    scalar schema that FULL_METRIC_NAMES_BY_SCHEMA_VERSION lists (14 and 15).
-    Raises ValueError for any other pair, a different metric schema ID or a
-    pending recording restore.
+    The accepted pairs are scalar_reports.readable_result_schema's, the one
+    rule both readers use. Raises ValueError for any other pair, an unknown
+    metric schema ID or a pending recording restore.
     """
-    host, scalar = manifest.get("schema_version"), manifest.get("metric_schema_version")
-    if manifest.get("metric_schema_id") != METRIC_SCHEMA_ID or not (
-        type(host) is int
-        and type(scalar) is int
-        and (
-            (host == 2 and scalar in FULL_METRIC_NAMES_BY_SCHEMA_VERSION)
-            or (host == 1 and 1 <= scalar <= 13)
-        )
-    ):
+    if not readable_result_schema(manifest):
         raise ValueError("unsupported result host/scalar schema pair")
     if "recording_restore" in manifest:
         raise ValueError(
@@ -242,15 +242,18 @@ def _schema(manifest: Mapping[str, Any]) -> None:
 def _headers(manifest: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
     """Return the raw table headers that a checked manifest's version expects.
 
-    A host-schema-2 manifest gets the full-report header of its own scalar
-    schema from FULL_METRIC_NAMES_BY_SCHEMA_VERSION, so a saved schema-14 table
-    reads with its 11,148 original columns. Host schema 1 keeps the current
-    headers; its tables are always read by their stored headers. Call only
-    after _schema has accepted the manifest.
+    A host-schema-2 manifest gets the full-report header of its own metric
+    schema from saved_metric_names, so a saved schema-14 table reads with its
+    11,148 original columns and a Capture the Flag table with its own list.
+    Host schema 1 keeps the current headers; its tables are always read by
+    their stored headers. Call only after _schema has accepted the manifest.
     """
     if manifest["schema_version"] != 2:
         return _HEADERS
-    names = FULL_METRIC_NAMES_BY_SCHEMA_VERSION[manifest["metric_schema_version"]]
+    names = saved_metric_names(
+        manifest["metric_schema_id"], manifest["metric_schema_version"]
+    )
+    assert names is not None, "_schema accepted only known metric schemas"
     return {**_HEADERS, "full_metrics.csv": (*IDENTITY_COLUMNS, *names)}
 
 
@@ -743,7 +746,7 @@ def _metric_slots(name: str) -> tuple[int, ...]:
     recipient slots; team-level and game-level columns give (). Callers use the
     slots to blank a column when a slot's class differs between games.
     """
-    column = METRIC_COLUMNS_BY_NAME[name]
+    column = all_metric_columns_by_name()[name]
     if column.scope in ("agent", "source_recipient", "ally_pair"):
         return column.subjects
     if column.scope == "team_recipient":
@@ -1671,6 +1674,75 @@ class _View:
             )
         return result
 
+    def method_rankings(self, methods: Mapping[str, str], by: str) -> list[Row]:
+        """Average every method's runs, or list the runs, from all their games.
+
+        methods and by are checked by the public accessor. Reads the narrow outcomes
+        and the saved ratings once; no rating is fitted.
+        """
+        from marl_battlegrounds.evaluation.tournament_statistics import average_runs
+
+        if not self.whole_tournament or self.status != "complete":
+            raise ValueError("method_rankings needs a whole, finished tournament")
+        elo = {
+            row["policy"]: row["elo"]
+            for row in self.iter_rows("tournament_rankings", 128)
+        }
+        if elo.keys() != methods.keys():
+            raise ValueError(
+                "methods must name the method of every entrant and nothing else; "
+                f"missing {sorted(elo.keys() - methods.keys())}, "
+                f"unknown {sorted(methods.keys() - elo.keys())}"
+            )
+        configurations = _mapping(self.metadata.get("configurations"))
+        # Each run's points, wins, draws and losses.
+        totals: dict[str, list[float]] = {run: [0, 0, 0, 0] for run in methods}
+        for row in self.iter_rows("episodes", 128):
+            _, _, a, b, _ = self._match_context(row)
+            rules = _mapping(configurations.get(str(row.get("config_id"))))
+            limit = rules.get("team_deathmatch_score_threshold")
+            if limit is None:
+                raise ValueError(
+                    "method_rankings needs each game's winning score, which these "
+                    "saved games lack; tournaments that reuse recorded games are not "
+                    "supported yet"
+                )
+            scores, outcome = (row["team_a_score"], row["team_b_score"]), row["outcome"]
+            if None in scores or outcome not in (1, 2, 3):
+                raise ValueError("A saved game lacks its points or its outcome")
+            margin = max(-limit, min(limit, scores[0] - scores[1]))
+            for run, points, win in ((a, margin, 1), (b, -margin, 2)):
+                totals[run][0] += points
+                totals[run][{win: 1, 3: 2}.get(outcome, 3)] += 1
+        runs: dict[str, list[Row]] = defaultdict(list)
+        for run, method in methods.items():
+            points, wins, draws, losses = totals[run]
+            games = wins + draws + losses
+            runs[method].append(
+                {
+                    "method": method,
+                    "run": run,
+                    "point_margin": points / games,
+                    "win_rate": wins / games,
+                    "draw_rate": draws / games,
+                    "loss_rate": losses / games,
+                    "elo": elo[run],
+                }
+            )
+        result: list[Row] = []
+        for method, rows in runs.items():
+            summary: Row = {"method": method, "runs": len(rows)}
+            for name in ("point_margin", "win_rate", "draw_rate", "loss_rate", "elo"):
+                mean, low, high = average_runs([row[name] for row in rows])
+                summary[name] = mean
+                if name in ("point_margin", "elo"):
+                    summary |= {f"{name}_ci_low": low, f"{name}_ci_high": high}
+            result.append(summary)
+        result.sort(key=itemgetter("point_margin"), reverse=True)
+        if by == "run":
+            return [run for row in result for run in runs[row["method"]]]
+        return result
+
     def head_to_head(self, by: str) -> list[Row]:
         """Reduce narrow saved outcomes once into directed descriptive matchup rows.
 
@@ -1826,9 +1898,8 @@ class _View:
             return {}
         if description["availability"] != "available":
             raise ValueError(description["reason"])
-        present = [
-            name for name in description["columns"] if name in METRIC_COLUMNS_BY_NAME
-        ]
+        catalog = all_metric_columns_by_name()
+        present = [name for name in description["columns"] if name in catalog]
         known = set(present)
         requested = list(present if columns is None else columns)
         absent = [name for name in requested if name not in known]
@@ -1839,7 +1910,7 @@ class _View:
             )
         for name, parts in ratios.items():
             if (
-                name in METRIC_COLUMNS_BY_NAME
+                name in catalog
                 or name in IDENTITY_COLUMNS
                 or name in _SYSTEM_FACT_COLUMNS
                 or name.endswith(("_ci_low", "_ci_high"))
@@ -1852,9 +1923,7 @@ class _View:
                     + ", ".join(missing)
                 )
         weight_of = {
-            name: weight
-            if (weight := METRIC_COLUMNS_BY_NAME[name].summary_weight) in known
-            else None
+            name: weight if (weight := catalog[name].summary_weight) in known else None
             for name in requested
         }
         sources = [
@@ -2410,12 +2479,23 @@ class _View:
                 )
             cached = merge_execution_settings(records)
             self._settings_cache = cached
-        return {
+        copied: dict[str, object] = {
+            "compiler_options_by_attempt": [
+                dict(cast(Mapping[str, object], options))
+                if isinstance(options, Mapping)
+                else None
+                for options in cast(list[object], cached["compiler_options_by_attempt"])
+            ],
             "declared_xla_flags_by_attempt": list(
                 cast(list[object], cached["declared_xla_flags_by_attempt"])
             ),
             "declared_gpu_deterministic_ops": cached["declared_gpu_deterministic_ops"],
         }
+        if "autotune_cache_sha256_by_attempt" in cached:
+            copied["autotune_cache_sha256_by_attempt"] = list(
+                cast(list[object], cached["autotune_cache_sha256_by_attempt"])
+            )
+        return copied
 
     def _rankings(self, rows: int) -> Iterator[Row]:
         """Add exact competition ranks from saved unrounded Elo, without fitting."""
@@ -2728,19 +2808,26 @@ class _ResultAccess:
 
     @property
     def execution_settings(self) -> dict[str, object]:
-        """Say whether XLA's deterministic GPU mode was declared for these games.
+        """Say how these games' programs were compiled and run.
 
         Returns
         -------
         dict
-            ``declared_gpu_deterministic_ops``: True when every attempt of
+            ``compiler_options_by_attempt``: each attempt's compiler options
+            for its outer programs (outer_jit_compiler_options, the policy
+            training uses) in pass order, with None for an attempt saved
+            before they were recorded. ``declared_gpu_deterministic_ops``:
+            True when every attempt of
             every pass with games declared ``--xla_gpu_deterministic_ops``,
             False when any declared it off or left it out, and None when any
             attempt saved no record (runs made before this record existed) or
             used an unknown spelling. ``declared_xla_flags_by_attempt``: each
-            attempt's whole XLA_FLAGS string in pass order, with None for an
-            attempt without a record. Canonical results include the source
-            passes of reused games.
+            attempt's XLA_FLAGS string in pass order (with any autotune cache
+            path replaced by ``sha256:<digest>`` or ``redacted``), with None
+            for an attempt without a record. When any attempt loaded an
+            autotune table, ``autotune_cache_sha256_by_attempt`` lists each
+            attempt's table SHA-256 digest (None for attempts without one).
+            Canonical results include the source passes of reused games.
 
         Notes
         -----
@@ -3242,6 +3329,77 @@ class _ResultAccess:
             "values": values,
         }
 
+    def method_rankings(
+        self, methods: Mapping[str, str], by: str = "method"
+    ) -> Columns:
+        """Average each method's runs in a finished round robin.
+
+        Use it when a method was trained more than once and every run was an entrant.
+        A run is scored by its point margin per game over all its games, and by its
+        Elo in the tournament. A method's number is the average of its runs.
+
+        Parameters
+        ----------
+        methods : mapping of str to str
+            The method of every entrant, by the entrant's name in the tournament. Two
+            or more methods. Example: ``{"MAPPO 1": "MAPPO", "MAPPO 2": "MAPPO",
+            "Mine 1": "Mine"}``.
+        by : {"method", "run"}, default="method"
+            One row per method, or one row per run with that run's own numbers, for a
+            figure or a test over runs.
+
+        Returns
+        -------
+        dict[str, numpy.ndarray]
+            Rows from the highest to the lowest point margin of a method. Columns:
+            ``method``; ``runs`` (how many) or ``run`` (its name); ``point_margin``;
+            ``win_rate``, ``draw_rate`` and ``loss_rate``, fractions that add up to 1;
+            and ``elo``. Rows by method also have 95% intervals:
+            ``point_margin_ci_low``, ``point_margin_ci_high``, ``elo_ci_low`` and
+            ``elo_ci_high``, Student's t over the method's runs, NaN below three runs.
+
+        Raises
+        ------
+        ValueError
+            by is unknown, an entrant has no method, a name is no entrant, there are
+            fewer than two methods, the result is not a whole finished tournament, or
+            a saved game lacks its points, its outcome or its winning score. Tournaments
+            that reuse recorded games lack the winning score.
+
+        Notes
+        -----
+        Compare two rows with each other, never one row with zero. Every game counts
+        once, games between two runs of one method included, so that all rows meet the
+        same field. A game's margin is limited to the winning score either way. Each
+        run's Elo is that of ``table("tournament_rankings")``; the tournament's
+        opponent_weights are not used. The intervals say how much a method
+        varies from one training run to the next, not from game to game. Host-only:
+        reads the outcomes once and changes no file.
+
+        Examples
+        --------
+        >>> import marl_battlegrounds as marl_bgs
+        >>> result = marl_bgs.run_tournament(
+        ...     {"A 1": "random", "A 2": "tdm-alpha-v2", "B 1": "tdm-beta-v2"},
+        ...     maps=[47], games_per_opponent=2, max_steps=16,
+        ... )
+        >>> table = result.method_rankings({"A 1": "A", "A 2": "A", "B 1": "B"})
+        >>> sorted(table["method"].tolist())
+        ['A', 'B']
+        """
+        if by not in ("method", "run"):
+            raise ValueError("by must be method or run")
+        methods = dict(methods)
+        if not all(map(valid_policy_name, methods.values())):
+            raise ValueError("Each entrant's method must be nonempty text")
+        if len(set(methods.values())) < 2:
+            raise ValueError("method_rankings compares two or more methods")
+        return _columns(
+            self._view.method_rankings(methods, by),
+            table="method_rankings",
+            current=False,
+        )
+
 
 @dataclass(frozen=True)
 class EpisodeResult:
@@ -3307,8 +3465,10 @@ def _memory_manifest(
         }
     result: Row = {
         "schema_version": 2,
-        "metric_schema_id": METRIC_SCHEMA_ID,
-        "metric_schema_version": METRIC_SCHEMA_VERSION,
+        "metric_schema_id": metadata.get("metric_schema_id", METRIC_SCHEMA_ID),
+        "metric_schema_version": metadata.get(
+            "metric_schema_version", METRIC_SCHEMA_VERSION
+        ),
         "run_id": metadata.get("run_id"),
         "passes": passes,
         "systems": metadata.get("systems", {}),
@@ -3365,8 +3525,9 @@ class EvaluationResult(_ResultAccess):
         ``episodes`` are the whole pass.
     paths : dict of str to Path or None, default=None
         The writer's files, by name. None for in-memory results.
-    replays : tuple of ReplayArtifactV4, default=()
-        Current (version 4) replays captured in memory by this call. Empty
+    replays : tuple of ReplayArtifactV4 or ReplayArtifactV5, default=()
+        Current replays captured in memory by this call: version 4 for Team
+        Deathmatch and neutral games, version 5 for Capture the Flag. Empty
         with a writer, which saves them as files instead.
     """
 
@@ -3376,7 +3537,7 @@ class EvaluationResult(_ResultAccess):
     metadata: Row
     completed_episode_ids: tuple[int, ...] = ()
     paths: dict[str, Path] | None = None
-    replays: tuple[ReplayArtifactV4, ...] = ()
+    replays: tuple[ReplayArtifactV4 | ReplayArtifactV5, ...] = ()
     _view: _View = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -3474,9 +3635,10 @@ class TournamentResult(_ResultAccess):
     full_metrics : dict of str to numpy.ndarray
         Selected full metric columns captured in memory by this call. Empty
         with file output or when full metrics are off.
-    replays : tuple of ReplayArtifactV4
-        Current (version 4) replays captured in memory by this call. Empty with
-        file output, which saves them as files instead.
+    replays : tuple of ReplayArtifactV4 or ReplayArtifactV5
+        Current replays captured in memory by this call: version 4 for Team
+        Deathmatch and neutral games, version 5 for Capture the Flag. Empty
+        with file output, which saves them as files instead.
     metadata : dict
         Method details, systems, participants, passes, configurations and the
         run's settings. Creating the result adds table availability, status,
@@ -3501,7 +3663,7 @@ class TournamentResult(_ResultAccess):
     matchup_results: tuple[Row, ...]
     map_results: tuple[Row, ...]
     full_metrics: Columns
-    replays: tuple[ReplayArtifactV4, ...]
+    replays: tuple[ReplayArtifactV4 | ReplayArtifactV5, ...]
     metadata: Row
     paths: dict[str, Path] | None
     headline_metrics: tuple[Row, ...] = field(default=(), kw_only=True)

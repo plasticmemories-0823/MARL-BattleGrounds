@@ -16,6 +16,23 @@ or 2 binding under a different protected scenario closure (as after the
 scenario republish) links as a declared export with unknown exposure and all
 eight scenarios familiar, without an error; this holds against today's real
 republished binding as well as a binding whose protected roots alone differ.
+The simulator-rules identity ignores every bare string (module, class,
+function and field docstrings), comments and formatting, and changes with code.
+It covers every Python file under core/, subfolders included, so a new or
+moved Core file changes it (a file that does not parse yet, as while it is being
+written, still counts, by its exact text), and its
+value for the committed Core is pinned: a Core commit that changes executable
+code fails the pin until its fingerprint is updated (and, when old games still
+play the same, the previous one is listed as equivalent).
+Capture the Flag content is binding version 4: it states its task, plays
+Capture the Flag's own 52 maps (configuration identities at resolved config
+version 3, score 3, depth 0.0) with no protected scenarios yet, round-trips
+through JSON and resumes, while another task or depth is refused, and a version
+4 record naming "tdm" or a version 3 record naming a task is refused. Team
+Deathmatch content stays version 3 with no task key. The equivalent Core rules
+are one set per mode: a fingerprint only Team Deathmatch's set lists does not
+restate a Capture the Flag binding, and every fingerprint Capture the Flag's
+set lists does.
 No learner or training run is created.
 """
 
@@ -23,6 +40,8 @@ from __future__ import annotations
 
 # pyright: reportPrivateUsage=false
 import json
+import shutil
+import sys
 from collections.abc import Callable
 from hashlib import sha256
 from operator import itemgetter
@@ -34,8 +53,6 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from marl_battlegrounds import _tdm_assets
-from marl_battlegrounds._tdm_assets import MapGeometry
 from marl_battlegrounds.evaluation.catalog import build_resolved_env_config_v2
 from marl_battlegrounds.evaluation.models import (
     REQUIRED_SCHEMA_BINDINGS_V3,
@@ -51,6 +68,8 @@ from marl_battlegrounds.evaluation.policy_execution import (
 from marl_battlegrounds.evaluation.recording_identity import (
     ordered_source_bank_identity,
 )
+from marl_battlegrounds.modes.team_deathmatch import _assets as _tdm_assets
+from marl_battlegrounds.modes.team_deathmatch._assets import MapGeometry
 from marl_battlegrounds.tasks import (
     balanced_spawn_configs,
     canonical_tournament_rosters,
@@ -65,6 +84,9 @@ from marl_battlegrounds.training import (
     prepare_training_content,
 )
 
+# The simulator-rules fingerprint of the committed Core (every core/*.py).
+_SIMULATOR_RULES = "18fa7a1874f59ef4cc544eb593512a9d71ff9157add5cdddfdbdb951544a7b1e"
+
 _V1_FIXTURE = (
     Path(__file__).parents[1] / "fixtures" / "training_content_binding_v1.json"
 )
@@ -78,6 +100,27 @@ _BEFORE_RED_ZONE = (
 @pytest.fixture(scope="module")
 def prepared() -> PreparedTrainingContent:
     return prepare_training_content()
+
+
+@pytest.fixture(scope="module")
+def flags() -> PreparedTrainingContent:
+    return prepare_training_content(task="ctf")
+
+
+def _with_rules(binding: TrainingContentBinding, digest: str) -> TrainingContentBinding:
+    rules = binding.shared_definitions[2].model_copy(
+        update={"canonical_digest": digest}
+    )
+    changed = binding.model_copy(
+        update={"shared_definitions": (*binding.shared_definitions[:2], rules)}
+    )
+    return changed.model_copy(
+        update={
+            "canonical_digest": canonical_digest_sha256(
+                changed, exclude={"canonical_digest"}
+            )
+        }
+    )
 
 
 def _rehash(payload: dict[str, Any]) -> dict[str, Any]:
@@ -142,6 +185,126 @@ def test_prepared_bank_matches_verified_maps_and_both_spawn_choices(
     identifier, references, _ = ordered_source_bank_identity(prepared.source_configs)
     assert prepared.binding.source_bank.canonical_digest == identifier
     assert prepared.binding.source_configurations == tuple(references)
+
+
+def test_simulator_rules_ignore_every_docstring_but_not_code() -> None:
+    documented = '''"""Module."""
+from typing import NamedTuple
+
+
+class State(NamedTuple):
+    """Class."""
+
+    alive: bool
+    """Field."""
+
+
+def step(x: int) -> int:
+    """Function."""
+    # Comment.
+    if x:
+        "Branch."
+    return x + 1
+'''
+    plain = (
+        "from typing import NamedTuple\nclass State(NamedTuple):\n    alive: bool\n"
+        'def step(x: int) -> int:\n    if x:\n        "Other."\n    return x + 1\n'
+    )
+    assert _content._executable_tree(documented) == _content._executable_tree(plain)
+    assert _content._executable_tree(plain) != _content._executable_tree(
+        plain.replace("x + 1", "x + 2")
+    )
+
+
+def _rules_digest() -> str:
+    return next(
+        row.canonical_digest
+        for row in _content._shared_definitions()
+        if row.identifier == "simulator-rules"
+    )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 13),
+    reason="Python 3.12 writes the same syntax tree with its empty lists",
+)
+def test_simulator_rules_fingerprint_is_pinned() -> None:
+    assert _rules_digest() == _SIMULATOR_RULES, (
+        "Core's executable code changed, so runs saved under the old code stop "
+        "continuing. If old games still play the same (that mode's goldens or "
+        "the resimulation check pass), add the old fingerprint "
+        f"{_SIMULATOR_RULES} to that mode's equivalent set in "
+        f"training/_content.py. Then set this pin to {_rules_digest()}."
+    )
+
+
+def test_simulator_rules_cover_every_core_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    committed = _rules_digest()
+    package = Path(_content.__file__).parents[1]
+    copy = tmp_path / "marl_battlegrounds"
+    shutil.copytree(package / "core", copy / "core")
+
+    def installed(_package: str) -> Path:
+        return copy
+
+    monkeypatch.setattr(_content, "files", installed)
+    assert _rules_digest() == committed
+    (copy / "core" / "rules.py").write_text("LIMIT = 3\n")
+    added = _rules_digest()
+    assert added != committed
+    (copy / "core" / "rules.py").write_text('"""Rules."""\n\nLIMIT = 3  # Wins.\n')
+    assert _rules_digest() == added
+    (copy / "core" / "flags").mkdir()
+    (copy / "core" / "rules.py").rename(copy / "core" / "flags" / "rules.py")
+    moved = _rules_digest()
+    assert moved not in (committed, added)
+    (copy / "core" / "draft.py").write_text("def unfinished(\n")
+    assert _rules_digest() not in (committed, added, moved)
+
+
+def test_capture_the_flag_content_is_version_4_on_its_own_maps(
+    prepared: PreparedTrainingContent, flags: PreparedTrainingContent
+) -> None:
+    binding = flags.binding
+    saved = json.loads(canonical_json_bytes(binding))
+    assert (binding.schema_version, binding.task) == (4, "ctf")
+    assert (binding.score_thresholds, binding.red_zone_depth) == ((3,), 0.0)
+    assert binding.protected_scenarios == ()
+    assert all(row.info.name.startswith("ctf_map_id_") for row in binding.maps)
+    assert {row.configuration.version for row in binding.maps} == {3}
+    assert set(np.asarray(flags.source_configs.task_mode).tolist()) == {3}
+    assert set(np.asarray(flags.source_configs.capture_the_flag_score_threshold)) == {3}
+    assert saved["task"] == "ctf"
+    assert "task" not in json.loads(canonical_json_bytes(prepared.binding))
+    assert prepared.binding.schema_version == 3
+    resumed = prepare_training_content(expected=saved)
+    assert resumed.binding.canonical_digest == binding.canonical_digest
+    for changed in ({"task": "tdm"}, {"red_zone_depth": 5.0}):
+        with pytest.raises(ValueError):
+            prepare_training_content(expected=saved, **cast(Any, changed))
+    team_deathmatch = json.loads(canonical_json_bytes(prepared.binding))
+    for record in ({**saved, "task": "tdm"}, {**team_deathmatch, "task": "ctf"}):
+        with pytest.raises(ValidationError, match="Version-4 training content"):
+            TrainingContentBinding.model_validate_json(json.dumps(record))
+
+
+def test_equivalent_core_rules_are_kept_per_mode(
+    flags: PreparedTrainingContent,
+) -> None:
+    equivalent = _content._EQUIVALENT_SIMULATOR_RULES
+    team_deathmatch_only = next(iter(equivalent["tdm"] - equivalent["ctf"]))
+    old = _with_rules(flags.binding, team_deathmatch_only)
+    assert _content.read_saved_binding(old) == old
+    with pytest.raises(ValueError, match="incompatible"):
+        prepare_training_content(expected=old)
+    assert equivalent["ctf"]
+    for capture_the_flag_rules in equivalent["ctf"]:
+        restated = _content.read_saved_binding(
+            _with_rules(flags.binding, capture_the_flag_rules)
+        )
+        assert restated.canonical_digest == flags.binding.canonical_digest
 
 
 def test_layout_identity_uses_float32_values_and_order_not_wrappers() -> None:
@@ -326,23 +489,24 @@ def test_protected_layout_cannot_be_renamed_as_installed_training_map(
     prepared: PreparedTrainingContent,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_factory = _content.make_standard_team_deathmatch_config
+    original_factory = _content.make_standard_config
     scenario = load_tdm_scenario(1)
     ordinary = original_factory(
+        "tdm",
         map_id=0,
         team_a_roster=canonical_tournament_rosters()[0],
         team_b_roster=canonical_tournament_rosters()[1],
     )
     renamed = scenario.config._replace(agent_profile=ordinary.agent_profile)
 
-    def factory(**kwargs: object) -> object:
+    def factory(task: str, **kwargs: object) -> object:
         return (
             renamed
             if kwargs["map_id"] == 0
-            else cast(Callable[..., object], original_factory)(**kwargs)
+            else cast(Callable[..., object], original_factory)(task, **kwargs)
         )
 
-    monkeypatch.setattr(_content, "make_standard_team_deathmatch_config", factory)
+    monkeypatch.setattr(_content, "make_standard_config", factory)
     with pytest.raises(ValueError, match="protected scenario layout"):
         prepare_training_content()
     assert (
@@ -548,10 +712,10 @@ def test_bindings_saved_before_red_zone_keep_their_bytes_and_are_refused(
     assert "red_zone_depth" not in version_2.model_dump(mode="json")
     assert version_2.model_dump(mode="json")["score_thresholds"] == [19, 20]
 
-    def no_preparation() -> object:
+    def no_preparation(task: str) -> object:
         pytest.fail("A binding saved before Red Zone scoring reached preparation")
 
-    monkeypatch.setattr(_content, "asset_manifest", no_preparation)
+    monkeypatch.setattr(_content, "maps_for_task", no_preparation)
     for version, expected in (
         (1, saved),
         (1, json.loads(raw)),

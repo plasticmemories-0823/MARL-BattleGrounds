@@ -1,4 +1,4 @@
-"""Run the declared recurrent MAPPO search without an attached assistant.
+"""Run the declared recurrent MAPPO search unattended.
 
 Run ``python -m marl_battlegrounds.training.search --help`` for preparation,
 bounded calibration, detached launch, status, stop, resume and reporting.
@@ -558,18 +558,25 @@ def prepare_search(
 
 def _initialize(root: Path) -> None:
     """Create package-owned direct panels on CPU before their hashes are frozen."""
+    from marl_battlegrounds.evaluation.policy_execution import (
+        without_deprecated_policy_warnings,
+    )
     from marl_battlegrounds.training.validation import create_panel
 
     atomic_json(root / "declaration.json", declaration())
-    for name, roots in _ROOTS.items():
-        selection_roots = (
-            (roots[0] + 10, roots[0] + 11) if name in ("alpha", "beta") else roots
-        )
-        create_panel(
-            opponents=("tdm-beta" if name == "beta" else "tdm-alpha",),
-            output_dir=root / "panels" / name,
-            roots={"routine": selection_roots[0], "confirmation": selection_roots[1]},
-        )
+    with without_deprecated_policy_warnings():
+        for name, roots in _ROOTS.items():
+            selection_roots = (
+                (roots[0] + 10, roots[0] + 11) if name in ("alpha", "beta") else roots
+            )
+            create_panel(
+                opponents=("tdm-beta" if name == "beta" else "tdm-alpha",),
+                output_dir=root / "panels" / name,
+                roots={
+                    "routine": selection_roots[0],
+                    "confirmation": selection_roots[1],
+                },
+            )
 
 
 def verify_package(root: Path, *, full: bool = True) -> Record:
@@ -1049,7 +1056,12 @@ def _actor_identity(path: str | Path) -> Record:
     """
     import jax
 
-    with jax.default_device(jax.devices("cpu")[0]):
+    try:
+        device = cast(Any, jax.devices("cpu")[0])
+    except RuntimeError:
+        # JAX_PLATFORMS=cuda can disable the CPU backend entirely.
+        device = cast(Any, jax.devices()[0])
+    with jax.default_device(device):
         from marl_battlegrounds.training.validation import (
             _artifact,  # pyright: ignore[reportPrivateUsage]
         )
@@ -1261,6 +1273,8 @@ def execute_search(root: Path) -> Record:
                 status="incomplete", error="Original numerical deadline reached"
             )
             return study
+        # Work resumes, so an earlier attempt's stop reason no longer holds.
+        study.pop("error", None)
         discovery = [
             _case(root, study, declared, case) for case in budgets["discovery_order"]
         ]
@@ -1536,7 +1550,7 @@ def _worker(root: Path, job: Path, *, mode: str, resume: bool = False) -> None:
                     + (1000 if opponent == "beta" else 0)
                     + repeat,
                     num_envs=32,
-                    red_zone_depth=config.red_zone_depth,
+                    red_zone_depth=cast(float, config.red_zone_depth),
                 )
                 (cold if repeat == 0 else validation)[identifier] = (
                     time.monotonic() - start

@@ -22,8 +22,9 @@ slot_value_kept gives 1 to the host, 0 to the Random floor and the share in
 between, NaN without a floor, and kept_interval gives the same value with an
 interval from shared draws (0 for the floor itself), refusing a missing game;
 fit_drivers gives each measure's rank correlation with the margin change within
-each class and an exact two-sided permutation p-value of the mean, NaN for a
-constant measure; map_end_rows groups games by opponent, map and spawn end, an
+each class and an exact two-sided permutation p-value of the mean, equal to a
+count by whole-number rank sums with ties and six strangers, NaN for a constant
+measure; map_end_rows groups games by opponent, map and spawn end, an
 unsaved end labeled "unknown", with each class's mean distance to its
 teammates; play_team also records each opponent's seconds. home_distances
 gives each System's class its mean tick-weighted distance to its own teammates
@@ -31,12 +32,15 @@ gives each System's class its mean tick-weighted distance to its own teammates
 averages the learned strangers of each class and reports the Random floor;
 newcomer_means averages each newcomer over its classes (NaN home distance for
 Random); opponent_rows gives the host's margin against each opponent and each
-newcomer's margin and change averaged over its classes. Stand-ins replace the
-evaluator and saved runs, so no game is played.
+newcomer's margin and change averaged over its classes. Unit tests use
+stand-ins to isolate analysis logic, and a tiny unmocked CPU smoke test runs
+build_team, play_team, and game_measures through the real evaluator.
 """
 
+import itertools
 import json
 import math
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -267,6 +271,59 @@ def test_fit_drivers_rank_measures_within_each_class_with_exact_p() -> None:
     assert math.isnan(drivers["newcomer_damage"]["mean_rho"])
 
 
+@pytest.mark.parametrize(
+    "measure",
+    [
+        (0, 1, 2),
+        (0, 1, 1, 2),
+        (0, 1, 2, 3, 4),
+        (0, 0, 1, 1, 2),
+        (0, 1, 2, 3, 4, 5),
+        (0, 0, 1, 2, 3, 4),
+        (1, 0, 2, 4, 3, 5),
+    ],
+)
+@pytest.mark.parametrize("classes", [1, 2, 5])
+def test_fit_drivers_p_value_equals_a_count_by_whole_number_rank_sums(
+    monkeypatch: pytest.MonkeyPatch, measure: tuple[int, ...], classes: int
+) -> None:
+    monkeypatch.setattr(analysis, "MEASURES", (("margin", ""), ("m", "")))
+    size = len(measure)
+    rows = [
+        {
+            "newcomer": f"N{index}",
+            "newcomer_class": f"C{kind}",
+            "m_change": float(value),
+            "margin_change": float(index),
+        }
+        for kind in range(classes)
+        for index, value in enumerate(measure)
+    ]
+    # Twice the average rank, centered, is a whole number, so sums are exact.
+    ranks = [
+        sum(other < value for other in measure)
+        + sum(other <= value for other in measure)
+        - size
+        for value in measure
+    ]
+    margins = [2 * index + 1 - size for index in range(size)]
+    one: Counter[int] = Counter(
+        sum(a * b for a, b in zip(ranks, order, strict=True))
+        for order in itertools.permutations(margins)
+    )
+    total: Counter[int] = Counter({0: 1})
+    for _ in range(classes):
+        combined: Counter[int] = Counter()
+        for left, ways in total.items():
+            for right, more in one.items():
+                combined[left + right] += ways * more
+        total = combined
+    seen = classes * sum(a * b for a, b in zip(ranks, margins, strict=True))
+    extreme = sum(ways for value, ways in total.items() if abs(value) >= abs(seen))
+    (driver,) = analysis.fit_drivers(rows, "Host")
+    assert driver["p_value"] == extreme / sum(total.values()) > 0
+
+
 def test_map_end_rows_group_by_opponent_map_and_spawn_end() -> None:
     games = _games([4.0, 2.0, 6.0, -1.0], [2.0] * 4)
     games["spawn_end"] = np.asarray(["team_a", "team_b", "team_a", None], dtype=object)
@@ -334,3 +391,25 @@ def test_home_distances_and_the_summary_tables() -> None:
     )
     assert (a_x["classes"], a_x["margin"], a_x["margin_change"]) == (2, 1.5, -1.5)
     assert a_y["margin_change"] == -1.0
+
+
+def test_unmocked_play_team_smoke_runs_real_evaluator(tmp_path: Path) -> None:
+    host = marl_bgs.load_method("tdm-alpha")
+    newcomer = marl_bgs.load_method("random")
+    team = stage.build_team(host, newcomer, "Priest")
+    record = stage.play_team(
+        team,
+        {"Random": newcomer},
+        team_dir=tmp_path / "team",
+        maps=[47],
+        num_episodes=2,
+        seed=0,
+        num_envs=2,
+        metrics="full",
+    )
+    run_dir = Path(record["runs"]["Random"])
+    assert (run_dir / "run_details.json").is_file()
+    measures = analysis.game_measures(
+        analysis.read_team(tmp_path / "team", ["Random"]), 4
+    )
+    assert len(measures["margin"]) == 2

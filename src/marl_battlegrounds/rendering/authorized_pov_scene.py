@@ -33,19 +33,23 @@ from marl_battlegrounds.evaluation._replays.pov import (
     ActorPovAdjacentTransitionSliceV1,
     ActorPovAdjacentTransitionSliceV2,
     ActorPovAdjacentTransitionSliceV3,
+    ActorPovAdjacentTransitionSliceV4,
     ActorPovAxisMapping,
     ActorPovAxisMappingV1,
     ActorPovAxisMappingV2,
     ActorPovAxisMappingV3,
+    ActorPovAxisMappingV4,
     ActorPovCurrentSlice,
     ActorPovCurrentSliceV1,
     ActorPovCurrentSliceV2,
     ActorPovCurrentSliceV3,
+    ActorPovCurrentSliceV4,
     ActorPovFrame,
     ActorPovReplayContent,
     ActorPovReplayContentV1,
     ActorPovReplayContentV2,
     ActorPovReplayContentV3,
+    ActorPovReplayContentV4,
     ActorPovSpawnLifecycleV1,
 )
 from marl_battlegrounds.evaluation._replays.wire_shapes import (
@@ -64,6 +68,8 @@ from marl_battlegrounds.rendering.authorized_presentation import (
     AuthorizedAuraFieldV1,
     AuthorizedAuraModifierV1,
     AuthorizedBattlefieldSceneV1,
+    AuthorizedCaptureTheFlagFlagV1,
+    AuthorizedCaptureTheFlagV1,
     AuthorizedClassAuraMechanicV1,
     AuthorizedClassDocumentationProfileV1,
     AuthorizedClassMechanicsV2,
@@ -93,8 +99,10 @@ from marl_battlegrounds.rendering.evaluation_adapter import (
 )
 from marl_battlegrounds.rendering.evaluation_wire_features import (
     CONTEXT_FEATURE_TDM_RED_ZONE_DEPTH_V2,
+    CaptureTheFlagFlagRowV1,
     DecodedAgentFeatureRowV1,
     decode_agent_feature_row,
+    decode_capture_the_flag_objective_rows_v1,
 )
 from marl_battlegrounds.rendering.pov_scene import (
     ActorPovProjectionIndexV1,
@@ -103,7 +111,11 @@ from marl_battlegrounds.rendering.pov_scene import (
     build_actor_pov_analyzer_projection_v1,
     build_actor_pov_projection_index_v1,
 )
-from marl_battlegrounds.rendering.scene import MapSceneV1, ObstacleSceneV1
+from marl_battlegrounds.rendering.scene import (
+    MapSceneV1,
+    ObstacleSceneV1,
+    capture_the_flag_flag_state,
+)
 from marl_battlegrounds.rendering.vocabulary import (
     status_sort_key,
     status_token_id_from_catalog_status_id,
@@ -981,6 +993,7 @@ def _shared_public_id_by_global_slot(
         type(projection.axis_mapping) is not ActorPovAxisMappingV1
         and type(projection.axis_mapping) is not ActorPovAxisMappingV2
         and type(projection.axis_mapping) is not ActorPovAxisMappingV3
+        and type(projection.axis_mapping) is not ActorPovAxisMappingV4
     ):
         raise ValueError("SharedObs source axis must use the exact POV mapping.")
     validated_axis = type(projection.axis_mapping).model_validate(
@@ -1279,18 +1292,21 @@ def _validated_source(source: NoSharedObsPovSourceV1) -> NoSharedObsPovSourceV1:
         type(source) is ActorPovAdjacentTransitionSliceV1
         or type(source) is ActorPovAdjacentTransitionSliceV2
         or type(source) is ActorPovAdjacentTransitionSliceV3
+        or type(source) is ActorPovAdjacentTransitionSliceV4
     ):
         return type(source).model_validate(source.model_dump(mode="python"))
     if (
         type(source) is ActorPovCurrentSliceV1
         or type(source) is ActorPovCurrentSliceV2
         or type(source) is ActorPovCurrentSliceV3
+        or type(source) is ActorPovCurrentSliceV4
     ):
         return type(source).model_validate(source.model_dump(mode="python"))
     if (
         type(source) is ActorPovReplayContentV1
         or type(source) is ActorPovReplayContentV2
         or type(source) is ActorPovReplayContentV3
+        or type(source) is ActorPovReplayContentV4
     ):
         validated = type(source).model_validate(source.model_dump(mode="python"))
         # The index constructor additionally checks the declared model tree and
@@ -1338,6 +1354,7 @@ def _select_source(
         type(source) is ActorPovReplayContentV1
         or type(source) is ActorPovReplayContentV2
         or type(source) is ActorPovReplayContentV3
+        or type(source) is ActorPovReplayContentV4
     ):
         if type(frame_index) is not int or not 0 <= frame_index < len(source.frames):
             raise IndexError("frame_index is outside the captured POV prefix.")
@@ -1353,6 +1370,7 @@ def _select_source(
         type(source) is ActorPovCurrentSliceV1
         or type(source) is ActorPovCurrentSliceV2
         or type(source) is ActorPovCurrentSliceV3
+        or type(source) is ActorPovCurrentSliceV4
     ):
         if frame_index is not None and frame_index != source.frame.frame_index:
             raise ValueError(
@@ -1370,6 +1388,7 @@ def _select_source(
         type(source) is ActorPovAdjacentTransitionSliceV1
         or type(source) is ActorPovAdjacentTransitionSliceV2
         or type(source) is ActorPovAdjacentTransitionSliceV3
+        or type(source) is ActorPovAdjacentTransitionSliceV4
     ):
         if type(frame_index) is not int or frame_index not in (
             source.start_frame.frame_index,
@@ -2057,6 +2076,101 @@ def _merge_shared_contributions(
     return rows, provenance
 
 
+def _pov_capture_the_flag(
+    sources: tuple[tuple[tuple[tuple[float, ...], ...], ActorPovAxisMapping], ...],
+    *,
+    team_id: int,
+    agent_by_public_id: dict[str, AuthorizedAgentV1],
+) -> AuthorizedCaptureTheFlagV1 | None:
+    """Build both flags as one view's own objective rows show them.
+
+    sources holds each source's objective rows and axis mapping: the recipient
+    alone in NoSharedObs; the recipient, then its admitted teammates, in
+    SharedObs. Return None unless the recipient's source is a Capture the Flag
+    one (axis mapping V4). team_id is the recipient's team. Positions, states
+    and countdowns are public to every actor, so every source must agree
+    on them. A carrier is named when a source's rows name one, which they do
+    only for a body that source sees or is; it is resolved
+    through that source's own observation rows to a public ID, then to its POV
+    key in agent_by_public_id. The return ticks have no actor source, so
+    return_steps is None; every view reads that public rule setting from its
+    match summary (``MatchSummaryV1.flag_return_steps``). Raise ValueError
+    when rows are missing or name no valid flag state
+    (decode_capture_the_flag_objective_rows_v1), when sources disagree about a
+    flag or name different carriers, or when a named carrier's body is not in
+    this view. Nothing is read from Oracle data.
+    """
+    if type(sources[0][1]) is not ActorPovAxisMappingV4:
+        return None
+    decoded = [
+        (decode_capture_the_flag_objective_rows_v1(rows), mapping)
+        for rows, mapping in sources
+    ]
+    first = decoded[0][0]
+
+    def public_facts(row: CaptureTheFlagFlagRowV1) -> tuple[object, ...]:
+        """Return the flag facts every actor sees alike."""
+        return (row.position, row.carried, row.countdown_steps)
+
+    for rows, _ in decoded[1:]:
+        if (
+            (rows.ally_home, rows.enemy_home) != (first.ally_home, first.enemy_home)
+            or (rows.capture_distance, rows.interaction_distance)
+            != (first.capture_distance, first.interaction_distance)
+            or public_facts(rows.ally_flag) != public_facts(first.ally_flag)
+            or public_facts(rows.enemy_flag) != public_facts(first.enemy_flag)
+        ):
+            raise ValueError("SharedObs sources disagree about the flags.")
+
+    def authorized(own_flag: bool) -> AuthorizedCaptureTheFlagFlagV1:
+        """Key one flag's carrier from every source that names one."""
+        named = {
+            public_id
+            for rows, mapping in decoded
+            for row in ((rows.ally_flag if own_flag else rows.enemy_flag),)
+            if row.carrier_row is not None
+            for public_id in (
+                (
+                    mapping.enemy_observation_row_public_agent_id_by_id
+                    if own_flag
+                    else mapping.ally_observation_row_public_agent_id_by_id
+                )[row.carrier_row],
+            )
+        }
+        if len(named) > 1:
+            raise ValueError("SharedObs sources name different flag carriers.")
+        carrier = None
+        if named:
+            carrier = agent_by_public_id.get(next(iter(named)))
+            if carrier is None:
+                raise ValueError("a flag row names a carrier this view does not hold.")
+        row = first.ally_flag if own_flag else first.enemy_flag
+        return AuthorizedCaptureTheFlagFlagV1(
+            team_id=team_id if own_flag else 3 - team_id,
+            state=capture_the_flag_flag_state(
+                carried=row.carried, countdown_steps=row.countdown_steps
+            ),
+            position=row.position,
+            home_position=first.ally_home if own_flag else first.enemy_home,
+            carrier_presentation_key=None
+            if carrier is None
+            else carrier.presentation_key,
+            carrier_public_agent_id=None
+            if carrier is None
+            else carrier.public_agent_id,
+            countdown_steps=row.countdown_steps,
+        )
+
+    own, enemy = authorized(True), authorized(False)
+    team_a, team_b = (own, enemy) if team_id == 1 else (enemy, own)
+    return AuthorizedCaptureTheFlagV1(
+        flags=(team_a, team_b),
+        capture_distance=first.capture_distance,
+        interaction_distance=first.interaction_distance,
+        return_steps=None,
+    )
+
+
 def build_no_shared_obs_authorized_scene_v1(
     source: NoSharedObsPovSourceV1,
     *,
@@ -2084,6 +2198,8 @@ def build_no_shared_obs_authorized_scene_v1(
     NoSharedObsAuthorizedScenePartsV1
         New neutral scene, recipient/frame identity and the recipient's exact
         next-decision mask. Bodies contain self plus visible living relation rows.
+        A Capture the Flag source (POV V4) adds both flags from the recipient's
+        own objective rows, a carrier only when those rows name a held body.
 
     Raises
     ------
@@ -2093,7 +2209,8 @@ def build_no_shared_obs_authorized_scene_v1(
         A replay/index frame index is missing, invalid or outside its prefix.
     ValueError
         Session text, live index, source/catalog validation, identity, lifecycle
-        or fixed class-capability joins fail.
+        or fixed class-capability joins fail, or a Capture the Flag frame's flag
+        rows are missing (an early recording) or name no valid flag state.
 
     Notes
     -----
@@ -2113,6 +2230,7 @@ def build_no_shared_obs_authorized_scene_v1(
         type(validated_source) is ActorPovAdjacentTransitionSliceV1
         or type(validated_source) is ActorPovAdjacentTransitionSliceV2
         or type(validated_source) is ActorPovAdjacentTransitionSliceV3
+        or type(validated_source) is ActorPovAdjacentTransitionSliceV4
     ):
         # A nonzero start endpoint intentionally has no prior incoming
         # transition.  Decode only its battlefield facts; do not fabricate a
@@ -2350,6 +2468,11 @@ def build_no_shared_obs_authorized_scene_v1(
         ),
         spawn_pads=tuple(spawn_pads),
         respawn_waves=respawn_waves,
+        capture_the_flag=_pov_capture_the_flag(
+            ((frame.objective_features, selection.axis_mapping),),
+            team_id=selection.configured_team_id,
+            agent_by_public_id=agent_by_public_id,
+        ),
     )
     recipient_key = pov_presentation_key_v1(
         authority_session_id=authority_session_id,
@@ -2382,7 +2505,8 @@ def build_shared_obs_authorized_scene_v1(
     Parameters
     ----------
     recipient_source_material : SharedObsSourceMaterialProjection
-        Exact selected recipient projection V1, V2 or V3. Its availability,
+        Exact selected recipient projection V1, V2 or V3 (V3 with axis mapping
+        V4 for a Capture the Flag source). Its availability,
         lifecycle, map and next-decision mask own the resulting view.
     all_active_nonrecipient_source_material : tuple of SharedObsSourceMaterialProjection
         Every and only configured-active nonrecipient source, including opponents
@@ -2399,6 +2523,9 @@ def build_shared_obs_authorized_scene_v1(
         Neutral scene sorted by physical team/public ID, recipient-owned mask,
         admitted sensor list and per-body observation provenance. This is a
         visual union, not an export of exact composed SharedObs policy tensors.
+        A Capture the Flag source (axis mapping V4) adds both flags from the
+        recipient's and admitted teammates' own objective rows; a carrier is
+        named when any of them names one.
 
     Raises
     ------
@@ -2406,7 +2533,9 @@ def build_shared_obs_authorized_scene_v1(
         Catalog or source container/root types are unsupported.
     ValueError
         Source set, headers, topology, epoch, availability, lifecycle, catalog
-        or duplicate-body facts disagree.
+        or duplicate-body facts disagree, or Capture the Flag rows are missing
+        (an early recording) or name no valid flag state, disagree between
+        sources, name different carriers or name a carrier this view does not hold.
 
     Notes
     -----
@@ -2725,6 +2854,27 @@ def build_shared_obs_authorized_scene_v1(
         ),
         spawn_pads=tuple(spawn_pads),
         respawn_waves=respawn_waves,
+        capture_the_flag=_pov_capture_the_flag(
+            (
+                (
+                    recipient_frame.objective_features,
+                    recipient_source_material.axis_mapping,
+                ),
+                *(
+                    (
+                        header_by_slot[
+                            row.sensor_source_global_slot
+                        ].projection.base_sensor_frame.objective_features,
+                        header_by_slot[
+                            row.sensor_source_global_slot
+                        ].projection.axis_mapping,
+                    )
+                    for row in admitted_topology
+                ),
+            ),
+            team_id=recipient_team_id,
+            agent_by_public_id=agent_by_public_id,
+        ),
     )
     provenance = tuple(
         SharedObsAgentObservationProvenanceV1(

@@ -54,10 +54,10 @@ What each command reads and writes:
 - ``collections`` creates the two collections as private. ``org-card`` writes
   the organization card (``README.md`` of the Space ``MARL-BattleGrounds/README``)
   from a built release and removes the Space's default page.
-- ``cards`` brings the citation of every card (six models, the dataset and the
-  organization) up to date with the README's ``## Citation``. Run it after that
-  section changes; keep ``CITATION.cff``'s preferred citation the same (a test
-  checks that they agree).
+- ``cards`` brings the citation of every card (the six Season 0 models, the nine
+  methods' ten runs, both results datasets and the organization) up to date with
+  the README's ``## Citation``. Run it after that section changes; keep
+  ``CITATION.cff``'s preferred citation the same (a test checks that they agree).
 - ``publish`` makes the six model repositories, the dataset, the two
   collections and the organization card public.
 - ``redo`` deletes and recreates one ``tdm-season-0-*`` repository, only while
@@ -86,11 +86,11 @@ name its commit ``e8bc31c1f7c2dd679d115074ce953b1307d486d9``.
 JAX refresh rule
 ----------------
 JAX promises that an exported program runs on JAX up to 6 months newer than the
-JAX that made it. MARL-BGs pins its JAX version, so each package version runs
-the JAX its released files were made with. Before moving the package to a JAX
-outside that window: load every released file with a newer JAX that is still
-inside the window, export a small wrapper that calls it, check its actions on a
-recorded batch, and publish the results as new files (new ``format`` rows in
+JAX that made it. The Season 0 files were made with JAX 0.10.1 (20 May 2026), so
+the package must not pin a JAX released after 20 November 2026 without these
+steps first: load every released file with a newer JAX that is still inside the
+window, export a small wrapper that calls it, check its actions on a recorded
+batch, and publish the results as new files (new ``format`` rows in
 ``steps.csv``; old files are never replaced). This needs no original training
 code, so it works for entrants' files too.
 """
@@ -113,7 +113,6 @@ from typing import Literal, cast
 
 from huggingface_hub import (
     DatasetCardData,
-    EvalResult,
     HfApi,
     ModelCardData,
     get_token,
@@ -134,15 +133,78 @@ ORG = "MARL-BattleGrounds"
 DATASET_REPO = "tdm-season-0-results"
 ORG_CARD_REPO = f"{ORG}/README"
 CONTACT = "t.hawili@sms.ed.ac.uk"
-CODE_URL = "https://github.com/arm-2-lab/MARL-BattleGrounds"
-# The repository's address before it moved; cleaned text names CODE_URL instead.
-OLD_CODE_URL = "https://github.com/oceansystemslab/MARL-BattleGrounds"
+CODE_URL = "https://github.com/Ulixes-8/MARL-BattleGrounds"
+# The repository's earlier addresses; cleaned text names CODE_URL instead.
+OLD_CODE_URLS = (
+    "https://github.com/oceansystemslab/MARL-BattleGrounds",
+    "https://github.com/arm-2-lab/MARL-BattleGrounds",
+)
 GUIDE_URL = f"{CODE_URL}/blob/main/docs/released_models.md"
+# The public page naming each learner's code donors, their commits and licenses.
+METHOD_SOURCES_URL = f"{CODE_URL}/blob/main/docs/method_sources.md"
 # The public rulebook; the dataset and organization cards link its leaderboard.
 RULES_URL = f"{CODE_URL}/blob/main/docs/tournament_rules.md"
+ROUND_ROBIN_URL = f"{CODE_URL}/blob/main/docs/tournaments.md#run-a-round-robin"
+# The site's definitions of the leaderboard's Execution and Teammate Messages
+# columns. The model, dataset and organization cards link it.
+DEFINITIONS_URL = (
+    "https://marl-battlegrounds.com/#leaderboard-rules~execution-and-teammate-messages"
+)
+# How every model this tool publishes runs, in the cards' words.
+# match_model_files accepts only format 1 files, whose decision program decides
+# for each agent on its own row and has no message output, so every card says
+# Decentralized and None. Before this tool accepts format 2, which can say
+# Centralized or Next tick, these values must come from each file instead. The
+# two definitions in ORG_EXECUTION copy the rules page word for word.
+EXECUTION_LINES = (
+    "- **Execution:** Decentralized (the model decides for each agent separately;"
+    f" [leaderboard definitions]({DEFINITIONS_URL}))\n"
+    "- **Teammate Messages:** None (no messages between teammates)\n"
+)
+DATASET_EXECUTION = (
+    "All nine teams, and every training opponent, are decentralized and send no\n"
+    f"teammate messages ([leaderboard definitions]({DEFINITIONS_URL})).\n"
+)
+# The nine methods of the ten-run study, in alphabetical order.
+LEADERBOARD = f"""\
+## Compare Your Method
+
+Researchers compare any set of methods in a round robin on held-out maps, scored
+by point margin and Elo. The [Tournaments guide]({ROUND_ROBIN_URL}) shows how to run
+one.
+
+Nine baseline methods, each trained ten times on Team Deathmatch (TDM), are ready to
+play:
+
+- [Feedforward IPPO](https://huggingface.co/{ORG}/tdm-baselines-feedforward-ippo)
+- [Feedforward MAPPO](https://huggingface.co/{ORG}/tdm-baselines-feedforward-mappo)
+- [HAPPO](https://huggingface.co/{ORG}/tdm-baselines-happo)
+- [PQN-IQL](https://huggingface.co/{ORG}/tdm-baselines-pqn-iql)
+- [PQN-VDN](https://huggingface.co/{ORG}/tdm-baselines-pqn-vdn)
+- [QMIX](https://huggingface.co/{ORG}/tdm-baselines-qmix)
+- [Recurrent IPPO](https://huggingface.co/{ORG}/tdm-baselines-recurrent-ippo)
+- [Recurrent MAPPO](https://huggingface.co/{ORG}/tdm-baselines-recurrent-mappo)
+- [TarMAC](https://huggingface.co/{ORG}/tdm-baselines-tarmac)
+
+Each repository holds all ten runs of one method. Use them as opponents,
+teammates or starting points for your own training; each card shows how to load a
+team.
+"""
+ORG_EXECUTION = f"""\
+## How the Models Run
+
+Every model here is decentralized: it decides for each agent separately, using
+only that agent's view (which includes what its teammates see), its own memory
+and the messages sent to it. A centralized model would pick all five actions
+together, so on the same tick it could also use each teammate's memory and
+actions. Only TarMAC's agents send messages; a teammate hears them on the next
+tick. The rules define both in the
+[Execution and Teammate Messages columns]({DEFINITIONS_URL}).
+"""
 # The day the clean copy replaced every released file, once (see clean).
 RE_RELEASE_DAY = "10 October 2026"
 DATASET_URL = f"https://huggingface.co/datasets/{ORG}/{DATASET_REPO}"
+SEASON_0_TABLE_URL = f"{DATASET_URL}/blob/main/season-0-ratings/RESULTS.md"
 PORTABLE_FORMAT = "marl-bgs-portable-model"
 FILE_FORMAT = "portable-model-1"
 SEASON = 0
@@ -189,27 +251,43 @@ _CONFIG_CLASSES = {
     "qmix": ("QMIXConfig", "qmix"),
     "pqn_vdn": ("PQNConfig", "pqn"),
 }
+# Each method's code donors, for the model card's "Learner Code" line. All four
+# Season 0 PPO runs trained with ValueNorm on (value_normalization in each run's
+# run_details.json), so their line names its source too.
+_MAVA = "[Mava](https://github.com/instadeepai/Mava)"
+_PPO_DONORS = (
+    f"Adapted from {_MAVA}, with ValueNorm from the "
+    "[official MAPPO code](https://github.com/marlbenchmark/on-policy)."
+)
+_LEARNER_CODE = {
+    "mappo": _PPO_DONORS,
+    "ippo": _PPO_DONORS,
+    "ff_mappo": _PPO_DONORS,
+    "ff_ippo": _PPO_DONORS,
+    "qmix": f"Adapted from {_MAVA}.",
+    "pqn_vdn": "Adapted from [JaxMARL](https://github.com/bold-lab-ai/JaxMARL).",
+}
 SAME_GAMES = {
     "identical": (
-        "Every file in this repository holds its save's exact weights and the "
-        "model's one decision program (checked for every save). The Season 0 "
-        "save's file plays the same games as the original save folder: in the "
-        "release check, 1,080 games against TDM-Alpha, TDM-Beta and TDM-Gamma "
-        "on test maps 47-51 (one RTX 5090, normal GPU mode, same seeds) matched "
-        "the original game for game."
+        "Every file holds its save's exact weights and the model's one decision "
+        "program (checked for every save). In the release check, the Season 0 "
+        "save's file matched the original save folder in all 1,080 games against "
+        "TDM-Alpha, TDM-Beta and TDM-Gamma on test maps 47-51 (one RTX 5090, "
+        "normal GPU mode, same seeds)."
     ),
     "slightly-different": (
-        "Every file in this repository holds its save's exact weights and the "
-        "model's one decision program (checked for every save). Its games can "
-        "differ slightly from the original save's recorded games, about as much "
-        "as the original differs from itself between two GPU runs."
+        "Every file holds its save's exact weights and the model's one decision "
+        "program (checked for every save). Its games can differ slightly from "
+        "the original save's, about as much as two GPU runs of the original "
+        "differ from each other."
     ),
 }
 _SAME_INPUTS = (
-    "On CPU, or on GPU in deterministic mode, the same file with the same inputs "
-    "and settings replays the same games. The Season 0 tournament played the "
-    "original save folder, which the results dataset keeps under "
-    "`season-0-originals/` with its weights unchanged."
+    "On one MARL-BGs version, on CPU or on GPU in deterministic mode, the same "
+    "file, inputs and settings replay the same games. A version with a different "
+    "JAX plays the same model but not the same games. The Season 0 tournament "
+    "played the original save folders, which the results dataset keeps under "
+    "`season-0-originals/` with their weights unchanged."
 )
 # One pattern per kind of secret. Each starts with fixed text, which lets the
 # regular expression engine skip quickly through large files.
@@ -407,6 +485,21 @@ MODELS = (
     ),
 )
 MODEL_REPOS = tuple(model.repo for model in MODELS)
+# The nine methods' ten training runs and their tournament. This tool updates only
+# the citations on their cards; it does not build or upload them.
+SEASON_1_DATASET_REPO = "tdm-season-1-results"
+SEASON_1_REPOS = (
+    "tdm-baselines-tarmac",
+    "tdm-baselines-happo",
+    "tdm-baselines-recurrent-ippo",
+    "tdm-baselines-feedforward-ippo",
+    "tdm-baselines-qmix",
+    "tdm-baselines-feedforward-mappo",
+    "tdm-baselines-pqn-vdn",
+    "tdm-baselines-recurrent-mappo",
+    "tdm-baselines-pqn-iql",
+    SEASON_1_DATASET_REPO,
+)
 type _Item = tuple[str, Literal["model", "dataset"]]
 _MODEL_ITEMS: tuple[_Item, ...] = tuple(
     (f"{ORG}/{repo}", "model") for repo in MODEL_REPOS
@@ -414,15 +507,15 @@ _MODEL_ITEMS: tuple[_Item, ...] = tuple(
 # (title, description, items). Hugging Face keeps collection descriptions short.
 COLLECTIONS: tuple[tuple[str, str, tuple[_Item, ...]], ...] = (
     (
-        "Season 0 Big Nine (TDM)",
+        "Season 0 (TDM)",
         "Season 0 Team Deathmatch: six trained models and the results. TDM-Alpha, "
         "TDM-Beta and TDM-Gamma ship inside the package, so the field is nine.",
         (*_MODEL_ITEMS, (f"{ORG}/{DATASET_REPO}", "dataset")),
     ),
     (
         "General Pool (TDM)",
-        "Every released Team Deathmatch entrant. Use any of them by name as an "
-        "opponent, a teammate or a starting point.",
+        "Team Deathmatch models that load by name as an opponent, a teammate or a "
+        "starting point: the six Season 0 models, then every new entrant.",
         _MODEL_ITEMS,
     ),
 )
@@ -491,12 +584,12 @@ class Validation:
     games : int
         Games played in the check.
     point_margin : float or None
-        Our points minus the opponent's points per game. None when the saved
+        The model's points minus the opponent's points per game. None when the saved
         check lacks points.
     kills : float or None
-        Our kills per game, or None when missing.
+        The model's kills per game, or None when missing.
     deaths : float or None
-        Our deaths (the opponent's kills) per game, or None when missing.
+        The model's deaths (the opponent's kills) per game, or None when missing.
 
     Notes
     -----
@@ -547,8 +640,6 @@ class Entrant:
         Training method key, such as ``"ippo"`` or ``"pqn_vdn"``.
     seed : int
         Training seed.
-    recipe : str
-        Training recipe name.
     step : int
         The save that played Season 0.
     folder_name : str
@@ -557,25 +648,16 @@ class Entrant:
         Season 0 rank, 1 being best.
     field : int
         Number of Season 0 entrants.
-    elo, elo_low, elo_high : float
-        Season 0 Elo and its 95% interval.
-    tier : str
-        Season 0 tier, such as ``"Platinum 4"``.
     """
 
     entrant: str
     label: str
     method: str
     seed: int
-    recipe: str
     step: int
     folder_name: str
     rank: int
     field: int
-    elo: float
-    elo_low: float
-    elo_high: float
-    tier: str
 
 
 def step_text(step: int) -> str:
@@ -625,11 +707,12 @@ def _repo(name: str) -> tuple[str, str]:
     Returns
     -------
     tuple of (str, str)
-        ``("MARL-BattleGrounds/<name>", "dataset")`` for the results dataset,
+        ``("MARL-BattleGrounds/<name>", "dataset")`` for a results dataset,
         else the same id with ``"model"``.
     """
     name = name.removeprefix(f"{ORG}/")
-    return f"{ORG}/{name}", "dataset" if name == DATASET_REPO else "model"
+    datasets = (DATASET_REPO, SEASON_1_DATASET_REPO)
+    return f"{ORG}/{name}", "dataset" if name in datasets else "model"
 
 
 def _size(value: int) -> str:
@@ -928,15 +1011,10 @@ def read_entrant(ratings: Path, case: str) -> Entrant:
         label=row["label"],
         method=row["method"],
         seed=int(row["seed"]),
-        recipe=row["recipe"],
         step=int(row["checkpoint_env_steps"]),
         folder_name=PurePosixPath(row["reference"]).name,
         rank=int(row["rank"]),
         field=len(rows),
-        elo=float(row["elo"]),
-        elo_low=float(row["elo_ci_low"]),
-        elo_high=float(row["elo_ci_high"]),
-        tier=row["tier"],
     )
 
 
@@ -1144,6 +1222,36 @@ def _numbers_text(values: Sequence[int]) -> str:
     return texts[0] if len(texts) == 1 else ", ".join(texts[:-1]) + f" and {texts[-1]}"
 
 
+def learner_code_text(method: str) -> str:
+    """Return the text of a model card's "Learner Code" line for one method.
+
+    The text credits the projects the method's learner code was adapted from,
+    with links, then links the Method Sources page for the exact commits,
+    licenses and changes. ``model_card`` uses it, and so does the private
+    script that added the line to the six live cards on 12 November 2026.
+
+    Parameters
+    ----------
+    method : str
+        A released Season 0 method key: ``"mappo"``, ``"ippo"``,
+        ``"ff_mappo"``, ``"ff_ippo"``, ``"qmix"`` or ``"pqn_vdn"``.
+
+    Returns
+    -------
+    str
+        One line of Markdown, without the ``- **Learner Code:**`` label.
+
+    Raises
+    ------
+    KeyError
+        ``method`` is not a released Season 0 method.
+    """
+    return (
+        f"{_LEARNER_CODE[method]} [Method Sources]({METHOD_SOURCES_URL}) lists the "
+        "exact commits, licenses and changes."
+    )
+
+
 def model_card(
     model: Model,
     entrant: Entrant,
@@ -1171,8 +1279,8 @@ def model_card(
     input_scale : float
         The model's input scale; starting training from it needs the same.
     repo_bytes : int
-        Total size in bytes of the repository's other files, for the
-        download note.
+        Total size in bytes of the repository's other files, for the card's
+        "This repository is about ..." sentence.
     citation : tuple of (str, str or None)
         The paper's BibTeX entry and arXiv id (see paper_citation).
 
@@ -1180,7 +1288,9 @@ def model_card(
     -------
     str
         Hugging Face YAML metadata, then the card in plain English, ending
-        with "Cite This Work" and "License and Contact".
+        with "Cite This Work" and "License and Contact". Its facts list gives
+        the Execution and Teammate Messages lines (EXECUTION_LINES) right
+        after the method.
 
     Raises
     ------
@@ -1209,17 +1319,6 @@ def model_card(
             *([f"arxiv:{citation[1]}"] if citation[1] else []),
         ],
         model_name=model.repo,
-        eval_results=[
-            EvalResult(
-                task_type="reinforcement-learning",
-                task_name="Team Deathmatch",
-                dataset_type=f"{ORG}/{DATASET_REPO}",
-                dataset_name="TDM Season 0",
-                metric_type="elo",
-                metric_value=round(entrant.elo),
-                metric_name="Season 0 Elo",
-            )
-        ],
     ).to_yaml()
     games = _numbers_text(panel.games)
     return f"""---
@@ -1231,62 +1330,46 @@ def model_card(
 This is the {entrant.label} model that played Season 0 of Team Deathmatch in
 [MARL-BattleGrounds]({CODE_URL}) (MARL-BGs), a JAX benchmark where two teams of
 five agents (Mage, Warrior, Hunter, Rogue and Priest) fight. This repository
-holds a portable model file for every save of its training and the training
+holds a portable model file for every save of its training, and its training
 records.
 
 - **Method:** {entrant.label} (`{entrant.method}`)
-- **Training Recipe:** `{entrant.recipe}`
+{EXECUTION_LINES}- **Learner Code:** {learner_code_text(entrant.method)}
 - **Training Seed:** {entrant.seed}
 - **Saves:** {len(steps):,}, from step {first:,} to step {last:,}
-- **Season 0 Save:** step {entrant.step:,} (`models/{model_file_name(entrant.step)}`)
-- **Season 0 Rank:** {entrant.rank} of {entrant.field}
-- **Season 0 Elo:** {round(entrant.elo):,} (95% interval {round(entrant.elo_low):,} \
-to {round(entrant.elo_high):,}), tier {entrant.tier}
+- **Season 0 Save:** Step {entrant.step:,} (`models/{model_file_name(entrant.step)}`)
+- **Season 0 Results:** Place {entrant.rank} of {entrant.field} in the [Season 0 table]({SEASON_0_TABLE_URL})
 
 A step is one environment transition: one game moving forward one tick.
 
 ## Use It
+
+```bash
+pip install "marl-battlegrounds>=1.1.0"
+```
 
 ```python
 import marl_battlegrounds as marl_bgs
 
 name = "{name}"
 system = marl_bgs.load_method(name)  # the save that played Season 0
-result = marl_bgs.evaluate(system, "tdm-alpha", num_episodes=20)
+result = marl_bgs.evaluate(system, "tdm-alpha-v2", num_episodes=20)
 ```
 
-The examples below reuse `marl_bgs` and `name` from this one. Add `@` to the
-name to pick another save:
+Add `@` to the name to pick another save: `@final` is the last save (step
+{last:,}), `@100M` is the nearest save at or before 100,000,000 steps (step
+{near:,}), and `@{step_text(near)}` is exactly that save. A step with no save
+gives an error that lists the nearest saves.
 
-- `{name}@final` is the last save (step {last:,}).
-- `{name}@100M` is the nearest save at or before 100,000,000 steps (here step
-  {near:,}).
-- `{name}@{step_text(near)}` is exactly that save. A step with no save gives an
-  error that lists the nearest saves.
-
-A name works anywhere MARL-BGs takes a model: an opponent, a pool member, a
-teammate, an evaluation and the BattleClient. Each file downloads once and is
-checked against `steps.csv` before use. The
-[Released Models guide]({GUIDE_URL}) shows the whole workflow.
-
-### Train Against a Ladder of Its Saves
-
-```python
-from marl_battlegrounds import training
-
-ladder = [f"{{name}}@{{millions}}M" for millions in (50, 100, 150, 200)]
-config = training.TrainConfig(
-    method="mappo",
-    opponents={{"self": 0.2, **dict.fromkeys(ladder, 0.2)}},
-    validation_opponents=(name, "tdm-alpha"),
-)
-training.train(config, output_dir="runs/ladder")
-```
-
-To play a mix of saves in your own evaluation, use
-`marl_bgs.pool({{f"{{name}}@50M": 1.0, f"{{name}}@final": 1.0}})`.
+A name works anywhere MARL-BGs takes a model, such as an opponent, a teammate,
+an evaluation or the BattleClient. Each file downloads once and is checked
+against `steps.csv` before use. The examples below reuse `marl_bgs` and `name`.
+The [Released Models guide]({GUIDE_URL}) shows the whole workflow.
 
 ### Start Training From It
+
+Training needs one more part of the package:
+`pip install "marl-battlegrounds[training]>=1.1.0"`.
 
 ```python
 from marl_battlegrounds import training
@@ -1300,53 +1383,18 @@ config = training.TrainConfig(
 ```
 
 The new run starts from this save's weights. The rest of the learner, such as
-the critic, the mixer and the optimizer state, starts fresh. The method and the
-input scale must match this model's. Training state is not released, so a
-released run cannot continue exactly where it stopped; start a new run from any
-save instead.
+the critic, the mixer or the optimizer state, starts fresh. The method and input
+scale must match this model's. Training state is not released, so the original
+run cannot be continued; start a new run from any save instead.
 
-### Choose a Save by Its Validation Result
-
-```python
-import csv
-
-from huggingface_hub import hf_hub_download
-
-path = hf_hub_download("{name}", "steps.csv")
-with open(path, newline="") as file:
-    rows = [row for row in csv.DictReader(file) if row["validation_games"]]
-best = max(rows, key=lambda row: float(row["validation_point_margin"]))
-system = marl_bgs.load_method(f"{{name}}@{{best['step']}}")
-```
-
-### Offline Use and Clusters
-
-```bash
-python -m marl_battlegrounds models download {name}@final
-HF_HUB_OFFLINE=1 python my_experiment.py
-```
-
-The first command fills the Hugging Face cache. With `HF_HUB_OFFLINE=1`, later
-runs, for example on compute nodes that share the cache, never use the network.
-
-### Download the Files Yourself
-
-```bash
-hf download {name} --local-dir {model.repo}
-hf download {name} models/{model_file_name(near)} --local-dir {model.repo}
-```
-
-The first command fetches the whole repository (about {_size(repo_bytes)}); the
-second fetches one file. A downloaded folder takes the same `@` names, as in
-`marl_bgs.load_method("{model.repo}@100M")`, and one file loads by its path,
-as in `marl_bgs.load_method("{model.repo}/models/{model_file_name(near)}")`.
+The [Released Models guide]({GUIDE_URL}) also shows how to train against a ladder of saves, choose a save by its validation result, work offline and download the files. This repository is about {_size(repo_bytes)}.
 
 ## What Is in This Repository
 
 | Path | Holds |
 |---|---|
-| `models/step-XXX_XXX_XXX.zip` | One portable model file per save, named by its step in groups of three digits. Each file holds one agent's decision function, exported with `jax.export`, and its weights. It runs under `jit` and `vmap` without the original training code. |
-| `steps.csv` | One row per file: `step`, `kind`, `file`, `bytes`, `sha256`, `original_checkpoint_id` (the save's id in the training records), `actor_digest`, the validation result where the run checked that save, and `format`. |
+| `models/step-XXX_XXX_XXX.zip` | One portable model file per save, named by its step. It holds one agent's decision function (exported with `jax.export`) and its weights, and runs under `jit` and `vmap` without the training code. |
+| `steps.csv` | One row per file: `step`, `kind`, `file`, `bytes`, `sha256`, `original_checkpoint_id` (the save's id in the training records), `actor_digest`, the validation result where one exists, and `format`. |
 | `config.json` | The method, the Season 0 save and the SHA-256 of `steps.csv`. |
 | `training-records/{FIRST_RECORDS}/` | Records of the first training run, steps {first:,} to {boundary:,}: settings, learning curves, update logs and validation games. |
 | `training-records/{SECOND_RECORDS}/` | Records of the run that continued it, steps {boundary:,} to {last:,}. |
@@ -1356,32 +1404,28 @@ run's copy.
 
 ## Validation Results in `steps.csv`
 
-During training, the run checked some saves against a fixed panel: \
-{_members_text(panel)}, on validation maps {_numbers_text(panel.maps)}, \
-{games} games per check. `validation_point_margin` is our points minus the
-opponent's points per game; `validation_kills` and `validation_deaths` are our
-kills and deaths per game. Each averages the map and opponent groups with equal
-weight. An empty cell means the run did not check that save. These are the
-run's routine checks; its larger confirmation checks are in
+Training checked some saves against a fixed panel: {_members_text(panel)}. \
+Each check played {games} games on validation maps {_numbers_text(panel.maps)}. \
+`validation_point_margin` is this model's points minus its opponent's per game,
+and `validation_kills` and `validation_deaths` are its kills and deaths per game.
+All three are averaged over maps and opponents with equal weight. An empty cell
+means the save was not checked. Larger confirmation checks are in
 `training-records/*/validation_results.json`.
 
-## Same Model, Same Games?
+## Reproducibility
 
 {claim} {_SAME_INPUTS}
 
-## Keeping Files Loadable
-
-Each file runs on JAX up to 6 months newer than the JAX that made it, as
-[JAX promises for exported programs](https://docs.jax.dev/en/latest/export/export.html#compatibility-guarantees)
-(the JAX version is in the file's `model.json`). MARL-BGs pins its JAX version,
-so each MARL-BGs version runs the JAX its released files were made with. Before
-MARL-BGs moves to a JAX outside that window, every file is republished in a
-newer format as a new file.
+Files run on JAX up to 6 months newer than the JAX that made them, as
+[JAX promises for exported programs](https://docs.jax.dev/en/latest/export/export.html#compatibility-guarantees);
+each file's `model.json` names its JAX version. Each MARL-BGs version
+pins a JAX inside that window. Before moving past it, we republish the files in a
+newer format as new files.
 
 Every file was re-released once, on {RE_RELEASE_DAY}, to remove local folder
-paths from the saved descriptions; the programs and weights are byte-identical.
-Files are never replaced again: MARL-BGs 1.0.1 and later pin these exact
-commits.
+paths from the saved descriptions; programs and weights stayed byte-identical.
+Model files are never replaced again, and MARL-BGs 1.0.1 and later pin these
+exact commits.
 
 ## Season 0 Results
 
@@ -1590,7 +1634,8 @@ def dataset_card(
     -------
     str
         Hugging Face YAML metadata, with ``configs`` naming only the small
-        tables in ``_VIEWER_TABLES``, then the card in plain English.
+        tables in ``_VIEWER_TABLES``, then the card in plain English. Its
+        opening paragraph ends with DATASET_EXECUTION.
     """
     metadata = DatasetCardData(
         license="apache-2.0",
@@ -1612,9 +1657,8 @@ def dataset_card(
         ],
     ).to_yaml()
     panel = " and ".join(f"`{name}`" for name in panel_models)
-    rows = "\n".join(
-        f"| `{repo}` | [{ORG}/{repo}](https://huggingface.co/{ORG}/{repo}) |"
-        for repo in MODEL_REPOS
+    models = ", ".join(
+        f"[{repo}](https://huggingface.co/{ORG}/{repo})" for repo in MODEL_REPOS
     )
     return f"""---
 {metadata}
@@ -1626,26 +1670,23 @@ Season 0 of Team Deathmatch in [MARL-BattleGrounds]({CODE_URL}) (MARL-BGs) was
 a round robin of nine teams: six trained models and the three scripted bots
 TDM-Alpha, TDM-Beta and TDM-Gamma, which ship inside the package. They played
 {games:,} games on test maps {_numbers_text(maps)}. This dataset holds every game,
-the ratings, the original save folders and the training opponents.
+the ratings, the original save folders and the training opponents. Season 0's
+Elos have their own scale, so do not compare them with the current leaderboard's.
+{DATASET_EXECUTION}
+Each model comes from a training run of about 250 million game steps.
 
-Each of the six models comes from a run of about 250 million game steps.
-Every entry on the [leaderboard]({RULES_URL}) gets the same budget on the same
-machine, so the leaderboard rewards MARL methods that are efficient in both
-samples and compute.
+The tournament ran on JAX 0.10.1, which MARL-BGs 1.0.4 also uses. A version with a
+different JAX plays these models but not the same games.
 
 | Path | Holds |
 |---|---|
 | `season-0-ratings/` | The Season 0 tables: `ratings.csv` (rank, Elo with its 95% interval, tier, wins, draws, losses, point margin, kills and deaths), `head_to_head.csv`, `map_results.csv`, `final_policies.csv` (each model's training settings) and `RESULTS.md`. |
-| `season-0-games/` | A replay of the Season 0 round robin that also saved every game's full metrics. Every game's result matches the original run game for game. One row per game (`match_results.csv`), per-pair and per-map tables, the tournament settings (`tournament_config.json`) and `full_metrics.csv`, every game's full metrics. That file has 11,222 columns, too wide for the viewer, so it stays a plain CSV file. |
+| `season-0-games/` | A rerun of the Season 0 round robin that also saved every game's full metrics; every result matches the original run game for game. It holds `match_results.csv` (one row per game), per-pair and per-map tables, the tournament settings (`tournament_config.json`) and `full_metrics.csv`. That file has 11,222 columns, too wide for the dataset viewer, so it stays a plain CSV file. |
 | `entrants.csv` | Each trained entrant's tournament name, released name, exact step and original checkpoint id. |
-| `season-0-originals/<repo>/` | The original save folder each model played Season 0 with, with its weights unchanged. The official Season 0 snapshot uses these, so its recorded games stay exact. |
+| `season-0-originals/<repo>/` | The original save folder that each model played Season 0 with. Its weights are unchanged. |
 | `training-opponents/` | The training and validation opponents (`pool.json` and `models/`). The model repositories' validation results were measured against {panel} from here, with TDM-Alpha, TDM-Beta and TDM-Gamma. |
 
-The six models, one portable file per save:
-
-| Model | Repository |
-|---|---|
-{rows}
+Each model has its own repository, with one portable file per save: {models}.
 
 ## Use It
 
@@ -1664,6 +1705,13 @@ print(ratings[0]["label"], ratings[0]["elo"])
 
 ```bash
 hf download {ORG}/{DATASET_REPO} --repo-type dataset --local-dir {DATASET_REPO}
+```
+
+With MARL-BGs 1.0.4 or later, one command downloads only the training opponents,
+and training then finds them with downloads off:
+
+```bash
+python -m marl_battlegrounds models download {ORG}/{DATASET_REPO}/training-opponents
 ```
 
 Every file was re-released once, on {RE_RELEASE_DAY}, to remove local folder
@@ -1793,21 +1841,12 @@ class OrgRow:
         Repository name inside the organization.
     label : str
         The model's display name, such as ``"Recurrent IPPO"``.
-    rank : int
-        Season 0 rank (1 is the top).
-    elo : float
-        Season 0 Elo.
-    tier : str
-        Season 0 tier, such as ``"Gold 3"``.
     saves : int
         Number of released saves (rows of ``steps.csv``).
     """
 
     repo: str
     label: str
-    rank: int
-    elo: float
-    tier: str
     saves: int
 
 
@@ -1837,7 +1876,7 @@ def org_rows(release: Path) -> list[OrgRow]:
             entrants = {row["entrant"]: row for row in csv.DictReader(file)}
         with (dataset / "season-0-ratings/ratings.csv").open(newline="") as file:
             ratings = {row["entrant"]: row for row in csv.DictReader(file)}
-        rows: list[OrgRow] = []
+        rows: list[tuple[int, OrgRow]] = []
         for model in MODELS:
             with (release / model.repo / "steps.csv").open(newline="") as file:
                 saves = sum(1 for _ in csv.DictReader(file))
@@ -1847,21 +1886,13 @@ def org_rows(release: Path) -> list[OrgRow]:
                 if row["released_name"].startswith(f"{ORG}/{model.repo}@")
             )
             rating = ratings[entrant]
-            rows.append(
-                OrgRow(
-                    model.repo,
-                    rating["label"],
-                    int(rating["rank"]),
-                    float(rating["elo"]),
-                    rating["tier"],
-                    saves,
-                )
-            )
+            row = OrgRow(model.repo, rating["label"], saves)
+            rows.append((int(rating["rank"]), row))
     except (OSError, KeyError, StopIteration, ValueError) as error:
         raise PublishError(
             f"Cannot read the card table from {release}: {error}"
         ) from error
-    return sorted(rows, key=lambda row: row.rank)
+    return [row for _, row in sorted(rows, key=lambda pair: pair[0])]
 
 
 def org_card(rows: Sequence[OrgRow], citation: tuple[str, str | None]) -> str:
@@ -1879,8 +1910,10 @@ def org_card(rows: Sequence[OrgRow], citation: tuple[str, str | None]) -> str:
     str
         Space YAML metadata (static SDK), then the card in plain English: the
         tagline, the arXiv badge (when ``citation`` has an arXiv id), what
-        MARL-BGs is, what wins and what its leaderboard rewards, the models
-        with their Season 0 results, the one-line names, three lines of code,
+        MARL-BGs is (its opening follows the repository README's), the game
+        and its classes, what wins and what its leaderboard rewards, the nine
+        methods (LEADERBOARD), the Season 0 starter set, how the models
+        run (ORG_EXECUTION), the one-line names, three lines of code,
         who may enter the leaderboard, links, the citation and the contact.
         Hugging Face shows this file as the organization card when the Space
         has no ``index.html``.
@@ -1894,8 +1927,7 @@ def org_card(rows: Sequence[OrgRow], citation: tuple[str, str | None]) -> str:
         else ""
     )
     table = "\n".join(
-        f"| [{row.label}](https://huggingface.co/{ORG}/{row.repo}) | {row.rank} | "
-        f"{round(row.elo):,} | {row.tier} | {row.saves:,} |"
+        f"| [{row.label}](https://huggingface.co/{ORG}/{row.repo}) | {row.saves:,} |"
         for row in rows
     )
     return f"""---
@@ -1910,54 +1942,65 @@ pinned: false
 
 {badge}[MARL-BattleGrounds]({CODE_URL}) (MARL-BGs) is an easy-to-use, JAX-native
 benchmark for heterogeneous and competitive team-vs-team multi-agent
-reinforcement learning (MARL). MARL-BGs fills the missing middle: rich team
-play, with fast and cheap experiments on one GPU. Its five classes are built
-to help allies and counter enemies, so the team that wins is the one that
-coordinates its specialists best, not the one with the best individual agents.
+reinforcement learning (MARL). MARL environments tend to be fast and simple, like
+SMAX, or rich and costly, like Dota 2. MARL-BGs fills the missing middle, giving
+you rich team play with fast, cheap experiments on one GPU.
 
-Every entry on its [leaderboard]({RULES_URL}) gets the same budget on the same
-machine, so the leaderboard rewards MARL methods that are efficient in both
-samples and compute.
+Two teams of up to five agents fight on 52 hand-designed maps. Each agent is a
+Mage, Warrior, Hunter, Rogue or Priest, classes inspired by World of Warcraft®.
+Each class is built to help allies and counter enemies, so the game is designed
+to reward the team that best coordinates its specialists, not the team with the
+best individual agents.
 
-## The Season 0 Models
+{LEADERBOARD}
+## The Season 0 Starter Set
 
-Each repository holds one trained model: a portable JAX file for every save
-from the start of its training to 250 million steps, `steps.csv` (one row per
-save, with its validation result where training checked that save) and the
-training records. Use them as opponents, as teammates, or as starting points
-for your own training.
+Six earlier TDM models, one training run each. They load by name in three lines,
+and the nine baselines trained against their saves. Each repository holds a
+portable JAX file for every save up to 250 million steps, `steps.csv` (one row
+per save, with its validation result where one exists) and the training records.
 
-| Model | Season 0 Rank | Elo | Tier | Saves |
-|---|---|---|---|---|
+| Model | Saves |
+|---|---:|
 {table}
 
-The scripted bots TDM-Alpha, TDM-Beta and TDM-Gamma ship inside the package,
-so the Season 0 field is nine. Every game, rating and original save folder is in
-the dataset [{ORG}/{DATASET_REPO}]({DATASET_URL}).
+Their own tournament is the [Season 0 table]({SEASON_0_TABLE_URL}). Every game
+is in the same dataset, [{ORG}/{DATASET_REPO}]({DATASET_URL}).
 
-## Use One in Three Lines
+{ORG_EXECUTION}
+## Use a Season 0 Model in Three Lines
+
+```bash
+pip install "marl-battlegrounds>=1.1.0"
+```
 
 ```python
 import marl_battlegrounds as marl_bgs
 
 system = marl_bgs.load_method("{example}@final")
-result = marl_bgs.evaluate(system, "tdm-alpha", num_episodes=20)
+result = marl_bgs.evaluate(system, "tdm-alpha-v2", num_episodes=20)
 ```
 
-Add `@final` (the last save), `@100M` (the nearest save at or before
-100,000,000 steps) or an exact step such as `@99_942_400` to pick a save; with
-no `@`, a name gives the save that played Season 0. Each file downloads once and
-is checked before use. Saved results record the exact file and commit, so
-resuming a run loads the same file. No account or token is needed.
+With no `@`, a name gives the save that played Season 0. Add `@final` (the last
+save), `@100M` (the nearest save at or before 100,000,000 steps) or an exact step
+such as `@99_942_400` to pick another. Each file downloads once, is checked
+before use and needs no account or token. Saved results record the exact file
+and commit, so a resumed run loads the same file.
 
-## Enter the Leaderboard
+## The Official Tournament
 
-Any method that runs as pure JAX may enter, not only MARL: learned, scripted,
-search-based, hybrid or built on a language model. Each entry plays the current
-Big Nine, so the benchmark's difficulty grows with the quality of its entries.
-Every entrant and its saved models are released here with its season's table,
-so the opponent pool grows for every researcher. The [rules]({RULES_URL}) give each
-season's dates, and the [README]({CODE_URL}#leaderboard) shows how to enter.
+A recurring official tournament applies the same protocol to submissions, and
+anyone can download its teams as opponents or teammates. Every method sent to its
+[leaderboard]({RULES_URL}) is trained with the same budget on the same machine, so
+the leaderboard rewards methods that are efficient in both samples and compute.
+
+Any method that runs as pure JAX and exports to our portable model file may
+enter, not only MARL: learned, scripted, search-based, hybrid or built on a
+language model. Every entrant and its
+saved models are released here with its season's table, so the opponent pool
+keeps growing. The [rules]({RULES_URL}) say whom an entry
+plays, how it joins and when each season closes, and the
+[README]({CODE_URL}#leaderboard) shows how to enter.
 
 ## Links
 
@@ -1965,8 +2008,8 @@ season's dates, and the [README]({CODE_URL}#leaderboard) shows how to enter.
 - Install: `pip install marl-battlegrounds` ([PyPI](https://pypi.org/project/marl-battlegrounds/))
 - How to use the released models: [the Released Models guide]({GUIDE_URL})
 - Website: [marl-battlegrounds.com](https://marl-battlegrounds.com)
-- Collections: **Season 0 Big Nine (TDM)** (the six models and the results) and
-  **General Pool (TDM)** (every released entrant)
+- Collections: **Season 0 (TDM)** (the six models and the results) and
+  **General Pool (TDM)** (the six models, then every new entrant)
 
 {citation_section(*citation)}
 ## Contact
@@ -2131,12 +2174,15 @@ def public_text(text: str, role: Role, paths: PathMap) -> str:
     -------
     str
         The text with each path under ``paths.search`` replaced by public_path,
-        each GPU id (``GPU-<uuid>``) replaced by ``GPU-<id>``, and the old
+        each GPU id (``GPU-<uuid>``) replaced by ``GPU-<id>``, and each old
         repository address replaced by CODE_URL. Everything else is unchanged.
     """
     pattern = re.compile(re.escape(paths.search) + r"[^\s\"'`,;)\]}>|]*")
     text = pattern.sub(lambda match: public_path(match.group(0), role, paths), text)
-    return _GPU_ID.sub("GPU-<id>", text).replace(OLD_CODE_URL, CODE_URL)
+    text = _GPU_ID.sub("GPU-<id>", text)
+    for old in OLD_CODE_URLS:
+        text = text.replace(old, CODE_URL)
+    return text
 
 
 def _json_line(value: object) -> bytes:
@@ -2429,8 +2475,11 @@ def scan_folder(folder: Path) -> tuple[int, list[tuple[Path, list[str]]]]:
 
 
 def _report_scan(folder: Path) -> bool:
-    """Scan a folder, print the result and return True when it is clean."""
+    """Scan a folder, print the result and return True when it has files, all clean."""
     count, findings = scan_folder(folder)
+    if not count:
+        print(f"refused: no files found in {folder}")
+        return False
     if not findings:
         print(f"scan: {count} files in {folder}, no secrets or local paths found")
         return True
@@ -2805,8 +2854,9 @@ def cards(api: HfApi, *, dry_run: bool) -> int:
 
     Notes
     -----
-    Reads the six model cards, the dataset card and the organization card from
-    Hugging Face, replaces only their "Cite This Work" sections and arXiv tags
+    Reads the cards of MODEL_REPOS, DATASET_REPO, SEASON_1_REPOS and the
+    organization from Hugging Face, replaces only their "Cite This Work" sections
+    and arXiv tags
     (see with_citation), and uploads only the cards that changed. Only
     ``README.md`` files change, so no model file or pinned commit changes. Needs
     nothing but this checkout's README.md and a token that can write to the
@@ -2814,7 +2864,7 @@ def cards(api: HfApi, *, dry_run: bool) -> int:
     """
     citation = paper_citation(_README.read_text())
     targets = [
-        *(_repo(name) for name in (*MODEL_REPOS, DATASET_REPO)),
+        *(_repo(name) for name in (*MODEL_REPOS, DATASET_REPO, *SEASON_1_REPOS)),
         (ORG_CARD_REPO, "space"),
     ]
     for repo_id, repo_type in targets:

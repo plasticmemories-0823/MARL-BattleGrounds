@@ -135,7 +135,9 @@ def mirror_action_indices(indices: Array, flag: Array) -> Array:
     Parameters
     ----------
     indices : Array
-        Int32 categorical indices 0..197 with any shape L.
+        Int32 categorical indices 0..197 with any shape L, as sampling or a
+        greedy choice returns them. The range is not checked: a flagged index
+        outside it gives a wrong index, not an error.
     flag : Array
         Boolean array of shape L, or broadcastable to it. True rows are mapped;
         False rows are returned unchanged.
@@ -236,6 +238,37 @@ def sample_actions(logits: Array, mask: Array, keys: Array) -> Array:
         raise ValueError("Baseline action sampling requires Threefry random keys.")
     sampled = jax.vmap(jax.random.categorical)(flat_keys, rows)
     return sampled.astype(jnp.int32).reshape(leading)
+
+
+def greedy_actions(logits: Array, mask: Array) -> Array:
+    """Choose the most likely legal categorical index for every sample.
+
+    Parameters
+    ----------
+    logits : Array
+        Finite scores shaped (*L, 198), converted to float32.
+    mask : Array
+        Matching Boolean legality. Every row must have a legal category.
+
+    Returns
+    -------
+    Array
+        Int32 indices with shape L. Decode using decode_actions.
+
+    Raises
+    ------
+    TypeError
+        The mask is not Boolean.
+    ValueError
+        Logit and mask shapes do not match or the final width is not 198.
+
+    Notes
+    -----
+    Supports jit and vmap and uses no random key. Illegal entries are never
+    chosen; ties go to the lowest index, so equal inputs always give equal
+    actions. An empty mask violates the precondition and is not repaired.
+    """
+    return jnp.argmax(_masked_logits(logits, mask), axis=-1).astype(jnp.int32)
 
 
 def action_log_prob(logits: Array, mask: Array, indices: Array) -> Array:

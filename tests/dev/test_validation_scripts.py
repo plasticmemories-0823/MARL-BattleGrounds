@@ -8,6 +8,7 @@ In hosted CI, every shard runs all its tests even after a failure, and a failed
 static check does not skip them.
 Copied candidate indexes stay with the parent gate; child checks use their own
 repositories. Raw donor fixtures keep their bytes without weakening source checks.
+No script under scripts or examples shares a name with a standard Python module.
 """
 
 import os
@@ -16,6 +17,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -675,10 +677,17 @@ def test_gpu_gate_distinguishes_clean_qualification_from_dirty_diagnostic(
     clean_records = _log_records(clean_log)
     assert clean_records
     assert {record[2] for record in clean_records} == {str(repository)}
-    assert {record[3] for record in clean_records} == {"cuda"}
+    kernel_records = [
+        record
+        for record in clean_records
+        if record[1] == "uv" and "tests/core/test_gpu_solver_kernel.py" in record[5]
+    ]
+    main_records = [record for record in clean_records if record not in kernel_records]
+    assert {record[3] for record in main_records} == {"cuda"}
+    assert [record[3] for record in kernel_records] == ["cuda,cpu", "cuda,cpu"]
     pytest_invocations = [
         record[5]
-        for record in clean_records
+        for record in main_records
         if record[1] == "uv" and re.search(r"(?:^|\s)pytest(?:\s|$)", record[5])
     ]
     assert len(pytest_invocations) == 1
@@ -753,3 +762,12 @@ def test_gpu_probe_failure_is_fatal_and_skips_focused_tests(tmp_path: Path) -> N
     assert not any(
         re.search(r"(?:^|\s)pytest(?:\s|$)", invocation) for invocation in invocations
     )
+
+
+def test_no_script_hides_a_standard_module() -> None:
+    # Python puts a script's folder first on sys.path, so a select.py beside it
+    # replaces the standard select wherever that is not built into Python.
+    folders = (_REPOSITORY_ROOT / "scripts", _REPOSITORY_ROOT / "examples")
+    scripts = [path for folder in folders for path in folder.rglob("*.py")]
+    assert scripts
+    assert [str(path) for path in scripts if path.stem in sys.stdlib_module_names] == []

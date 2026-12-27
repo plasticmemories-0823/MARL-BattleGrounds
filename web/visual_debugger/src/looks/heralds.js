@@ -46,7 +46,7 @@
  *     fallen; "CHARGE · TEAM A +1").
  *   - Trade: both teams lost champions this tick (the fallen of each team
  *     with a divider; "TEAM A LOST 1 · TEAM B LOST 1"; neutral).
- *   - Scores Level (the owner's "Comeback"): the scores became level this
+ *   - Scores Level (once called "Comeback"): the scores became level this
  *     tick after one team had led by 3 or more (the row's largestLeadBefore
  *     host fact): both teams' crests; "7 – 7" / "Scores Level"; neutral.
  *   - Ultimate Combo: two or more damaging Ultimates struck the same
@@ -64,7 +64,7 @@
  *   color at 35% across the arena's top band, behind the card. Each card's
  *   group carries `data-herald-moments`, the kinds it names in order (for
  *   example "multi trade"). Every moment card is this plate: there is no
- *   one-line band or chip form (owner, 4 Oct 2026). The plate enters at the
+ *   one-line band or chip form (4 Oct 2026). The plate enters at the
  *   row's phaseStart (the plan's: the first Fall beat, or the tick's settled
  *   time when only a Rescue, Ticks Left or a Combo without a fall is named,
  *   or the later time the painter's card queue gives it) and, when the
@@ -85,7 +85,7 @@
  * `match_moments` off nothing is drawn (the scorebug still shows score and
  * result).
  *
- * Placement (Sliding Top Placement, owner 4 Oct 2026): a herald plate always
+ * Placement (Sliding Top Placement, 4 Oct 2026): a herald plate always
  * hugs the top edge of the arena's visible area. It tries spots across the
  * whole width and picks the one that covers the fewest champions, then the
  * least champion area, then the one nearest the centre. Only when every
@@ -137,7 +137,11 @@
  * champion never moves a card. Nothing here imports a researcher helper or
  * reads a researcher view or match summary.
  */
-import { classIdentityFromId, teamLabelFromId } from "../agent-identity.js";
+import {
+  classIdentityFromId,
+  scoreCountText,
+  teamLabelFromId,
+} from "../agent-identity.js";
 import { classAbilityNameV1 } from "../class-documentation.js";
 import { createSvgIcon } from "../icons.js";
 import { createSemanticDescriptor } from "../tooltip.js";
@@ -336,7 +340,7 @@ const DEFAULT_BOUNDS = Object.freeze({
 const MULTI_NAMES = Object.freeze(["", "", "Double", "Triple", "Quadruple", "Penta"]);
 
 /**
- * The Minimum Card Time (owner, 4 Oct 2026): a moment card stays on screen at
+ * The Minimum Card Time (4 Oct 2026): a moment card stays on screen at
  * least this long, in replay time ms (2 s at 1x, 1 s at 2x), before the next
  * card may replace it. The painter's card queue (choreography-painter.js)
  * owns the waiting; this look only draws the times it is given.
@@ -409,14 +413,17 @@ export function textWidth(text, size, caps = false) {
  *   "combat_debugger" (the BattleClient and DevClient at game over); any
  *   other value gives []. verdict is {scores: {1: number, 2: number},
  *   winnerTeamId: 1 | 2 | null, tick, basis: "threshold" | "horizon" |
- *   "tie", pointsToWin, teams?: {1?: {name, short?}, 2?: {name, short?}}
+ *   "tie", pointsToWin, taskMode? (the game's task mode, which names the
+ *   target's unit: Points, or Captures for 3; absent reads as Points), teams?: {1?: {name, short?}, 2?: {name, short?}}
  *   (each team's controller line, shown under its team word: the full line
  *   name ("You + Recurrent MAPPO") when it fits the column at 15 px, else
  *   the short line ("You + 4 Policies") when given, else the full line at 13
  *   or 11 px, cut with "…" only when it still does not fit),
  *   honours?: [{label, value, leaders: [{classId, teamId}]}] (at most 3 are
  *   drawn; an older row with classId and teamId and no leaders names one
- *   leader)}. The caller passes the frame's own Honors (every champion in
+ *   leader), summary? (default true; false for a game with no Match Summary
+ *   sheet, such as Capture the Flag until its own summary exists: the card
+ *   then has its Show Arena button only)}. The caller passes the frame's own Honors (every champion in
  *   both views: they come only once the game is over). leftTeamId (1 or 2,
  *   default 1) is the team whose home end is on the left of the arena: its
  *   column is drawn on the left. tucked true (the page's Show Arena) or
@@ -591,7 +598,7 @@ function streakFacts(event) {
  * The store's headline order (match-moments.js RANK): when several moments
  * share a tick, the lowest number heads the card and the next two join its
  * eyebrow. The Verdict (0) is drawn by the clients' renderer, not here.
- * Penta Takedown (0.5, owner 4 Oct 2026) heads the Team Wiped it causes.
+ * Penta Takedown (0.5, 4 Oct 2026) heads the Team Wiped it causes.
  */
 export const MOMENT_RANK = Object.freeze({
   penta: 0.5,
@@ -633,7 +640,7 @@ const FALL_KINDS = Object.freeze(
 
 /**
  * Ticks before the draw tick on which a Ticks Left card is born (store
- * moonset). Only 30 since the owner removed the 10, 5, 4, 3, 2 and 1 cards
+ * moonset). Only 30 since the 10, 5, 4, 3, 2 and 1 cards were removed
  * (4 Oct 2026).
  */
 const TICKS_LEFT_MARKS = Object.freeze([30]);
@@ -1369,7 +1376,7 @@ function glyphLayout(spec, medallions, dividerAfter) {
  * it on a held card, or on a card that enters and leaves in one tick).
  *
  * The card names cardMoments(event, filters) (null when there are none). It
- * is always a "herald-plate" record (owner, 4 Oct 2026: one plate style)
+ * is always a "herald-plate" record (4 Oct 2026: one plate style)
  * with title, eyebrow, ruleTeam, medallions (at most PLATE_MEDALLIONS_MAX),
  * dividerAfter, diamondClassKey, glyphs (glyphLayout's PlacedGlyph list) and
  * glyphWidth; a tier-1 plate (Penta Takedown, Team Wiped, First Blood, Match
@@ -1474,7 +1481,7 @@ function heraldRecord(
 
 /**
  * Choose the spot for a card in the arena's top band: Sliding Top Placement
- * (owner, 4 Oct 2026). Pure.
+ * (4 Oct 2026). Pure.
  *
  * bounds is the arena rectangle; slot comes from slotOf (its top is the
  * card's top, so the card hugs the top edge, and the middle of x0 and x1 is
@@ -1776,12 +1783,18 @@ function lineupRecord(input, bounds, full) {
 /**
  * Return the verdict's words: {eyebrow, results {1, 2}, lead (or null)}.
  *
- * verdict is the caller's final facts (see records). Pure.
+ * verdict is the caller's final facts (see records). The eyebrow names the
+ * target with its unit from scoreCountText: "Tick 204 · Team A Reached 20
+ * Points", "Tick 6 · Team A Reached 3 Captures", "Tick 300 · No Team Reached 20
+ * Points", "Tick 300 · Both Reached 20 Points · Tied". Pure.
  *
  * @param {JsonRecord} verdict
  */
 function verdictWords(verdict) {
-  const target = Number(verdict.pointsToWin);
+  const goal = Number(verdict.pointsToWin);
+  // The target with its unit: "20 Points" in Team Deathmatch, "3 Captures" in
+  // Capture the Flag (verdict.taskMode).
+  const target = scoreCountText(verdict.taskMode, goal);
   const tick = Number(verdict.tick);
   const scores = isRecord(verdict.scores) ? verdict.scores : {};
   const winner =
@@ -1803,7 +1816,7 @@ function verdictWords(verdict) {
           : null,
     };
   }
-  const both = Number(scores[1]) >= target && Number(scores[2]) >= target;
+  const both = Number(scores[1]) >= goal && Number(scores[2]) >= goal;
   return {
     eyebrow: both
       ? `Tick ${tick} · Both Reached ${target} · ${teamLabelFromId(winner)} Scored More`
@@ -1860,7 +1873,7 @@ function honourValueText(value) {
  * per honor (its leaders' 22 px living medallions, 16 px apart, up to
  * HONOR_MEDALLIONS_MAX and then "+N"; the 11 px label; the 15 px value);
  * then the Match Summary and Show Arena buttons (24 px tall, 8 px apart,
- * centred); 9 px padding. Columns follow leftTeamId: the left column is the
+ * centred; Show Arena alone when verdict.summary is false); 9 px padding. Columns follow leftTeamId: the left column is the
  * team whose home end is on the left. The card is centred on the arena and
  * vertically in the room under the top band (store fullBox), scaled to fit
  * (between FOOTPRINT.verdict.minScale and 1). The record carries layout (the
@@ -1899,7 +1912,7 @@ function verdictRecord(input, bounds, full, avoid, chrome) {
   };
   const scoreOf = (/** @type {1 | 2} */ team) => Number(verdict.scores[team]);
   if (!full) {
-    // The folded Verdict is always its herald plate (one plate style, owner
+    // The folded Verdict is always its herald plate (one plate style,
     // 4 Oct 2026), placed by the same Sliding Top Placement as moment cards.
     const size = FOOTPRINT.plate;
     const glyphWidth = 116;
@@ -1948,7 +1961,7 @@ function verdictRecord(input, bounds, full, avoid, chrome) {
   // A name that does not fit at 15 px uses its short line when the caller
   // gives one ("2 Policies"); without one (a single policy) it shrinks to 13
   // or 11 px and is cut with "…" only if it still does not fit, so a team
-  // keeps its policy's own name (owner, 4 Oct 2026).
+  // keeps its policy's own name (4 Oct 2026).
   const nameOf = (/** @type {1 | 2} */ team) => {
     const entry = isRecord(teams[team]) ? teams[team] : {};
     const name = String(entry.name ?? "").trim();
@@ -2017,14 +2030,18 @@ function verdictRecord(input, bounds, full, avoid, chrome) {
   const buttonTop = y;
   y += layoutSize.buttonHeight + layoutSize.padBottom;
   const height = y;
-  const buttonWidths = VERDICT_BUTTONS.map(
+  // A game with no Match Summary (verdict.summary false) shows Show Arena only.
+  const shownButtons = VERDICT_BUTTONS.filter(
+    (button) => button.id !== "summary" || verdict.summary !== false,
+  );
+  const buttonWidths = shownButtons.map(
     (button) => textWidth(button.label, 13) + 2 * layoutSize.buttonPadX + 2,
   );
   const buttonsWidth =
     buttonWidths.reduce((sum, width) => sum + width, 0) +
-    layoutSize.buttonGap * (VERDICT_BUTTONS.length - 1);
+    layoutSize.buttonGap * (shownButtons.length - 1);
   let buttonLeft = (cardWidth - buttonsWidth) / 2;
-  const buttons = VERDICT_BUTTONS.map((button, index) => {
+  const buttons = shownButtons.map((button, index) => {
     const box = Object.freeze({
       id: button.id,
       label: button.label,

@@ -22,19 +22,25 @@ import shutil
 import time
 import uuid
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
+from marl_battlegrounds._task_settings import DEFAULT_SCORE_THRESHOLDS
+from marl_battlegrounds.baselines.agent_models.config import team_name
 from marl_battlegrounds.baselines.config import (
     QMIXConfig,
     pqn_planned_learning_blocks,
+    tarmac_name,
 )
 from marl_battlegrounds.baselines.methods import (
+    Q_METHODS,
     is_ppo_method,
     method_settings_field,
 )
@@ -63,6 +69,9 @@ from marl_battlegrounds.training.config import (
     TrainConfig as TrainConfig,
 )
 from marl_battlegrounds.training.config import (
+    _check_happo_rosters,  # pyright: ignore[reportPrivateUsage]
+)
+from marl_battlegrounds.training.config import (
     config_from_dict as config_from_dict,
 )
 from marl_battlegrounds.training.config import (
@@ -82,6 +91,9 @@ if TYPE_CHECKING:
     )
     from marl_battlegrounds.evaluation.run_writer import RunWriter
     from marl_battlegrounds.training._content import PreparedTrainingContent
+    from marl_battlegrounds.training.analysis import (
+        _UpdateLogCache,  # pyright: ignore[reportPrivateUsage]
+    )
     from marl_battlegrounds.training.checkpoints import RestoredCheckpoint
     from marl_battlegrounds.training.collection import (
         TrainingCarry,
@@ -172,7 +184,7 @@ def load_run(run_dir: str | Path) -> TrainResult:
             "run_summary.md",
         ]
         method = info["config"].get("method", "mappo")
-        if method in ("qmix", "pqn_vdn"):
+        if method in Q_METHODS:
             family = "qmix" if method == "qmix" else "pqn"
             names.extend([f"{family}_curves.png", f"{family}_curves.svg"])
         recorded = [name for name in names if (root / name).is_file()]
@@ -536,9 +548,14 @@ def _bind_training_population(
                 raise ValueError(f"Resume needs a live {kind} binding for {name!r}")
         if changes is None and set(supplied) - set(parent_bindings):
             raise ValueError(f"Resume cannot add {kind}s; use extend_training")
-    population, references = _population_bindings(
-        selection, parent_bindings, saved_names=saved_names, commits=commits
+    from marl_battlegrounds.evaluation.policy_execution import (
+        without_deprecated_policy_warnings,
     )
+
+    with without_deprecated_policy_warnings() if saved is not None else nullcontext():
+        population, references = _population_bindings(
+            selection, parent_bindings, saved_names=saved_names, commits=commits
+        )
     additions: dict[str, Any] = {}
     added_references: dict[str, str] = {}
     if changes is not None:
@@ -564,6 +581,80 @@ def _bind_training_population(
     return population, references, additions, added_references, selection
 
 
+def _recorded_pass_batches(details_path: Path) -> list[tuple[int, int, int | None]]:
+    """Read recorded ``(num_envs, chunk_size, num_episodes)`` tuples from one pass."""
+    if not details_path.is_file():
+        return []
+    raw = json.loads(details_path.read_text())
+    passes = (
+        cast(Mapping[str, Any], raw).get("passes") if isinstance(raw, Mapping) else None
+    )
+    if not isinstance(passes, Mapping):
+        return []
+    recorded: list[tuple[int, int, int | None]] = []
+    for entry in cast(Mapping[str, Any], passes).values():
+        if not isinstance(entry, Mapping):
+            continue
+        details = cast(Mapping[str, Any], entry).get("details")
+        if not isinstance(details, Mapping):
+            continue
+        detail_map = cast(Mapping[str, Any], details)
+        num_envs = detail_map.get("num_envs")
+        chunk_size = detail_map.get("chunk_size")
+        num_episodes = detail_map.get("num_episodes")
+        if type(num_envs) is int and type(chunk_size) is int:
+            episodes = num_episodes if type(num_episodes) is int else None
+            recorded.append((num_envs, chunk_size, episodes))
+    return recorded
+
+
+def _recorded_validation_batches(
+    root: Path, records: Sequence[Mapping[str, Any]]
+) -> list[tuple[int, int, int | None]]:
+    """Collect validation batch metadata from saved and inherited passes in a lineage.
+
+    Parameters
+    ----------
+    root : Path
+        Current run directory whose ``validation/`` folder may hold saved
+        routine or confirmation passes (including an interrupted first pass).
+    records : sequence of mapping
+        Completed routine, confirmation and inherited continuation validation
+        summary records carrying ``pass_paths``.
+
+    Returns
+    -------
+    list of tuple of (int, int, int or None)
+        Recorded ``(num_envs, chunk_size, num_episodes)`` entries found across
+        saved and inherited routine/confirmation passes.
+    """
+    seen: set[Path] = set()
+    recorded: list[tuple[int, int, int | None]] = []
+    for record in records:
+        paths = record.get("pass_paths")
+        if not isinstance(paths, Sequence) or isinstance(paths, (str, bytes)):
+            continue
+        for item in cast(Sequence[object], paths):
+            if isinstance(item, str):
+                details_path = Path(item) / "run_details.json"
+                if details_path not in seen:
+                    seen.add(details_path)
+                    recorded.extend(_recorded_pass_batches(details_path))
+    validation_root = root / "validation"
+    if validation_root.is_dir():
+        for child in sorted(validation_root.iterdir()):
+            if not child.is_dir() or not (
+                child.name.startswith("routine")
+                or child.name.startswith("confirmation")
+            ):
+                continue
+            for details_path in sorted(child.rglob("run_details.json")):
+                if details_path not in seen:
+                    seen.add(details_path)
+                    recorded.extend(_recorded_pass_batches(details_path))
+    return recorded
+
+
 def _validation_setup(
     config: TrainConfig,
     collection: TrainingCollection,
@@ -579,7 +670,8 @@ def _validation_setup(
         None keeps all five held-out maps (42 through 46).
     collection : TrainingCollection
         The prepared training collection. Its partners, learner slots and last
-        curriculum stage decide the deployed team and rosters.
+        curriculum stage decide the deployed team and rosters. In a continued run
+        that is the last stage of the run's own segment, not the parent's.
     bindings : mapping or None
         Live validation partners from train(validation_partners=...). None
         adds none.
@@ -602,14 +694,17 @@ def _validation_setup(
     ------
     ValueError
         Partner names overlap, labels name an unknown partner, partners lack
-        learner_slots, the saved deployment differs (a resume that would play
-        other partners, rosters or maps), or slot_diagnostic is used with a
-        custom deployment.
+        learner_slots, validate_training_partners is False without additional
+        partners, the saved deployment differs (a resume that would play
+        other partners, rosters or maps; the message names both ways on), or
+        slot_diagnostic is used with a custom deployment.
 
     Notes
     -----
-    Every declared training partner contributes one familiar row. Additional
-    partners keep their declared label, default unknown. Names must be distinct;
+    Every declared training partner contributes one familiar row unless
+    config.validate_training_partners is False, which leaves only the
+    additional partners. Additional partners keep their declared label,
+    default unknown. Names must be distinct;
     no member replaces another because their display names happen to match.
     References reload through the ordinary loader; live-only extra members need
     rebinding on resume. The saved declaration is checked before recovery writes.
@@ -628,10 +723,12 @@ def _validation_setup(
     from marl_battlegrounds.training.validation import freeze_validation_partners
 
     extras: dict[str, Any] = dict(config.validation_partners or {})
+    saved_partner_names: set[str] = set()
     if saved is not None:
         for name, reference in (
             saved["metadata"].get("validation_partner_references", {}).items()
         ):
+            saved_partner_names.add(name)
             extras.setdefault(name, reference)
     if bindings is not None:
         extras.update(bindings)
@@ -647,16 +744,33 @@ def _validation_setup(
         for name, value in extras.items()
         if isinstance(value, str)
     }
-    extras = {
-        name: load_method(references[name]) if isinstance(value, str) else value
-        for name, value in extras.items()
-    }
+    from marl_battlegrounds.evaluation.policy_execution import (
+        without_deprecated_policy_warnings,
+    )
+
+    loaded_extras: dict[str, Any] = {}
+    for name, value in extras.items():
+        if isinstance(value, str):
+            with (
+                without_deprecated_policy_warnings()
+                if name in saved_partner_names
+                else nullcontext()
+            ):
+                loaded_extras[name] = load_method(references[name])
+        else:
+            loaded_extras[name] = value
+    extras = loaded_extras
     labels = dict(config.validation_partner_labels or {})
     if set(labels) - set(extras):
         raise ValueError("Validation partner labels must name an additional partner")
-    partners = dict(
-        zip(collection.partner_names, collection.partner_systems, strict=True)
-    )
+    partners: dict[str, Any] = {}
+    if config.validate_training_partners:
+        partners = dict(
+            zip(collection.partner_names, collection.partner_systems, strict=True)
+        )
+    elif not extras:
+        raise ValueError("validate_training_partners=False needs validation_partners")
+    familiar = dict.fromkeys(partners, "familiar")
     partners.update(extras)
     options: dict[str, Any] = {}
     deployment: dict[str, Any] = {}
@@ -665,7 +779,7 @@ def _validation_setup(
             raise ValueError(
                 "Validation partners require learner_slots and training partners"
             )
-        labels = {**dict.fromkeys(collection.partner_names, "familiar"), **labels}
+        labels = {**familiar, **labels}
         frozen, deployment = freeze_validation_partners(
             partners, learner_slots=collection.learner_slots, partner_labels=labels
         )
@@ -676,6 +790,9 @@ def _validation_setup(
         )
     schedule = collection.schedule.arrays
     last = int(schedule.stage_count) - 1
+    if schedule.distribution_offset is not None:
+        # A continued run counts its own stages from 0; the tables keep the parent's.
+        last += int(schedule.distribution_offset)
     canonical, _ = canonical_tournament_rosters()
     class_ids = schedule.roster_class_ids
     if class_ids is not None and bool(class_ids[last].any()):
@@ -703,7 +820,9 @@ def _validation_setup(
     ):
         raise ValueError(
             "Validation deployment differs from the saved run; "
-            "rebind its original partners"
+            "rebind its original partners. A continued curriculum saved by an "
+            "earlier version may have validated the wrong team: extend its parent "
+            "again, or start from a saved actor with initial_actor"
         )
     if config.slot_diagnostic and declaration is not None:
         raise ValueError(
@@ -771,6 +890,9 @@ def _require_new_output(root: Path, *, locked: bool = False) -> None:
     ValueError
         root is not a folder, or it holds any entry other than a plain
         ``.training.lock`` file (a folder or link with that name is refused).
+        Without locked, the message names root and the two ways forward for
+        a saved run there: load_run reads a finished run, and resume_from
+        (with no output_dir) continues a stopped one.
 
     Notes
     -----
@@ -787,23 +909,71 @@ def _require_new_output(root: Path, *, locked: bool = False) -> None:
             "output_dir must be new or empty, but files appeared there while "
             "this call was setting up, for example from another training call"
             if locked
-            else "output_dir must be new or empty"
+            else f"output_dir must be new or empty, but {root} already holds "
+            "files. If it holds a finished run, read it with "
+            "marl_battlegrounds.training.load_run. If it holds a stopped run, "
+            "continue it with resume_from set to that folder and no output_dir. "
+            "Otherwise, choose a new folder."
         )
+
+
+_freeze_after_collect: ContextVar[bool] = ContextVar(
+    "marl_training_freeze_after_collect", default=False
+)
+"""True inside a training call that should freeze after its first block cleanup.
+
+Set by ``_checkpoint_memory_scope``; cleared by
+``_Run._collect_checkpoint_garbage`` once it has frozen. False everywhere else,
+so ``_Run.execute`` reached outside a scope never freezes.
+"""
 
 
 @contextmanager
 def _checkpoint_memory_scope() -> Generator[None]:
     """Collect unused saved-array cycles before setup and after a training call.
 
+    Inside the scope, the first block cleanup after an accepted update collects
+    and then freezes every surviving object (``gc.freeze``), once, so later
+    collections skip the long-lived compiled programs and modules instead of
+    scanning them at every save. It freezes only when nothing was frozen at
+    entry; a caller's own live objects are then frozen with the run's until the
+    call returns. At exit, normal or failed, it unfreezes only when nothing was
+    frozen at entry (``gc.unfreeze`` releases every frozen object, so a caller's
+    own earlier freeze would be undone), then collects, so saved arrays left in
+    cycles are freed. A caller that froze objects before entry keeps them
+    frozen: the scope then neither freezes nor unfreezes. The freeze is
+    process-wide: two scopes running at once in one process share it, and the
+    first to exit unfreezes for both (later collections are slower; nothing
+    leaks). Code inside the scope that calls ``gc.freeze`` itself is unfrozen at
+    exit along with the run's objects.
+
     The inner runner has returned before normal exit cleanup. Failure cleanup
     preserves the exception and its traceback; arrays still owned by that
     traceback or by the caller remain live. This performs host cleanup only.
     """
+    frozen_at_entry = gc.get_freeze_count()
     gc.collect()
+    token = _freeze_after_collect.set(frozen_at_entry == 0)
     try:
         yield
     finally:
+        _freeze_after_collect.reset(token)
+        if frozen_at_entry == 0 and gc.get_freeze_count() > 0:
+            gc.unfreeze()
         gc.collect()
+
+
+def _actor_label(config: TrainConfig) -> str:
+    """Return the method label that begins a saved actor's display name."""
+    tarmac_label = (
+        tarmac_name(config.ppo.messages) if config.method == "tarmac" else None
+    )
+    return team_name(
+        config.method,
+        config.ppo.messages,
+        config.ppo.agent_model,
+        tarmac_label=tarmac_label,
+    )
 
 
 def train(
@@ -907,8 +1077,9 @@ def train(
         Live Python callback state remains caller-owned and is not restored.
     on_update : callable or None, default=None
         Receive a copy of each saved training_updates.jsonl row between blocks,
-        after its normal file append. Includes run_id, env_steps and existing attempt
-        and update counters. No per-step call or extra device work is added.
+        after its normal file append. Includes run_id, env_steps and existing
+        attempt and update counters. No per-step call or extra device work is
+        added.
         Supply it again on resume; it is never saved in config JSON. Exceptions
         stop the run with that row intact and the last recovery checkpoint still
         available. Launcher-created callbacks carry code/kwargs receipts; ordinary
@@ -952,9 +1123,15 @@ def train(
     panel whose recorded depth differs from the run's is refused. A new panel
     is published only after the run folder is locked and checked again.
     Unused Python cycles holding saved arrays are collected before setup,
-    after saved states are replaced, and when this call exits. This host work
-    does not change learner calculations. Arrays held by the caller or a kept
-    error traceback remain live.
+    after saved states are replaced, and when this call exits. When nothing in
+    the process is frozen at the call's start, the first cleanup after a save
+    freezes every live object in the process (``gc.freeze``), other threads'
+    included, so later collections skip them; the call unfreezes and collects
+    before it returns, normal or failed. Two training calls running at once in
+    one process share that freeze, and the first to return ends it for both.
+    Objects the caller froze before the call stay frozen: the call then neither
+    freezes nor unfreezes. This host work does not change learner calculations.
+    Arrays held by the caller or a kept error traceback remain live.
     """
     from marl_battlegrounds._method_loading import (
         _method_loading_scope,  # pyright: ignore[reportPrivateUsage]
@@ -1065,8 +1242,9 @@ def extend_training(
         Live Python callback state remains caller-owned and is not restored.
     on_update : callable or None, default=None
         Receive a copy of each saved training_updates.jsonl row between blocks,
-        after its normal file append. Includes run_id, env_steps and existing attempt
-        and update counters. No per-step call or extra device work is added.
+        after its normal file append. Includes run_id, env_steps and existing
+        attempt and update counters. No per-step call or extra device work is
+        added.
         Supply it again on resume; it is never saved in config JSON. Exceptions
         stop the run with that row intact and the last recovery checkpoint still
         available. Launcher-created callbacks carry code/kwargs receipts; ordinary
@@ -1103,8 +1281,8 @@ def extend_training(
     Runs synchronously on the caller's selected device. Saves the parent
     identity and future declaration before taking another training step.
     Parent and child are one training lineage, not independent training seeds.
-    Uses the same saved-array cleanup as train. Caller-held arrays and kept
-    error tracebacks remain live.
+    Uses the same saved-array cleanup and process-wide freeze as train (see
+    train's Notes). Caller-held arrays and kept error tracebacks remain live.
     """
     if type(additional_env_steps) is not int or additional_env_steps <= 0:
         raise ValueError("additional_env_steps must be a positive integer")
@@ -1181,14 +1359,18 @@ def _child_config(
     return checked
 
 
-def _saved_config(details: dict[str, Any]) -> TrainConfig:
+def _saved_config(
+    details: dict[str, Any], *, run_dir: Path | None = None
+) -> TrainConfig:
     """Read ordinary settings or verify a child's parent before its config.
 
     Learner descriptions are content identified. A child keeps the parent's
     original budget and actual saved boundary; arbitrary changed settings do
-    not gain the child-only warmup allowance. Parent descriptions must remain
-    at their recorded paths, even when old payloads are pruned. An unreadable
-    parent raises ValueError naming that path. No payload or run file is changed.
+    not gain the child-only warmup allowance. When ``run_dir`` is provided,
+    relocated parent checkpoints inside a moved enclosing folder tree resolve
+    through ``relocated_lineage_path`` while still checking ``checkpoint_id``
+    and ``run_id``. An unreadable parent raises ValueError naming that path. No
+    payload or run file is changed.
     """
     from marl_battlegrounds.training import _checkpoint_metadata as checkpoints
 
@@ -1199,13 +1381,18 @@ def _saved_config(details: dict[str, Any]) -> TrainConfig:
     if not isinstance(context, dict) or context.get("schema_version") != 1:
         raise ValueError("Unsupported continuation declaration")
     context = cast(dict[str, Any], context)
-    parent_path = Path(context["parent_checkpoint"])
+    parent_path = (
+        checkpoints.relocated_lineage_path(context["parent_checkpoint"], anchor=run_dir)
+        if run_dir is not None
+        else Path(context["parent_checkpoint"])
+    )
     try:
         parent = checkpoints.read_checkpoint_description(parent_path)
     except ValueError as error:
         raise ValueError(
             f"Cannot read the continuation parent at {parent_path}: {error}. "
-            "Keep its saved checkpoint folder and description at that path."
+            "Keep its saved checkpoint folder and description at that path or "
+            "inside the same moved enclosing folder."
         ) from error
     previous = parent["metadata"].get("continuation")
     root = context["segment"]["root_schedule"]
@@ -1383,7 +1570,10 @@ def _train(
     setup_seconds: dict[str, float] = {}
     started_at = utc_now()
     from marl_battlegrounds.training import checkpoints, learner, validation
-    from marl_battlegrounds.training._compilation import execution_identity
+    from marl_battlegrounds.training._compilation import (
+        continuation_compiler_change,
+        execution_identity,
+    )
     from marl_battlegrounds.training._content import prepare_training_content
     from marl_battlegrounds.training.curriculum import make_training_schedule
 
@@ -1433,7 +1623,7 @@ def _train(
                 "Resume callback factories or kwargs differ from the saved run; "
                 "supply the same runtime callbacks or use an explicit continuation"
             )
-        inherited = _saved_config(saved)
+        inherited = _saved_config(saved, run_dir=checkpoint.parent.parent)
         if config is not None and config.red_zone_depth != inherited.red_zone_depth:
             raise ValueError(
                 f"Resume config declares red_zone_depth {config.red_zone_depth}, "
@@ -1525,13 +1715,49 @@ def _train(
         curriculum=setup_config.curriculum,
         score_threshold_curriculum=setup_config.score_threshold_curriculum,
         early_history_capture=setup_config.pinned_opponent_share > 0,
+        task=setup_config.task,
     )
+    child_schedule: Any = None
+    if saved_continuation is not None:
+        from marl_battlegrounds.training.curriculum import (
+            _restore_continuation_schedule,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        child_schedule = _restore_continuation_schedule(saved_continuation["segment"])
+        if changes := saved_continuation["segment"].get("curriculum_changes"):
+            # The template's opponents and partners must fit the teams of the child's
+            # first stage. It keeps every winning score of the root, so its maps match.
+            arrays = child_schedule.arrays
+            stage = changes[-1]["curriculum"][
+                int(arrays.distribution_offset) - int(arrays.distribution_count)
+            ]
+            teams = {
+                key: stage[key] for key in ("team_size", "rosters") if key in stage
+            }
+            scores = schedule.score_thresholds
+            share = 1 / 32  # Exact in binary and decimal; at most 17 scores exist.
+            schedule = make_training_schedule(
+                total_env_steps=max(schedule.total_env_steps, 32 * config.num_envs),
+                num_envs=config.num_envs,
+                curriculum=[
+                    {
+                        "share": share if index else 1 - share * (len(scores) - 1),
+                        "maps": tuple(range(42)),
+                        "score_threshold": score,
+                        **teams,
+                    }
+                    for index, score in enumerate(scores)
+                ],
+                early_history_capture=setup_config.pinned_opponent_share > 0,
+                task=config.task,
+            )
     # Prepare the content (every map checks the depth against its width)
     # before a new panel can be published, so a bad setting leaves no file.
     setup_stage_started = time.monotonic()
     prepared = prepare_training_content(
         score_thresholds=schedule.score_thresholds,
         red_zone_depth=config.red_zone_depth,
+        task=config.task,
     )
     setup_seconds["content"] = time.monotonic() - setup_stage_started
     schedule, history_options = _history_setup(
@@ -1577,6 +1803,8 @@ def _train(
             normalization="batch_norm"
             if config.pqn is None
             else config.pqn.normalization,
+            messages=config.ppo.messages,
+            message_rounds=config.ppo.message_rounds,
         )
         variables = initial_system.variables
         initial_actor = (
@@ -1610,6 +1838,12 @@ def _train(
         if config.validation_panel
         else parent_root / "validation_panel" / "panel.json"
     )
+    if config.validation_panel and saved is not None:
+        from marl_battlegrounds.training._checkpoint_metadata import (
+            relocated_lineage_path,
+        )
+
+        panel_path = relocated_lineage_path(panel_path, anchor=parent_root)
     if config.validation_panel or (saved is not None and panel_path.exists()):
         panel = validation.load_panel(
             panel_path, bindings=declared, red_zone_depth=config.red_zone_depth
@@ -1633,7 +1867,10 @@ def _train(
             checkpoints.artifact_identity(slot_actor)
 
     with ExitStack() as stack:
-        from marl_battlegrounds.evaluation.policy_execution import System
+        from marl_battlegrounds.evaluation.policy_execution import (
+            System,
+            without_deprecated_policy_warnings,
+        )
 
         opened_members: set[int] = set()
         for member in (
@@ -1652,89 +1889,102 @@ def _train(
         # Setup performs no real action. Resume replaces all template numerical values.
         setup_stage_started = time.monotonic()
         state: Any
-        if config.qmix is not None:
-            from marl_battlegrounds.training import qmix_learner
+        with (
+            without_deprecated_policy_warnings() if saved is not None else nullcontext()
+        ):
+            if config.qmix is not None:
+                from marl_battlegrounds.training import qmix_learner
 
-            collection, state = qmix_learner.init_qmix_learner(
-                schedule=schedule,
-                seed=config.seed,
-                initial_actor=initial_actor,
-                prepared=prepared,
-                shaping=config.shaping,
-                shaping_coefficient=config.shaping_coefficient,
-                shaping_mode=config.shaping_mode,
-                metrics=config.metrics,
-                recording=config.recording,
-                pinned_opponent_share=config.pinned_opponent_share,
-                pinned_opponent=config.pinned_opponent,
-                opponent_population=population,
-                opponent_selection=selection,
-                learner_slots=config.learner_slots,
-                partner_population=partner_population,
-                partner_selection=partner_selection,
-                keep_past=history_options["keep_past"],
-                history_capture_capacity=history_options["history_capture_capacity"],
-                minimum_capture_rounds=history_options["minimum_capture_rounds"],
-                capture_interval_rounds=history_options["capture_interval_rounds"],
-                reward=reward,
-                reward_identity=reward_identity,
-                qmix=config.qmix,
-            )
-        elif config.pqn is not None:
-            from marl_battlegrounds.training import pqn_learner
+                collection, state = qmix_learner.init_qmix_learner(
+                    schedule=schedule,
+                    seed=config.seed,
+                    initial_actor=initial_actor,
+                    prepared=prepared,
+                    shaping=config.shaping,
+                    shaping_coefficient=config.shaping_coefficient,
+                    shaping_mode=config.shaping_mode,
+                    metrics=config.metrics,
+                    recording=config.recording,
+                    pinned_opponent_share=config.pinned_opponent_share,
+                    pinned_opponent=config.pinned_opponent,
+                    opponent_population=population,
+                    opponent_selection=selection,
+                    learner_slots=config.learner_slots,
+                    partner_population=partner_population,
+                    partner_selection=partner_selection,
+                    keep_past=history_options["keep_past"],
+                    history_capture_capacity=history_options[
+                        "history_capture_capacity"
+                    ],
+                    minimum_capture_rounds=history_options["minimum_capture_rounds"],
+                    capture_interval_rounds=history_options["capture_interval_rounds"],
+                    reward=reward,
+                    reward_identity=reward_identity,
+                    qmix=config.qmix,
+                    task=config.task,
+                )
+            elif config.pqn is not None:
+                from marl_battlegrounds.training import pqn_learner
 
-            collection, state = pqn_learner.init_pqn_learner(
-                schedule=schedule,
-                seed=config.seed,
-                initial_actor=initial_actor,
-                prepared=prepared,
-                shaping=config.shaping,
-                shaping_coefficient=config.shaping_coefficient,
-                shaping_mode=config.shaping_mode,
-                metrics=config.metrics,
-                recording=config.recording,
-                pinned_opponent_share=config.pinned_opponent_share,
-                pinned_opponent=config.pinned_opponent,
-                opponent_population=population,
-                opponent_selection=selection,
-                learner_slots=config.learner_slots,
-                partner_population=partner_population,
-                partner_selection=partner_selection,
-                keep_past=history_options["keep_past"],
-                history_capture_capacity=history_options["history_capture_capacity"],
-                minimum_capture_rounds=history_options["minimum_capture_rounds"],
-                capture_interval_rounds=history_options["capture_interval_rounds"],
-                reward=reward,
-                reward_identity=reward_identity,
-                pqn=config.pqn,
-            )
-        else:
-            collection, state = learner.init_learner(
-                schedule=schedule,
-                seed=config.seed,
-                initial_actor=initial_actor,
-                prepared=prepared,
-                ppo=config.ppo,
-                method=config.method,
-                shaping=config.shaping,
-                shaping_coefficient=config.shaping_coefficient,
-                shaping_mode=config.shaping_mode,
-                metrics=config.metrics,
-                recording=config.recording,
-                pinned_opponent_share=config.pinned_opponent_share,
-                pinned_opponent=config.pinned_opponent,
-                opponent_population=population,
-                opponent_selection=selection,
-                learner_slots=config.learner_slots,
-                partner_population=partner_population,
-                partner_selection=partner_selection,
-                keep_past=history_options["keep_past"],
-                history_capture_capacity=history_options["history_capture_capacity"],
-                minimum_capture_rounds=history_options["minimum_capture_rounds"],
-                capture_interval_rounds=history_options["capture_interval_rounds"],
-                reward=reward,
-                reward_identity=reward_identity,
-            )
+                collection, state = pqn_learner.init_pqn_learner(
+                    schedule=schedule,
+                    seed=config.seed,
+                    initial_actor=initial_actor,
+                    prepared=prepared,
+                    shaping=config.shaping,
+                    shaping_coefficient=config.shaping_coefficient,
+                    shaping_mode=config.shaping_mode,
+                    metrics=config.metrics,
+                    recording=config.recording,
+                    pinned_opponent_share=config.pinned_opponent_share,
+                    pinned_opponent=config.pinned_opponent,
+                    opponent_population=population,
+                    opponent_selection=selection,
+                    learner_slots=config.learner_slots,
+                    partner_population=partner_population,
+                    partner_selection=partner_selection,
+                    keep_past=history_options["keep_past"],
+                    history_capture_capacity=history_options[
+                        "history_capture_capacity"
+                    ],
+                    minimum_capture_rounds=history_options["minimum_capture_rounds"],
+                    capture_interval_rounds=history_options["capture_interval_rounds"],
+                    reward=reward,
+                    reward_identity=reward_identity,
+                    pqn=config.pqn,
+                    task=config.task,
+                    independent=config.method == "pqn_iql",
+                )
+            else:
+                collection, state = learner.init_learner(
+                    schedule=schedule,
+                    seed=config.seed,
+                    initial_actor=initial_actor,
+                    prepared=prepared,
+                    ppo=config.ppo,
+                    method=config.method,
+                    shaping=config.shaping,
+                    shaping_coefficient=config.shaping_coefficient,
+                    shaping_mode=config.shaping_mode,
+                    metrics=config.metrics,
+                    recording=config.recording,
+                    pinned_opponent_share=config.pinned_opponent_share,
+                    pinned_opponent=config.pinned_opponent,
+                    opponent_population=population,
+                    opponent_selection=selection,
+                    learner_slots=config.learner_slots,
+                    partner_population=partner_population,
+                    partner_selection=partner_selection,
+                    keep_past=history_options["keep_past"],
+                    history_capture_capacity=history_options[
+                        "history_capture_capacity"
+                    ],
+                    minimum_capture_rounds=history_options["minimum_capture_rounds"],
+                    capture_interval_rounds=history_options["capture_interval_rounds"],
+                    reward=reward,
+                    reward_identity=reward_identity,
+                    task=config.task,
+                )
         setup_seconds["learner_initialization"] = time.monotonic() - setup_stage_started
         from marl_battlegrounds.training.collection import (
             _bind_opponent_references,  # pyright: ignore[reportPrivateUsage]
@@ -1766,11 +2016,9 @@ def _train(
             from marl_battlegrounds.training.collection import (
                 _expanded_stage_sources,  # pyright: ignore[reportPrivateUsage]
             )
-            from marl_battlegrounds.training.curriculum import (
-                _restore_continuation_schedule,  # pyright: ignore[reportPrivateUsage]
-            )
 
-            schedule = _restore_continuation_schedule(saved_continuation["segment"])
+            assert child_schedule is not None
+            schedule = child_schedule
             binding, tracking = _expanded_stage_sources(
                 collection, state.carry, schedule
             )
@@ -1785,19 +2033,33 @@ def _train(
                     saved_continuation.get("key_root_bits", collection.root_bits)
                 ),
             )
+            import numpy as np
+
             from marl_battlegrounds.training._continuation_schedules import (
                 continuation_collection,
+                continuation_config,
                 schedule_continuation,
             )
 
-            collection = continuation_collection(
-                collection, schedule_continuation(schedule)
+            rules = schedule_continuation(schedule)
+            collection = continuation_collection(collection, rules)
+            # The learner was set up with the first parent's discount; take the child's.
+            settings = continuation_config(
+                config.qmix or config.pqn or config.ppo, rules
+            )
+            collection = replace(
+                collection,
+                reward_settings=(
+                    float(np.float32(settings.gamma)),
+                    collection.reward_settings[1],
+                ),
             )
         validation_options, deployment, validation_references = _validation_setup(
             config, collection, validation_partners, saved
         )
-        if config.random_initialization_result is not None:
-            from marl_battlegrounds.baselines.qmix import QMIX_TIE_RULE
+        # A saved run's record is checked where its lineage is read (_run_io), against
+        # its first ancestor's team and maps and wherever the study folder now lies.
+        if config.random_initialization_result is not None and saved is None:
             from marl_battlegrounds.evaluation.recording_identity import tree_digest
 
             current = state.carry.history.current_variables
@@ -1809,16 +2071,22 @@ def _train(
                 if config.pqn is not None
                 else current
             )
-            initial = {
-                "kind": "actor",
-                "actor_digest": tree_digest(payload),
-                "input_scale": settings.input_scale,
-                "spawn_frame": settings.spawn_frame,
-                "schemas": checkpoints.checkpoint_schemas(config.method),
-                "parameter_sharing": settings.parameter_sharing,
-            }
-            if not is_ppo_method(config.method):
-                initial.update(epsilon=0.0, tie_rule=QMIX_TIE_RULE)
+            initial = checkpoints.actor_inference_fields(
+                config.method,
+                config.task,
+                tree_digest(payload),
+                input_scale=settings.input_scale,
+                spawn_frame=settings.spawn_frame,
+                parameter_sharing=settings.parameter_sharing,
+                normalization=config.pqn.normalization
+                if config.pqn is not None
+                else "batch_norm",
+                messages=config.ppo.messages,
+                message_rounds=config.ppo.message_rounds,
+                greedy=config.ppo.greedy_eval,
+                agent_model=config.ppo.agent_model,
+                hypermarl=config.ppo.hypermarl,
+            )
             initial_digest = checkpoints._inference_digest(initial)  # pyright: ignore[reportPrivateUsage]
             validation.read_random_initialization(
                 config.random_initialization_result,
@@ -1826,6 +2094,7 @@ def _train(
                 seed_pairs=cast(int, config.random_diagnostic_seed_pairs),
                 red_zone_depth=config.red_zone_depth,
                 deployment=deployment,
+                task=config.task,
             )
         # PPO keeps the argument-free call; QMIX also records Flashbax, PQN-VDN
         # records the same set as PPO.
@@ -1837,6 +2106,12 @@ def _train(
         source = cast(dict[str, Any], identity["source"])
         dependencies = identity["dependencies"]
         runtime = _runtime_details(str(source["package_version"]), config.num_envs)
+        if config.validation_num_envs is not None:
+            validation.check_validation_num_envs(
+                config.validation_num_envs,
+                backend=runtime["provenance"]["backend"],
+                field="validation_num_envs",
+            )
         runtime["setup_stage_seconds"] = setup_seconds
         execution_identity_now = execution_identity(runtime=runtime["provenance"])
         extension_state = None
@@ -1846,6 +2121,9 @@ def _train(
 
             compatibility = checkpoints.continuation_source_compatibility(
                 saved["metadata"]["source"], source
+            )
+            compiler_change = continuation_compiler_change(
+                saved["metadata"].get("execution"), execution_identity_now
             )
             collection = checkpoints._check_collection_compatibility(  # pyright: ignore[reportPrivateUsage]
                 saved, collection
@@ -1868,6 +2146,7 @@ def _train(
                 qmix=config.qmix,
                 pqn=config.pqn,
                 _source_compatibility=compatibility,
+                _compiler_change=compiler_change,
             )
             setup_seconds["checkpoint_restore"] = time.monotonic() - setup_stage_started
             setup_stage_started = time.monotonic()
@@ -1956,6 +2235,7 @@ def _train(
                 )
             )
             declarations["continuation"]["source_compatibility"] = compatibility
+            declarations["continuation"]["compiler_options"] = compiler_change
             setup_seconds["continuation_preparation"] = (
                 time.monotonic() - setup_stage_started
             )
@@ -1982,7 +2262,8 @@ def _train(
             validation.prepare_validation_teams(
                 collection.learner_actor or collection.actor,
                 methods,
-                red_zone_depth=config.red_zone_depth,
+                red_zone_depth=cast(float, config.red_zone_depth),
+                task=config.task,
                 **preflight_options,
             )
         prepared_recording = None
@@ -2283,6 +2564,7 @@ def _train(
                     root / "episodes",
                     phase="training",
                     policies=policies,
+                    task=config.task,
                     details=recording_details or None,
                 )
                 stack.callback(writer.close)
@@ -2305,7 +2587,9 @@ def _train(
                     "config": metadata["config"],
                     "source": source,
                     "dependencies": dependencies,
-                    "schemas": checkpoints.checkpoint_schemas(config.method),
+                    "schemas": checkpoints.checkpoint_schemas(
+                        config.method, config.task
+                    ),
                     "execution": execution_identity_now,
                     "runtime": runtime,
                     "content_binding": collection.binding.model_dump(mode="json"),
@@ -2592,6 +2876,7 @@ def _prepare_extension(
         history_threshold_rounds=thresholds,
         curriculum=changes.get("curriculum"),
     )
+    _check_happo_rosters(config.method, config.ppo, changes.get("curriculum"))
     collection, carry = _begin_training_segment(
         collection, state.carry, schedule=schedule
     )
@@ -2688,6 +2973,15 @@ def _prepare_extension(
     )
     collection = replace(collection, carry_spec=jax.eval_shape(_identity, carry))
     state = state._replace(carry=carry)
+    from marl_battlegrounds.baselines.agent_models.hosts import ModelTrainState
+
+    model_state = getattr(state, "model_state", None)
+    if isinstance(model_state, ModelTrainState):
+        state = state._replace(
+            model_state=model_state._replace(
+                budget=jnp.int32(schedule.arrays.total_rounds)
+            )
+        )
     if "exploration" in changes:
         state = continuation_state(
             state,
@@ -2741,7 +3035,12 @@ def _prepare_extension(
                 )
 
                 state = state._replace(
-                    recent=_empty_recent(collection, carry, config.pqn)
+                    recent=_empty_recent(
+                        collection,
+                        carry,
+                        config.pqn,
+                        independent=config.method == "pqn_iql",
+                    )
                 )
     context["reward_change"] = {
         "changed": changed_reward,
@@ -2992,6 +3291,7 @@ def _start_extension(
             pass_id=record["pass_id"],
             policies=policies,
             checkpoint_id=record["checkpoint_id"],
+            task=config.task,
             details=recording_details or None,
         )
         stack.callback(writer.close)
@@ -3015,7 +3315,7 @@ def _start_extension(
             "config": metadata["config"],
             "source": source,
             "dependencies": dependencies,
-            "schemas": checkpoints.checkpoint_schemas(config.method),
+            "schemas": checkpoints.checkpoint_schemas(config.method, config.task),
             "execution": execution,
             "runtime": runtime,
             "content_binding": collection.binding.model_dump(mode="json"),
@@ -3090,6 +3390,7 @@ def _runtime_details(package_version: str, num_envs: int) -> dict[str, Any]:
                 "JAX_ENABLE_X64",
                 "JAX_DISABLE_JIT",
                 "XLA_PYTHON_CLIENT_PREALLOCATE",
+                "XLA_CLIENT_MEM_FRACTION",
                 "XLA_PYTHON_CLIENT_MEM_FRACTION",
                 "XLA_PYTHON_CLIENT_ALLOCATOR",
             )
@@ -3359,7 +3660,8 @@ def _checked_export_provenance(
 
     saved is an existing export's description metadata; requested is the current
     boundary or capture declaration. Compare scientific facts exactly. Ignore
-    only display names and use the existing member-binding checker for relocated
+    only display names, and a "task" that an export saved before actors recorded
+    it does not have. Use the existing member-binding checker for relocated
     identical opponent and partner inputs. Return the original saved metadata;
     export_system still verifies all actor bytes and inference settings. Raise
     ValueError if any other fact differs. No files change here.
@@ -3372,6 +3674,8 @@ def _checked_export_provenance(
     expected = dict(requested)
     previous.pop("display_name", None)
     expected.pop("display_name", None)
+    if "task" not in previous:
+        expected.pop("task", None)
     for key in ("opponent_members", "partner_members"):
         old_members = cast(list[dict[str, Any]], previous.get(key, []))
         new_members = cast(list[dict[str, Any]], expected.get(key, []))
@@ -3391,17 +3695,48 @@ def _checked_export_provenance(
     return saved
 
 
+class _DispatchedBlock(NamedTuple):
+    """Hold one enqueued collection rollout and learner update before transfer.
+
+    Attributes
+    ----------
+    started : float
+        Monotonic clock timestamp captured right before dispatching collection.
+    collected : TrainingCarry
+        Post-collection ``TrainingCarry`` returned before learner update.
+    rollout : TrainingRollout
+        ``TrainingRollout`` consumed by the learner update.
+    collect_failed : Array or None
+        Device scalar boolean from ``_dispatch_compiled_rollout`` on the
+        pure-JAX async path, or ``None`` when ``collect_training_rollout``
+        already verified the carry synchronously.
+    next_state : LearnerState
+        Unchecked candidate learner state returned by ``self.updater``.
+    result : UpdateResult
+        Device update result structure awaiting host transfer.
+    """
+
+    started: float
+    collected: TrainingCarry
+    rollout: TrainingRollout
+    collect_failed: Array | None
+    next_state: LearnerState
+    result: UpdateResult
+
+
 class _Run:
     """Own one locked process attempt and its small host bookkeeping.
 
     The public train function validates setup/recovery first. This object holds
     one learner state and stable compiled updater; it never stores a rollout
-    after its update. Files and validation are performed between numerical calls.
-    A QMIX run keeps exact Python-integer block, update and sampled-use totals
-    in its host state instead of PPO's policy and value sample counts; a
-    PQN-VDN run keeps block, update and used-row totals the same way.
-    Checkpoint writes request one host cleanup after an accepted update replaces
-    the saved state and drops its temporary arrays.
+    after its update. Validation, checkpoint saves and host logging run between
+    numerical calls, while mid-run routine reports run on a single background
+    worker thread joined before every save, export, synchronous report or exit.
+    A QMIX run keeps exact Python-integer block, update and
+    sampled-use totals in its host state instead of PPO's policy and value
+    sample counts; a PQN-VDN run keeps block, update and used-row totals the
+    same way. Checkpoint writes request one host cleanup after an accepted
+    update replaces the saved state and drops its temporary arrays.
     """
 
     def __init__(
@@ -3427,7 +3762,7 @@ class _Run:
 
         import jax
 
-        from marl_battlegrounds.training._compilation import training_compiler_options
+        from marl_battlegrounds._compiler_options import outer_jit_compiler_options
         from marl_battlegrounds.training._continuation_schedules import (
             continuation_config,
             schedule_continuation,
@@ -3455,6 +3790,7 @@ class _Run:
             else read_inherited_candidates(
                 metadata["continuation"]["inherited_candidates"],
                 declaration=self.validation_declaration,
+                run_dir=root,
             )
         )
         self.ppo_reporting = (
@@ -3491,6 +3827,12 @@ class _Run:
         self.root, self.config = root, config
         self.collection, self.state = collection, state
         self._checkpoint_cleanup_pending = False
+        self._report_cache: _UpdateLogCache | None = None
+        self._report_executor: ThreadPoolExecutor | None = None
+        self._report_future: (
+            Future[tuple[dict[str, Any], _UpdateLogCache | None, float]] | None
+        ) = None
+        self._member_records: list[dict[str, Any]] | None = None
         self.metadata, self.writer, self.panel = metadata, writer, panel
         self.metadata["study_attempt"] = study_attempt_binding(root)
         self.runtime = runtime
@@ -3642,7 +3984,7 @@ class _Run:
                 "_Updater",
                 jax.jit(
                     partial(update_qmix_learner, qmix=self.qmix, **update_context),
-                    compiler_options=training_compiler_options(),
+                    compiler_options=outer_jit_compiler_options(),
                 ),
             )
         elif self.pqn is not None:
@@ -3656,9 +3998,10 @@ class _Run:
                         update_pqn_learner,
                         pqn=self.pqn,
                         planned_learning_blocks=self.planned_learning_blocks,
+                        independent=self.config.method == "pqn_iql",
                         **update_context,
                     ),
-                    compiler_options=training_compiler_options(),
+                    compiler_options=outer_jit_compiler_options(),
                 ),
             )
         else:
@@ -3671,7 +4014,7 @@ class _Run:
                         method=config.method,
                         **update_context,
                     ),
-                    compiler_options=training_compiler_options(),
+                    compiler_options=outer_jit_compiler_options(),
                 ),
             )
         self.validation_steps: set[int] = (
@@ -3727,7 +4070,14 @@ class _Run:
         )
 
     def set_status(self, phase: str, **facts: object) -> None:
-        """Publish host counters and the requested reset-time K without device reads."""
+        """Publish host counters and new games' winning score without device reads.
+
+        phase names the run's current phase; facts are extra status fields. The
+        winning score is the current stage's: the schedule names one only for a
+        winning-score curriculum, and every other stage uses the run's mode
+        default (DEFAULT_SCORE_THRESHOLDS: 20 points in Team Deathmatch, 3
+        captures in Capture the Flag), as the schedule itself does.
+        """
         self.host["elapsed_seconds"] = (
             self.prior_elapsed + time.monotonic() - self.start
         )
@@ -3735,8 +4085,9 @@ class _Run:
         rate = self.host["env_steps"] / training_seconds if training_seconds else None
         report = self.collection.schedule.rounding_report
         ends = cast(tuple[int, ...], report["cumulative_round_ends"])
+        default = DEFAULT_SCORE_THRESHOLDS[self.config.task]
         thresholds = cast(
-            tuple[int, ...], report.get("score_thresholds", (20,) * len(ends))
+            tuple[int, ...], report.get("score_thresholds", (default,) * len(ends))
         )
         stage = min(
             sum(end * self.config.num_envs <= self.host["env_steps"] for end in ends),
@@ -3756,6 +4107,10 @@ class _Run:
                 "total_env_steps": self.config.total_env_steps,
                 "env_steps": self.host["env_steps"],
                 "score_threshold": requested_threshold,
+                "task": self.config.task,
+                "validation_score_threshold": DEFAULT_SCORE_THRESHOLDS[
+                    self.config.task
+                ],
                 "completed_updates": self.host["completed_updates"],
                 "final_actor": self.host["final_actor"],
                 "selected_actor": self.host["selected_actor"],
@@ -4127,11 +4482,17 @@ class _Run:
         Several writes share one cleanup; blocks with no pending cleanup skip it. Charge
         the host cost to save_seconds, not collection or learner time. Live
         arrays are retained, and no device work or cache reset is requested.
+        Inside ``_checkpoint_memory_scope``, the first cleanup that collects also
+        freezes the survivors once (see that scope); outside a scope it never
+        freezes.
         """
         if not self._checkpoint_cleanup_pending:
             return
         started = time.monotonic()
         gc.collect()
+        if _freeze_after_collect.get():
+            gc.freeze()
+            _freeze_after_collect.set(False)
         self.host["save_seconds"] += time.monotonic() - started
         self._checkpoint_cleanup_pending = False
 
@@ -4142,6 +4503,7 @@ class _Run:
             save_checkpoint,
         )
 
+        self._collect_background_report(wait=True)
         self.host["elapsed_seconds"] = (
             self.prior_elapsed + time.monotonic() - self.start
         )
@@ -4247,8 +4609,8 @@ class _Run:
     def actor(self) -> Path:
         """Export this boundary's exact actor; reuse an identical existing artifact.
 
-        A QMIX export holds only the Q-network parameters and a PQN-VDN export
-        only the network's parameters and statistics; both play greedily and
+        A QMIX export holds only the Q-network parameters and a PQN-VDN or PQN-IQL
+        export only the network's parameters and statistics; both play greedily and
         record the optimizer steps behind them. A checked input artifact may move;
         reusing this actor preserves its original provenance and never rewrites it.
         """
@@ -4280,7 +4642,7 @@ class _Run:
             "env_steps": self.host["env_steps"],
             "checkpoint_id": self.checkpoint_id,
             "display_name": (
-                f"{self.config.method.replace('_', '-').upper()} at step "
+                f"{_actor_label(self.config)} at step "
                 f"{self.host['env_steps']:,} ({self.root.name.replace('_', ' ')})"
             ),
             **(
@@ -4289,6 +4651,7 @@ class _Run:
                 else {"optimizer_steps": self.host["completed_updates"]}
             ),
             "initial_actor": self.metadata.get("initial_actor"),
+            **({} if self.config.task == "tdm" else {"task": self.config.task}),
             **(
                 {"opponent_members": used}
                 if (used := self._used_opponent_members())
@@ -4327,6 +4690,12 @@ class _Run:
             parameter_sharing=settings.parameter_sharing,
             normalization="batch_norm" if self.pqn is None else self.pqn.normalization,
             metadata=provenance,
+            task=self.config.task,
+            messages=self.config.ppo.messages,
+            message_rounds=self.config.ppo.message_rounds,
+            greedy=self.config.ppo.greedy_eval,
+            agent_model=self.config.ppo.agent_model,
+            hypermarl=self.config.ppo.hypermarl,
         )
         self.host["actors"][self.checkpoint_id] = str(destination)
         self.event(
@@ -4350,6 +4719,7 @@ class _Run:
         """
         if not bool(event.created):
             return
+        self._collect_background_report(wait=True)
         started = time.monotonic()
         import jax
 
@@ -4383,8 +4753,7 @@ class _Run:
             "seed": self.config.seed,
             "env_steps": steps,
             "display_name": (
-                f"{self.config.method.replace('_', '-').upper()} "
-                f"past copy at step {steps:,}"
+                f"{_actor_label(self.config)} past copy at step {steps:,}"
             ),
             "capture_origin": {
                 "capture_id": capture_id,
@@ -4393,6 +4762,7 @@ class _Run:
                 "epsilon": epsilon,
             },
             "initial_actor": self.metadata.get("initial_actor"),
+            **({} if self.config.task == "tdm" else {"task": self.config.task}),
             **(
                 {"opponent_members": used}
                 if (used := self._used_opponent_members())
@@ -4434,6 +4804,12 @@ class _Run:
             normalization="batch_norm" if self.pqn is None else self.pqn.normalization,
             input_scale=settings.input_scale,
             spawn_frame=settings.spawn_frame,
+            task=self.config.task,
+            messages=self.config.ppo.messages,
+            message_rounds=self.config.ppo.message_rounds,
+            greedy=self.config.ppo.greedy_eval,
+            agent_model=self.config.ppo.agent_model,
+            hypermarl=self.config.ppo.hypermarl,
         )
         self.host["past_copies"][str(capture_id)] = {
             "env_steps": steps,
@@ -4450,10 +4826,69 @@ class _Run:
             seconds=time.monotonic() - started,
         )
 
-    def validate(self, actor: Path, purpose: str) -> dict[str, Any]:
-        """Run or recover one frozen validation task and record its exact result."""
+    def _validation_batch(self) -> tuple[int, int]:
+        """Resolve and verify one validation ``(num_envs, chunk_size)`` pair.
+
+        Returns
+        -------
+        tuple of (int, int)
+            Configured ``(validation_num_envs, validation_chunk_size)`` with
+            defaults ``32`` on GPU or ``min(32, config.num_envs)`` on CPU for
+            ``num_envs``, and ``128`` for ``chunk_size``.
+
+        Raises
+        ------
+        ValueError
+            Any saved or inherited routine or confirmation pass in this lineage
+            recorded a different ``(num_envs, chunk_size)`` pair (after
+            allowing legacy unpadded passes clamped to ``num_episodes``).
+        """
+        cached = getattr(self, "_cached_validation_batch", None)
+        if cached is not None:
+            return cached
         import jax
 
+        envs = self.config.validation_num_envs
+        if envs is None:
+            envs = (
+                32 if jax.default_backend() != "cpu" else min(32, self.config.num_envs)
+            )
+        choice = (envs, self.config.validation_chunk_size or 128)
+        mismatched = sorted(
+            {
+                (rec_envs, rec_chunk)
+                for rec_envs, rec_chunk, rec_episodes in _recorded_validation_batches(
+                    self.root,
+                    self.host["routine_results"]
+                    + self.host["confirmation_results"]
+                    + self.inherited["records"],
+                )
+                if rec_chunk != choice[1]
+                or rec_envs
+                not in (
+                    (choice[0], min(choice[0], rec_episodes))
+                    if rec_episodes is not None and rec_episodes > 0
+                    else (choice[0],)
+                )
+            }
+        )
+        if mismatched:
+            recorded = ", ".join(f"{n}/{c}" for n, c in mismatched)
+            raise ValueError(
+                f"Validation batch {choice[0]}/{choice[1]} does not match "
+                f"earlier pass(es) in this run lineage ({recorded}); resume or "
+                "continue on the code version and settings that created it"
+            )
+        self._cached_validation_batch = choice
+        return choice
+
+    def validate(self, actor: Path, purpose: str) -> dict[str, Any]:
+        """Run or recover one validation task in the run's mode; record its result.
+
+        Uses ``config.validation_num_envs`` and ``config.validation_chunk_size``
+        when configured, defaulting to ``32/128`` on GPU and
+        ``min(32, config.num_envs)/128`` on CPU.
+        """
         from marl_battlegrounds.training.checkpoints import (
             read_checkpoint_description,
             validation_directory,
@@ -4482,6 +4917,7 @@ class _Run:
                 if purpose == "routine"
                 else "confirmation_seed_pairs"
             ]
+        val_num_envs, val_chunk_size = self._validation_batch()
         summary = validate_checkpoint(
             actor,
             self.panel,
@@ -4499,12 +4935,11 @@ class _Run:
                 if purpose == "routine"
                 else self.config.confirmation_seed_pairs
             ),
-            num_envs=32
-            if jax.default_backend() == "gpu"
-            else min(32, self.config.num_envs),
-            chunk_size=128,
+            num_envs=val_num_envs,
+            chunk_size=val_chunk_size,
             event_callback=lambda record: self.event("validation_segment", **record),
-            red_zone_depth=self.config.red_zone_depth,
+            red_zone_depth=cast(float, self.config.red_zone_depth),
+            task=self.config.task,
             **validation_options,
         )
         key = "routine_results" if purpose == "routine" else "confirmation_results"
@@ -4530,7 +4965,12 @@ class _Run:
         return summary
 
     def finish_pending(self) -> None:
-        """Finish the saved boundary's capture/validation without another decision."""
+        """Finish the saved boundary's capture/validation without another decision.
+
+        Mid-run routine reports run asynchronously on the single background
+        report worker thread; final routine reports run synchronously on the
+        main thread.
+        """
         actor = None
         if self.config.retain_all_actors:
             known = self.host["actors"].get(self.checkpoint_id)
@@ -4551,7 +4991,10 @@ class _Run:
             self.host["final_actor"] = str(actor)
         self.host["pending"] = None
         if pending.get("routine"):
-            self.report()
+            if self.host["env_steps"] < self.config.total_env_steps:
+                self._start_background_report()
+            else:
+                self.report()
 
     def validate_random(self, actor: Path) -> None:
         """Complete one fixed Random capture without changing learner or its keys.
@@ -4563,11 +5006,9 @@ class _Run:
         Publish the accumulated records and existing host game and combat means.
         Combat changes compare equal-map mean kills minus deaths with the
         verified initialization. They are early learning clues, not native wins.
-        Games use the run's red_zone_depth; a reused initialization must have
-        been recorded at that same depth.
+        Games use the run's task and red_zone_depth; a reused initialization
+        must have been recorded in that same mode at that same depth.
         """
-        import jax
-
         from marl_battlegrounds.training import checkpoints, validation
 
         pairs = self.config.random_diagnostic_seed_pairs
@@ -4596,18 +5037,18 @@ class _Run:
                 ],
                 actor=actor,
             )
+            val_num_envs, val_chunk_size = self._validation_batch()
             summary = validation.validate_random(
                 actor,
                 output_dir=directory,
                 seed_pairs=pairs,
-                num_envs=32
-                if jax.default_backend() == "gpu"
-                else min(32, self.config.num_envs),
-                chunk_size=128,
+                num_envs=val_num_envs,
+                chunk_size=val_chunk_size,
                 event_callback=lambda record: self.event(
                     "random_validation_segment", **record
                 ),
-                red_zone_depth=self.config.red_zone_depth,
+                red_zone_depth=cast(float, self.config.red_zone_depth),
+                task=self.config.task,
                 **self.validation_options,
             )
             record = {
@@ -4627,6 +5068,7 @@ class _Run:
                     seed_pairs=pairs,
                     red_zone_depth=self.config.red_zone_depth,
                     deployment=self.metadata.get("validation_deployment"),
+                    task=self.config.task,
                 ),
                 "reference_path": str(Path(reference).absolute()),
                 "reused_initialization": True,
@@ -4651,29 +5093,215 @@ class _Run:
             },
         )
 
-    def report(self) -> tuple[Path, ...]:
-        """Refresh shared reports from durable source records without new evaluation."""
-        from marl_battlegrounds.training.analysis import analyze
+    def _start_background_report(self) -> None:
+        """Schedule a mid-run report refresh off the training critical path.
 
+        Joins any earlier in-flight report first, then submits
+        ``_analyze_run_cached`` to a single worker thread using the current
+        immutable ``_report_cache``. The worker touches no ``_Run`` fields,
+        reads ``status.json``, ``run_details.json``, the committed checkpoint
+        prefix of ``training_updates.jsonl`` and durable validation records,
+        and writes the report files into ``self.root``. Results and errors are
+        collected on the main thread by ``_collect_background_report`` before
+        the next save, past-copy export, synchronous report, or run exit.
+        """
+        self._collect_background_report(wait=True)
+        if self._report_executor is None:
+            self._report_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="marl-bgs-report",
+            )
+        root = self.root
+        cache = self._report_cache
+
+        def _work() -> tuple[dict[str, Any], _UpdateLogCache | None, float]:
+            """Render incremental run reports off the main training thread."""
+            from marl_battlegrounds.training.analysis import (
+                _analyze_run_cached,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            started = time.monotonic()
+            result, next_cache = _analyze_run_cached(root, output_dir=root, cache=cache)
+            return result, next_cache, time.monotonic() - started
+
+        self._report_future = self._report_executor.submit(_work)
+
+    def _collect_background_report(
+        self,
+        *,
+        wait: bool,
+        suppress_error: bool = False,
+    ) -> None:
+        """Harvest a completed or awaited background report on the main thread.
+
+        Parameters
+        ----------
+        wait : bool
+            When False, return immediately unless the worker future has already
+            finished. When True, block until the worker finishes.
+        suppress_error : bool, default=False
+            When True (used during failure cleanup), record a background report
+            exception as ``background_report_failed`` instead of re-raising so
+            it does not mask the primary failure or interrupt.
+
+        Raises
+        ------
+        Exception
+            Re-raises any exception raised by the background report worker
+            when ``suppress_error`` is False.
+
+        Notes
+        -----
+        Updates ``self._report_cache``, stores the off-thread render time
+        ``worker_seconds`` in ``self.host["report_seconds"]`` (so
+        ``pending_seconds`` keeps an accurate estimate for the final
+        synchronous report), and emits a ``reports_written`` event carrying
+        ``seconds`` (main-thread wait), ``worker_seconds`` (off-thread render
+        time), and ``background=True``.
+        """
+        future = self._report_future
+        if future is None or (not wait and not future.done()):
+            return
+        wait_started = time.monotonic()
+        try:
+            _, next_cache, worker_seconds = future.result()
+        except Exception as report_error:
+            self._report_future = None
+            if suppress_error:
+                self.event("background_report_failed", error=str(report_error))
+                return
+            raise
+        self._report_future = None
+        wait_seconds = time.monotonic() - wait_started
+        self._report_cache = next_cache
+        self.host["report_seconds"] = worker_seconds
+        self.event(
+            "reports_written",
+            seconds=wait_seconds,
+            worker_seconds=worker_seconds,
+            background=True,
+        )
+
+    def _shutdown_background_report(self) -> None:
+        """Close the lazy report worker pool when this run attempt ends."""
+        executor = self._report_executor
+        self._report_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    def _can_async_collect(self) -> bool:
+        """Return whether collection and update can enqueue without host syncs.
+
+        Returns
+        -------
+        bool
+            True when recording is disabled and all opponents and partners run
+            in compiled JAX.
+        """
+        return (
+            self.writer is None
+            and self.collection.host_opponent is None
+            and self.collection.host_partners is None
+        )
+
+    def _dispatch_block(
+        self,
+        state: Any,  # noqa: ANN401
+        length: int,
+    ) -> _DispatchedBlock:
+        """Enqueue one collection rollout and learner update for ``state``.
+
+        Parameters
+        ----------
+        state : PPOTrainState or QMIXTrainState or PQNTrainState
+            Accepted learner state whose carry starts the block. Its carry has
+            already passed ``_check_carry`` at setup
+            (``prepare_training_collection``), continuation or restore
+            (``_validate_training_continuation`` via the learner validators),
+            or the previous accepted block's ``collect_failed`` check.
+        length : int
+            Nonnegative number of environment rounds to collect.
+
+        Returns
+        -------
+        _DispatchedBlock
+            ``(started, collected, rollout, collect_failed, next_state,
+            result)``. ``started`` is captured right before dispatching
+            collection. On the compiled pure-JAX path, ``collect_failed`` is
+            the device boolean array from ``_dispatch_compiled_rollout`` and no
+            host synchronization occurs before the update; on recorded or
+            host-opponent paths, ``collect_failed`` is ``None`` because
+            ``collect_training_rollout`` already verified the carry
+            synchronously.
+
+        Raises
+        ------
+        ValueError
+            Raised synchronously on the recorded or host-opponent path when
+            ``collect_training_rollout`` rejects the carry, writer or length,
+            or when ``_dispatch_compiled_rollout`` rejects an invalid length.
+        """
+        from marl_battlegrounds.training.collection import (
+            _dispatch_compiled_rollout,  # pyright: ignore[reportPrivateUsage]
+            collect_training_rollout,
+        )
+
+        started = time.monotonic()
+        if self._can_async_collect():
+            collected, rollout, collect_failed = _dispatch_compiled_rollout(
+                self.collection,
+                state.carry,
+                length=length,
+            )
+        else:
+            collected, rollout = collect_training_rollout(
+                self.collection,
+                state.carry,
+                length=length,
+                writer=self.writer,
+            )
+            collect_failed = None
+        next_state, result = self.updater(state, collected, rollout)
+        return _DispatchedBlock(
+            started, collected, rollout, collect_failed, next_state, result
+        )
+
+    def report(self) -> tuple[Path, ...]:
+        """Refresh shared reports synchronously after joining any background worker."""
+        from marl_battlegrounds.training.analysis import (
+            _analyze_run_cached,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        self._collect_background_report(wait=True)
         self.set_status("reporting")
         started = time.monotonic()
-        result = analyze([self.root], output_dir=self.root)
+        result, self._report_cache = _analyze_run_cached(
+            self.root, output_dir=self.root, cache=self._report_cache
+        )
         self.host["report_seconds"] = time.monotonic() - started
         self.event("reports_written", seconds=self.host["report_seconds"])
         return tuple(Path(path) for path in result["artifacts"].values())
 
     def execute(self) -> TrainResult:
-        """Run exact-budget work and preserve failures for explicit resume."""
+        """Run exact-budget work and preserve failures for explicit resume.
+
+        Mid-run routine reports run on a single background worker thread joined
+        before every save, past-copy export, synchronous report and exit
+        (after recording failure state on error). A failed collection check
+        raises ``collection._failure_error``'s ValueError, naming each check
+        that holds when the collected carry is read again, or saying that none
+        does.
+        """
         import jax
         import numpy as np
 
         from marl_battlegrounds.training.analysis import (
+            _refresh_summary_cached,  # pyright: ignore[reportPrivateUsage]
             confirmation_candidates,
-            refresh_summary,
             select_checkpoint,
         )
         from marl_battlegrounds.training.collection import (
-            collect_training_rollout,
+            _failure_error,  # pyright: ignore[reportPrivateUsage]
             training_summary,
         )
         from marl_battlegrounds.training.validation import (
@@ -4681,6 +5309,8 @@ class _Run:
             validation_root_comparison,
         )
 
+        if self.panel is not None:
+            self._validation_batch()
         self.event(
             "attempt_started",
             elapsed_start_seconds=self.prior_elapsed,
@@ -4705,17 +5335,22 @@ class _Run:
             interval = cast(int, self.config.checkpoint_interval_updates)
             while self.host["env_steps"] < self.config.total_env_steps:
                 self._choose_next_games()
-                started = time.monotonic()
-                collected, rollout = collect_training_rollout(
-                    self.collection,
-                    self.state.carry,
-                    length=self.block_length(),
-                    writer=self.writer,
-                )
-                # The required update-result transfer is the only learner sync.
-                next_state, result = self.updater(self.state, collected, rollout)
-                host_result = jax.device_get(result)
+                block = self._dispatch_block(self.state, self.block_length())
+                started = block.started
+                # Transfer the collection failure flag and update result together.
+                if block.collect_failed is None:
+                    host_collect_failed, host_result = (
+                        False,
+                        jax.device_get(block.result),
+                    )
+                else:
+                    host_collect_failed, host_result = jax.device_get(
+                        (block.collect_failed, block.result)
+                    )
                 seconds = time.monotonic() - started
+                if bool(host_collect_failed):
+                    # The flag read block.collected; name what failed in it.
+                    raise _failure_error(block.collected)
                 accepted = (
                     host_result.performed
                     if is_ppo_method(self.config.method)
@@ -4731,7 +5366,9 @@ class _Run:
                         "Learner update failed: "
                         f"reason {int(host_result.failure_reason)}"
                     )
-                self.state = next_state
+                self.state = block.next_state
+                # Free the block's device intermediates before saving or the next block.
+                del block
                 summary, metrics = host_result.summary, host_result.metrics
                 updates_before = self.host["completed_updates"]
                 self.host["env_steps"] += int(summary.real_transitions)
@@ -4762,6 +5399,11 @@ class _Run:
                     )
                     self.host[name] = (previous + incoming).tolist()
                 self._count_member_results(summary)
+                snapshot_created = bool(
+                    host_result.snapshot is not None and host_result.snapshot.created
+                )
+                if snapshot_created:
+                    self._member_records = None
                 self._export_past(host_result.snapshot)
                 self.host["training_seconds"] += seconds
                 if self.speed_estimate is not None:
@@ -4776,9 +5418,8 @@ class _Run:
                         else self._pqn_row(host_result, seconds)
                     )
                     self._write_update(row, summary)
-                    # Free the block's device arrays before saving or validating.
-                    del rollout, collected, result, next_state
                     self._collect_checkpoint_garbage()
+                    self._collect_background_report(wait=False)
                     self._after_block(
                         row,
                         summary,
@@ -4872,23 +5513,39 @@ class _Run:
                         for name in names
                     },
                 }
+                if self.config.method == "happo":
+                    # The factor each group trained with: one value per update.
+                    row.update(
+                        {
+                            name: float(np.asarray(getattr(metrics, name)).flat[0])
+                            if np.any(metrics.actor_samples)
+                            else None
+                            for name in (
+                                "factor_mean",
+                                "factor_std",
+                                "factor_min",
+                                "factor_max",
+                            )
+                        }
+                    )
+                if self.config.ppo.agent_model is not None:
+                    row.update(
+                        {
+                            f"agent_model_{name}": float(np.asarray(values).mean())
+                            for name, values in host_result.model_metrics.items()
+                        }
+                    )
                 self._write_update(row, summary)
-                del rollout, collected, result, next_state
                 self._collect_checkpoint_garbage()
+                self._collect_background_report(wait=False)
                 steps = self.host["env_steps"]
-                capture = (
-                    steps in self.validation_steps
-                    or steps in self.config.checkpoint_env_steps
-                    or steps == self.config.total_env_steps
-                )
+                capture, will_save = self._block_save_decision(updates_before, interval)
                 if capture:
                     self.host["pending"] = {
                         "routine": steps in self.validation_steps,
                         "random": steps in self.random_steps,
                     }
-                if capture or _crosses_interval(
-                    updates_before, self.host["completed_updates"], interval
-                ):
+                if will_save:
                     self.save()
                     self.finish_pending()
                 self.set_status(
@@ -5046,7 +5703,9 @@ class _Run:
                     path.relative_to(self.root).as_posix() for path in paths
                 ],
             )
-            refresh_summary([self.root], output_dir=self.root)
+            _, self._report_cache = _refresh_summary_cached(
+                self.root, output_dir=self.root, cache=self._report_cache
+            )
             self.event("attempt_complete", memory=memory)
             return TrainResult(
                 self.root,
@@ -5074,11 +5733,16 @@ class _Run:
                 exit_code=130 if isinstance(error, KeyboardInterrupt) else 1,
                 memory=memory,
             )
+            self._collect_background_report(wait=True, suppress_error=True)
             try:
-                refresh_summary([self.root], output_dir=self.root)
+                _, self._report_cache = _refresh_summary_cached(
+                    self.root, output_dir=self.root, cache=self._report_cache
+                )
             except Exception as report_error:
                 self.event("failure_summary_unavailable", error=str(report_error))
             raise
+        finally:
+            self._shutdown_background_report()
 
     def _count_qmix_block(self, result: Any) -> None:  # noqa: ANN401
         """Add one accepted QMIX block to the exact host totals.
@@ -5117,7 +5781,8 @@ class _Run:
         collection-plus-update wall time in seconds. Returns the JSON-ready row
         for training_updates.jsonl: the shared counters, the exact QMIX totals,
         task and shaping reward means, replay_rows_per_lane (rows stored per
-        game, at most buffer_size), td_pairs_per_transition (used TD pairs per
+        game since the run began or last changed its reward, at most
+        buffer_size), td_pairs_per_transition (used TD pairs per
         real transition; repeats count again), loss, mean_q and mean_target
         (averages over the block's optimizer steps; None for a warmup block),
         grad_norm_mean, grad_norm_max and grad_norm_nonfinite (the raw,
@@ -5135,6 +5800,7 @@ class _Run:
         summary, metrics = result.summary, result.metrics
         learned = bool(result.performed)
         rounds = self.host["env_steps"] // self.config.num_envs
+        reset = None if self.continuation is None else self.continuation.reward_reset
 
         def mean(values: object) -> float | None:
             """Average one per-epoch metric over this block's optimizer steps."""
@@ -5166,7 +5832,10 @@ class _Run:
             else None,
             "shaping_mean": float(summary.shaping_reward_sum)
             / int(summary.real_transitions),
-            "replay_rows_per_lane": min(rounds, self.qmix.buffer_size),
+            # A continued run that changed its reward began again with no rows.
+            "replay_rows_per_lane": min(
+                rounds - (0 if reset is None else reset.rounds), self.qmix.buffer_size
+            ),
             "td_pairs_per_transition": self.host["used_td_pairs"]
             / self.host["env_steps"],
             "loss": mean(metrics.loss),
@@ -5187,7 +5856,7 @@ class _Run:
         }
 
     def _count_pqn_block(self, result: Any) -> None:  # noqa: ANN401
-        """Add one accepted PQN-VDN block to the exact host totals.
+        """Add one accepted PQN-VDN or PQN-IQL block to the exact host totals.
 
         result is the host copy of a PQNUpdateResult. Every accepted block
         adds one completed block; a learning block (performed) also adds a
@@ -5222,7 +5891,7 @@ class _Run:
             ]
 
     def _pqn_row(self, result: Any, seconds: float) -> dict[str, Any]:  # noqa: ANN401
-        """Build one PQN-VDN training-log row from host totals and a block result.
+        """Build one PQN-VDN or PQN-IQL training-log row from host totals and a block.
 
         Parameters
         ----------
@@ -5432,7 +6101,11 @@ class _Run:
                 mean_point_margin=(points[0] - points[1]) / games if games else None,
             )
 
-        records = opponent_member_records(self.collection, self.state.carry)
+        if self._member_records is None:
+            self._member_records = opponent_member_records(
+                self.collection, self.state.carry
+            )
+        records = self._member_records
         result: list[dict[str, Any]] = []
         for index, member in enumerate(records):
             last = self.host["last_member_completed"][index]
@@ -5518,6 +6191,37 @@ class _Run:
             ),
         )
         self.state = self.state._replace(carry=carry)
+
+    def _block_save_decision(
+        self, updates_before: int, interval: int
+    ) -> tuple[bool, bool]:
+        """Return ``(capture, will_save)`` for the current accepted block.
+
+        Parameters
+        ----------
+        updates_before : int
+            Cumulative ``completed_updates`` before the current block ran.
+        interval : int
+            Resolved ``checkpoint_interval_updates`` for this run.
+
+        Returns
+        -------
+        tuple of (bool, bool)
+            ``(capture, will_save)`` where ``capture`` is True at a validation
+            step, explicit ``checkpoint_env_steps`` boundary, or the final
+            budget step, and ``will_save`` is True whenever ``capture`` is True
+            or ``completed_updates`` crossed a multiple of ``interval``.
+        """
+        steps = self.host["env_steps"]
+        capture = (
+            steps in self.validation_steps
+            or steps in self.config.checkpoint_env_steps
+            or steps == self.config.total_env_steps
+        )
+        will_save = capture or _crosses_interval(
+            updates_before, self.host["completed_updates"], interval
+        )
+        return capture, will_save
 
     def _write_update(self, row: dict[str, Any], summary: Any) -> None:  # noqa: ANN401
         """Save one finite update row, then call the optional researcher logger.
@@ -5609,19 +6313,13 @@ class _Run:
         files.
         """
         steps = self.host["env_steps"]
-        capture = (
-            steps in self.validation_steps
-            or steps in self.config.checkpoint_env_steps
-            or steps == self.config.total_env_steps
-        )
+        capture, will_save = self._block_save_decision(updates_before, interval)
         if capture:
             self.host["pending"] = {
                 "routine": steps in self.validation_steps,
                 "random": steps in self.random_steps,
             }
-        if capture or _crosses_interval(
-            updates_before, self.host["completed_updates"], interval
-        ):
+        if will_save:
             self.save()
             self.finish_pending()
         self.set_status(
@@ -5643,7 +6341,8 @@ class _Run:
     def run_slot_check(self) -> None:
         """Run the declared trained comparison only after the final actor exists.
 
-        The games use the run's red_zone_depth, which the slot task records.
+        The games use the run's task and red_zone_depth, which the slot task
+        records (the task only outside Team Deathmatch).
         """
         from marl_battlegrounds.training.validation import run_slot_diagnostic
 
@@ -5656,14 +6355,18 @@ class _Run:
             else _local_actor(self.config.slot_diagnostic_actor)
         ) or self.panel.members[-1].path
         assert opponent is not None
+        val_num_envs, val_chunk_size = self._validation_batch()
         result = run_slot_diagnostic(
             Path(self.host["final_actor"]),
             opponent,
             output_dir=self.root
             / "slot_diagnostic"
             / Path(self.host["final_actor"]).name,
+            num_envs=val_num_envs,
+            chunk_size=val_chunk_size,
             event_callback=lambda record: self.event("slot_segment", **record),
-            red_zone_depth=self.config.red_zone_depth,
+            red_zone_depth=cast(float, self.config.red_zone_depth),
+            task=self.config.task,
         )
         atomic_json(self.root / "slot_diagnostic.json", result)
         self.host["slot_complete"] = True

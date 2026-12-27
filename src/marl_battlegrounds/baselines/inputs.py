@@ -1,10 +1,14 @@
 """Encode permitted actor inputs and separate physical training state.
 
-The two encoders provide fixed float32 feature layouts for baseline networks.
+The actor and training-state encoders provide fixed float32 feature layouts for
+baseline networks; a third, encode_observation_target, gives an agent-modeling
+method's training targets, with every number divided by a bound the game states.
 spawn_frame_flag names the rows a baseline reflects before encoding when its
 spawn frame is "left"; "world" encodes raw coordinates.
 team_obstacle_partners makes the obstacle mirror decision once per game for a
-team's five actors, who share one map table, so the reflection stays cheap.
+team's five actors, who share one map table, so the reflection stays cheap;
+_compact_obstacle_partners makes the same decision from compact stored rows,
+before any actor input is expanded.
 Actor features hold only what the recipient's team can see. Training-state
 features are privileged and must never enter an actor's network or memory.
 The ordered layouts below own the versioned offsets; Core still owns field and
@@ -12,13 +16,18 @@ category meanings. This module needs only the ordinary JAX environment install.
 Changing feature order, category meaning, masking or numeric representation
 requires a new version of the affected schema.
 
-Actor input schema 2 (5,165 features) is current: it adds context column 19,
-the Team Deathmatch Red Zone depth. Historical schema 1 (5,164 features) is
-kept only so actors trained before Red Zone still play exactly as before.
+Actor input schema 2 (5,165 features), the current one, adds context column
+19, the Team Deathmatch Red Zone depth. Every mode records it, because every
+mode shares this layout; a run's mode is in its own task record. Historical
+schema 1 (5,164 features) is kept only so actors trained before Red Zone still
+play exactly as before.
 schema_1_actor_input turns a current view into the old 19-column view; the
 encoder and spawn_frame_flag then pick the old layout and the old spawn-side
-formula from that static width. Training state schema 2 (920 features) adds
-the same depth after the score threshold.
+formula from that static width. Training state schema 2 (920 features, the
+default) adds the same depth after the score threshold. Training state schema
+3 (973 features) keeps schema 2's features and offsets and appends the
+Capture the Flag and King of the Hills state and settings. Team Deathmatch
+runs keep schema 2; training_state_schema says which schema a run records.
 
 Values keep their existing units. Integer conversion uses ordinary float32
 rounding: integers above 16,777,216 are not all represented exactly. Encoding is
@@ -27,7 +36,7 @@ therefore not a lossless serialization of the full supported Core integer range.
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import cast
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -43,10 +52,37 @@ from marl_battlegrounds.baselines.config import (
 from marl_battlegrounds.baselines.config import (
     TRAINING_STATE_SCHEMA_VERSION as TRAINING_STATE_SCHEMA_VERSION,
 )
+from marl_battlegrounds.baselines.config import (
+    training_state_schema as training_state_schema,
+)
+from marl_battlegrounds.core import combat
+from marl_battlegrounds.core import types as core_types
 from marl_battlegrounds.core.types import (
     AGENT_FEATURE_ACTIVE,
     AGENT_FEATURE_CLASS_ID,
+    AGENT_FEATURE_EFFECTIVE_MOVEMENT_SPEED,
+    AGENT_FEATURE_X,
+    AGENT_FEATURE_Y,
+    CONTEXT_FEATURE_ACTIVE_OBJECTIVE_COUNT,
+    CONTEXT_FEATURE_ALLY_TEAM_SIZE,
+    CONTEXT_FEATURE_CTF_ALLY_SCORE,
+    CONTEXT_FEATURE_CTF_ENEMY_SCORE,
+    CONTEXT_FEATURE_CTF_SCORE_THRESHOLD,
+    CONTEXT_FEATURE_CURRENT_TIMESTEP,
+    CONTEXT_FEATURE_ENEMY_TEAM_SIZE,
+    CONTEXT_FEATURE_EPISODE_HORIZON,
+    CONTEXT_FEATURE_IS_CTF,
+    CONTEXT_FEATURE_IS_KOTH,
+    CONTEXT_FEATURE_IS_TDM,
+    CONTEXT_FEATURE_KOTH_ALLY_SCORE,
+    CONTEXT_FEATURE_KOTH_ENEMY_SCORE,
+    CONTEXT_FEATURE_KOTH_SCORE_THRESHOLD,
+    CONTEXT_FEATURE_MAP_HEIGHT,
     CONTEXT_FEATURE_MAP_WIDTH,
+    CONTEXT_FEATURE_TDM_ALLY_SCORE,
+    CONTEXT_FEATURE_TDM_ENEMY_SCORE,
+    CONTEXT_FEATURE_TDM_RED_ZONE_DEPTH,
+    CONTEXT_FEATURE_TDM_SCORE_THRESHOLD,
     MAX_AGENT_SLOTS,
     MAX_AGENTS_PER_TEAM,
     NUM_CLASSES,
@@ -54,15 +90,25 @@ from marl_battlegrounds.core.types import (
     NUM_TARGET_ACTIONS,
     NUM_ULTIMATE_ACTIONS,
     OBSTACLE_FEATURE_ACTIVE,
+    OBSTACLE_FEATURE_HEIGHT,
+    OBSTACLE_FEATURE_RADIUS,
+    OBSTACLE_FEATURE_THETA,
     OBSTACLE_FEATURE_TYPE,
+    OBSTACLE_FEATURE_WIDTH,
+    OBSTACLE_FEATURE_X,
+    OBSTACLE_FEATURE_Y,
     OBSTACLE_TYPE_WALL,
     TASK_MODE_CTF,
     TEAM_B_ID,
+    UNIT_FEATURES,
     EnvConfig,
     EnvState,
+    Observation,
+    PreviousTimestepActionObservation,
 )
 from marl_battlegrounds.policies.input import (
     ActorInput,
+    Observations,
     _historical_team_on_right,  # pyright: ignore[reportPrivateUsage]
     obstacle_mirror_partners,
     team_on_right,
@@ -140,6 +186,118 @@ def schema_1_actor_input(actors: ActorInput) -> ActorInput:
     )
 
 
+# Context columns an actor trained only on Team Deathmatch saw as 0 in every
+# game: the other modes' indicators, scores and thresholds, and the count of
+# active objective rows.
+_OTHER_MODE_CONTEXT = (
+    CONTEXT_FEATURE_IS_KOTH,
+    CONTEXT_FEATURE_IS_CTF,
+    CONTEXT_FEATURE_ACTIVE_OBJECTIVE_COUNT,
+    CONTEXT_FEATURE_KOTH_ALLY_SCORE,
+    CONTEXT_FEATURE_KOTH_ENEMY_SCORE,
+    CONTEXT_FEATURE_CTF_ALLY_SCORE,
+    CONTEXT_FEATURE_CTF_ENEMY_SCORE,
+    CONTEXT_FEATURE_KOTH_SCORE_THRESHOLD,
+    CONTEXT_FEATURE_CTF_SCORE_THRESHOLD,
+)
+
+
+def historical_actor_input(
+    actors: ActorInput, schema: int, *, score_threshold: int, red_zone_depth: float
+) -> ActorInput:
+    """Give an actor trained only on Team Deathmatch its own view, in any mode.
+
+    Call it only for an actor you know trained only on Team Deathmatch: the
+    library never calls it, and no saved number says which modes an actor
+    learned from (an actor that trained on another mode records schema 2 too).
+
+    Parameters
+    ----------
+    actors : ActorInput
+        Permitted current inputs (20 context columns) with any leading shape L.
+    schema : {1, 2}
+        The actor's recorded actor input schema, a static Python int: 1 for an
+        actor trained before Red Zone, 2 for a later one.
+    score_threshold : int
+        The Team Deathmatch winning score the actor trained with, from its
+        record (its curriculum's final value if it used one; 20 for a record
+        that names none). Only used outside Team Deathmatch.
+    red_zone_depth : float
+        The Team Deathmatch Red Zone depth the actor trained with, in map units,
+        from its record (5.0 for a record that names none). Only used outside
+        Team Deathmatch.
+
+    Returns
+    -------
+    ActorInput
+        Schema 2: in a Team Deathmatch game, the same values; in a Capture
+        the Flag or King of the Hills game (context column 7 or 8 is 1), the
+        view a Team Deathmatch game would have shown:
+        column 6 (Team Deathmatch) 1; columns 7-9, 12-15, 17 and 18 0; column
+        16 ``score_threshold``; column 19 ``red_zone_depth``; every objective
+        row zero, in the observation and in the source bank. Schema 1: the
+        schema 2 result without context column 19 (``schema_1_actor_input``).
+
+    Raises
+    ------
+    ValueError
+        schema is not 1 or 2, or context_features does not end in 20 columns.
+
+    Notes
+    -----
+    Actors trained only on Team Deathmatch never saw the objective rows or
+    another mode's columns change, so they play other modes on exactly the
+    layout they learned. Unused observer rows, which are all
+    zero, stay unchanged. The conversion only removes or fixes information,
+    so it widens no information right. Pure JAX on static shapes; works under
+    jit and vmap; inputs are unchanged.
+    """
+    if schema not in (1, 2):
+        raise ValueError(f"Actor input schema must be 1 or 2; received {schema!r}")
+    context = actors.observation.context_features
+    if jnp.shape(context)[-1:] != (_CONTEXT_WIDTHS[2],):
+        raise ValueError(
+            "historical_actor_input needs the current 20 context columns; "
+            f"received shape {jnp.shape(context)}"
+        )
+    other_mode = (context[..., CONTEXT_FEATURE_IS_CTF] == 1) | (
+        context[..., CONTEXT_FEATURE_IS_KOTH] == 1
+    )
+    held = (
+        context.at[..., CONTEXT_FEATURE_IS_TDM]
+        .set(1)
+        .at[..., list(_OTHER_MODE_CONTEXT)]
+        .set(0)
+        .at[..., CONTEXT_FEATURE_TDM_SCORE_THRESHOLD]
+        .set(score_threshold)
+        .at[..., CONTEXT_FEATURE_TDM_RED_ZONE_DEPTH]
+        .set(red_zone_depth)
+    )
+
+    def unless_other_mode(value: Array, replacement: Array) -> Array:
+        """Keep value in Team Deathmatch; use replacement in another mode."""
+        mask = other_mode.reshape(
+            other_mode.shape + (1,) * (value.ndim - other_mode.ndim)
+        )
+        return jnp.where(mask, replacement, value)
+
+    observation = actors.observation._replace(
+        context_features=unless_other_mode(context, held),
+        objective_features=unless_other_mode(
+            actors.observation.objective_features,
+            jnp.zeros_like(actors.observation.objective_features),
+        ),
+    )
+    bank = actors.source_bank._replace(
+        objective_features_by_source=unless_other_mode(
+            actors.source_bank.objective_features_by_source,
+            jnp.zeros_like(actors.source_bank.objective_features_by_source),
+        )
+    )
+    view = actors._replace(observation=observation, source_bank=bank)
+    return schema_1_actor_input(view) if schema == 1 else view
+
+
 def spawn_frame_flag(actors: ActorInput, spawn_frame: str) -> Array:
     """Return the Boolean rows whose permitted view a spawn frame reflects.
 
@@ -157,10 +315,10 @@ def spawn_frame_flag(actors: ActorInput, spawn_frame: str) -> Array:
     -------
     Array
         Boolean array of shape L. A 20-column view uses team_on_right, Core's
-        exact spawn-side rule, under which an exactly centred bank reads left.
+        exact spawn-side rule, under which an exactly centered bank reads left.
         A 19-column view uses the frozen pre-Red-Zone float32 mean formula,
         so a schema-1 actor reflects its view and maps its actions back
-        exactly as when it was trained, even on an exactly centred bank that
+        exactly as when it was trained, even on an exactly centered bank that
         the old formula reads as right. In both, unused observer rows, whose
         permitted view is all zero (map width 0), are never flagged, so
         padded lanes stay bit-identical to the world frame. Dead actors keep
@@ -202,9 +360,9 @@ def team_obstacle_partners(actors: ActorInput) -> Array:
     Array
         Boolean array of the actors' leading shape plus (32,): the result of
         obstacle_mirror_partners for slot 0's table and map width, repeated over
-        the five slots. Pass it to mirror_team_view as obstacle_partners; the
-        output equals the per-row computation and the 32 x 32 row comparison
-        runs once per game instead of once per actor.
+        the five slots. Pass it to mirror_team_view as obstacle_partners; for
+        every slot in use the output equals the per-row computation, and the
+        32 x 32 row comparison runs once per game instead of once per actor.
 
     Raises
     ------
@@ -226,6 +384,39 @@ def team_obstacle_partners(actors: ActorInput) -> Array:
     width = actors.observation.context_features[..., CONTEXT_FEATURE_MAP_WIDTH]
     per_game = obstacle_mirror_partners(table[..., 0, :, :], width[..., 0])
     return jnp.broadcast_to(per_game[..., None, :], table.shape[:-1])
+
+
+def _compact_obstacle_partners(observations: Observations) -> Array:  # pyright: ignore[reportUnusedFunction]
+    """Compute a game's obstacle mirror partners from compact game rows.
+
+    Parameters
+    ----------
+    observations : Observations
+        Compact observations with any leading shape L, for example a stored
+        rollout's (T, B), whose observation fields end in the ten roster rows.
+
+    Returns
+    -------
+    Array
+        Boolean array of shape L + (32,): obstacle_mirror_partners for the
+        first roster row's table and map width. Core gives every roster row of
+        a game the same obstacle table, and every row in use the same width; an
+        unused row's width is 0. The first row is always in use, because a team
+        has at least one active agent and fills its slots from 0.
+        build_team_actor_input copies both unchanged, so the result equals
+        team_obstacle_partners of either team's expanded actors, bit for bit. A
+        learner can then match partners once per stored game and step and pass
+        them to every minibatch that picks those rows.
+
+    Notes
+    -----
+    Pure JAX; works under jit and vmap.
+    """
+    observation = observations.observation
+    return obstacle_mirror_partners(
+        observation.map_obstacle_features[..., 0, :, :],
+        observation.context_features[..., 0, CONTEXT_FEATURE_MAP_WIDTH],
+    )
 
 
 # Each entry names a source field, its per-record shape and its encoded width.
@@ -351,6 +542,39 @@ _TRAINING_STATE_LAYOUT: _Layout = (
     ("config.spawn_shield_movement_speed", (), 1),
     ("config.team_respawn_wave_period_step_count", (2,), 2),
 )
+# Training state schema 3: schema 2's 920 features with their offsets, then the
+# Capture the Flag and King of the Hills state and settings in declaration
+# order (53 more). Teams stay in world order, Team A first; nothing reflects.
+# The flag carriers become one indicator per agent row, in the same order as
+# alive_mask: 1 when that agent carries the enemy flag (only the enemy flag can
+# be carried), so no slot number is ever a feature value. Each hill's owner is
+# two indicators, Team A then Team B (both zero when nobody owns it). Outside
+# their mode all 53 features are zero.
+_TRAINING_STATE_LAYOUT_3: _Layout = (
+    *_TRAINING_STATE_LAYOUT,
+    ("state.capture_the_flag_scores", (2,), 2),
+    ("state.king_of_the_hills_scores", (2,), 2),
+    ("state.capture_the_flag_flag_positions", (2, 2), 4),
+    ("state.capture_the_flag_flag_carrier_slots", (2,), 10),
+    ("state.capture_the_flag_dropped_flag_countdowns", (2,), 2),
+    ("state.king_of_the_hills_hill_is_contested", (3,), 3),
+    ("state.king_of_the_hills_hill_owners", (3,), 6),
+    ("state.king_of_the_hills_empty_hill_ownership_countdowns", (3,), 3),
+    ("config.capture_the_flag_score_threshold", (), 1),
+    ("config.capture_the_flag_flag_home_positions", (2, 2), 4),
+    ("config.capture_the_flag_flag_interaction_distance", (), 1),
+    ("config.capture_the_flag_flag_capture_distance", (), 1),
+    ("config.capture_the_flag_dropped_flag_auto_return_steps", (), 1),
+    ("config.king_of_the_hills_score_threshold", (), 1),
+    ("config.king_of_the_hills_hill_positions", (3, 2), 6),
+    ("config.king_of_the_hills_hill_radii", (3,), 3),
+    ("config.king_of_the_hills_hill_points_per_step", (), 1),
+    ("config.king_of_the_hills_three_hill_sweep_bonus_points_per_step", (), 1),
+    ("config.king_of_the_hills_empty_hill_ownership_steps", (), 1),
+)
+_TRAINING_STATE_LAYOUTS: Mapping[int, _Layout] = MappingProxyType(
+    {2: _TRAINING_STATE_LAYOUT, 3: _TRAINING_STATE_LAYOUT_3}
+)
 
 
 def _offsets(layout: _Layout) -> Mapping[str, slice]:
@@ -368,7 +592,7 @@ def _offsets(layout: _Layout) -> Mapping[str, slice]:
 
 
 ACTOR_FEATURE_OFFSETS = _offsets(_ACTOR_LAYOUT)
-TRAINING_STATE_FEATURE_OFFSETS = _offsets(_TRAINING_STATE_LAYOUT)
+TRAINING_STATE_FEATURE_OFFSETS = _offsets(_TRAINING_STATE_LAYOUT_3)
 ACTOR_FEATURE_SIZE = sum(width for _, _, width in _ACTOR_LAYOUT)
 # Encoded actor width per actor input schema: {1: 5164, 2: 5165}. Read-only.
 ACTOR_FEATURE_SIZES: Mapping[int, int] = MappingProxyType(
@@ -377,7 +601,17 @@ ACTOR_FEATURE_SIZES: Mapping[int, int] = MappingProxyType(
         for version, layout in _ACTOR_LAYOUTS.items()
     }
 )
-TRAINING_STATE_FEATURE_SIZE = sum(width for _, _, width in _TRAINING_STATE_LAYOUT)
+# Encoded training-state width per schema: {2: 920, 3: 973}. Read-only.
+TRAINING_STATE_FEATURE_SIZES: Mapping[int, int] = MappingProxyType(
+    {
+        version: sum(width for _, _, width in layout)
+        for version, layout in _TRAINING_STATE_LAYOUTS.items()
+    }
+)
+# The default schema's width (920), which encode_training_state gives by default.
+TRAINING_STATE_FEATURE_SIZE = TRAINING_STATE_FEATURE_SIZES[
+    TRAINING_STATE_SCHEMA_VERSION
+]
 
 
 def _read_field(root: object, path: str) -> ArrayLike:
@@ -494,6 +728,41 @@ def _pack(
     ).astype(jnp.float32)
 
 
+def _observation_fields(
+    inputs: object, layout: _Layout, leading: tuple[int, ...]
+) -> dict[str, Array]:
+    """Check and encode the fields one layout reads from one agent's observation.
+
+    inputs holds an ``observation`` attribute (an ActorInput, or _ObservationOnly);
+    layout is an actor layout or _OBSERVATION_LAYOUT; leading are the shared axes.
+    Return every layout field by name, checked, with the observation's class IDs,
+    obstacle types and own index turned into masked indicators. Fields outside the
+    observation (the shared source bank) are only checked.
+    """
+    fields = {
+        name: _checked_array(_read_field(inputs, name), leading, shape, name)
+        for name, shape, _ in layout
+    }
+    self_name = "observation.self_features"
+    active = fields[self_name][..., AGENT_FEATURE_ACTIVE] > 0
+    fields[self_name] = _unit_features(fields[self_name], active)
+    for relation in ("ally", "enemy"):
+        name = f"observation.{relation}_unit_features"
+        fields[name] = _unit_features(
+            fields[name], fields[f"observation.{relation}_visibility_mask"]
+        )
+    obstacle_name = "observation.map_obstacle_features"
+    fields[obstacle_name] = _obstacle_features(fields[obstacle_name])
+    roster = "observation.spawn_lifecycle."
+    class_name = roster + "class_ids_by_agent_by_team"
+    fields[class_name] = _categories(
+        fields[class_name], NUM_CLASSES, fields[roster + "active_mask_by_agent_by_team"]
+    )
+    index_name = "observation.self_ally_index"
+    fields[index_name] = _categories(fields[index_name], MAX_AGENTS_PER_TEAM, active)
+    return fields
+
+
 def encode_actor_inputs(inputs: ActorInput) -> Array:
     """Turn each actor's permitted current input into 5,165 float32 features.
 
@@ -513,8 +782,8 @@ def encode_actor_inputs(inputs: ActorInput) -> Array:
     -------
     Array
         Float32 shape (*L, F). For a 20-column view F is ACTOR_FEATURE_SIZE
-        (5,165), ordered by ACTOR_FEATURE_OFFSETS under
-        ACTOR_INPUT_SCHEMA_VERSION 2. For a 19-column view F is 5,164, the
+        (5,165), ordered by ACTOR_FEATURE_OFFSETS under actor input schema 2,
+        which every mode records. For a 19-column view F is 5,164, the
         frozen schema-1 order: the same features without context column 19
         (flat feature 1128 of schema 2). Each family keeps row-major order.
         Class and obstacle IDs become masked indicators. Other values retain
@@ -539,27 +808,7 @@ def encode_actor_inputs(inputs: ActorInput) -> Array:
     """
     layout = _ACTOR_LAYOUTS[_view_schema(inputs)]
     leading = inputs.observation.self_features.shape[:-1]
-    fields = {
-        name: _checked_array(_read_field(inputs, name), leading, shape, name)
-        for name, shape, _ in layout
-    }
-    self_name = "observation.self_features"
-    active = fields[self_name][..., AGENT_FEATURE_ACTIVE] > 0
-    fields[self_name] = _unit_features(fields[self_name], active)
-    for relation in ("ally", "enemy"):
-        name = f"observation.{relation}_unit_features"
-        fields[name] = _unit_features(
-            fields[name], fields[f"observation.{relation}_visibility_mask"]
-        )
-    obstacle_name = "observation.map_obstacle_features"
-    fields[obstacle_name] = _obstacle_features(fields[obstacle_name])
-    roster = "observation.spawn_lifecycle."
-    class_name = roster + "class_ids_by_agent_by_team"
-    fields[class_name] = _categories(
-        fields[class_name], NUM_CLASSES, fields[roster + "active_mask_by_agent_by_team"]
-    )
-    index_name = "observation.self_ally_index"
-    fields[index_name] = _categories(fields[index_name], MAX_AGENTS_PER_TEAM, active)
+    fields = _observation_fields(inputs, layout, leading)
     permission = fields["source_availability"]
     visibility_name = "source_bank.unit_visibility_by_source_and_candidate"
     visibility = fields[visibility_name] & permission[..., :, None]
@@ -573,7 +822,301 @@ def encode_actor_inputs(inputs: ActorInput) -> Array:
     return _pack(fields, layout, leading)
 
 
-def encode_training_state(state: EnvState, config: EnvConfig) -> Array:
+_OBSERVATION_LAYOUT: _Layout = tuple(
+    entry for entry in _ACTOR_LAYOUT if entry[0].startswith("observation.")
+)
+"""The fields of one agent's own observation, in the actor layout's order."""
+
+OBSERVATION_TARGET_SIZE = sum(width for _, _, width in _OBSERVATION_LAYOUT)
+"""Width of encode_observation_target's vector (1,480)."""
+
+
+class _ObservationOnly(NamedTuple):
+    """One agent's observation under the attribute name the layouts read."""
+
+    observation: Observation
+
+
+def _unit_bounds() -> Array:
+    """The largest value of each raw unit column in any game, float32 (58,).
+
+    Every value is Core's own: a class table's largest entry, an effect's duration
+    or multiplier, or 1 for flags, class IDs (encoded as categories, never divided)
+    and multipliers that never pass 1. X, Y and the effective movement speed get 1
+    here because their bounds belong to one game (``_scaled_units`` applies them).
+    """
+    cooldown = jnp.max(combat.ULTIMATE_COOLDOWN_BY_CLASS)
+    health = jnp.max(combat.MAX_HEALTH_BY_CLASS)
+    delay = jnp.max(combat.OUT_OF_COMBAT_DELAY_STEPS_BY_CLASS)
+    slow = {
+        "WARRIOR_CHARGE": combat.WARRIOR_CHARGE_SLOW_DURATION_TICKS,
+        "HUNTER_BASIC": combat.HUNTER_BASIC_SLOW_DURATION_TICKS,
+        "ROGUE_POISON": combat.ROGUE_POISON_SLOW_DURATION_TICKS,
+    }
+    stun = {
+        "WARRIOR_CHARGE": combat.WARRIOR_CHARGE_STUN_DURATION_TICKS,
+        "HUNTER_TRAP": combat.HUNTER_TRAP_STUN_DURATION_TICKS,
+        "ROGUE_POISON": combat.ROGUE_POISON_STUN_DURATION_TICKS,
+    }
+    capability = "CAPABILITY_"
+    bounds: dict[str, Array | float] = {
+        "RADIUS": jnp.max(combat.BODY_RADIUS_BY_CLASS),
+        "BASE_MOVEMENT_SPEED": jnp.max(combat.BASE_MOVEMENT_SPEED_BY_CLASS),
+        "OBSERVATION_RADIUS": jnp.max(combat.OBSERVATION_RADIUS_BY_CLASS),
+        "BASIC_INTERACTION_RADIUS": jnp.max(combat.BASIC_INTERACTION_RADIUS_BY_CLASS),
+        "ULTIMATE_INTERACTION_RADIUS": jnp.max(
+            combat.ULTIMATE_INTERACTION_RADIUS_BY_CLASS
+        ),
+        "CURRENT_HEALTH": health,
+        "MAX_HEALTH": health,
+        "ULTIMATE_COOLDOWN_REMAINING": cooldown,
+        "ANTI_HEAL_ROGUE_POISON_DURATION": combat.ROGUE_POISON_ANTI_HEAL_DURATION_TICKS,
+        "DAMAGE_AMPLIFICATION_MAGE_BURST_DURATION": (
+            combat.MAGE_BURST_DAMAGE_DURATION_TICKS
+        ),
+        "SLOW_FLOOR_PRIEST_BLESSING_OF_FREEDOM_DURATION": (
+            combat.PRIEST_HEAL_SPEED_FLOOR_DURATION_TICKS
+        ),
+        "STEPS_UNTIL_OUT_OF_COMBAT": delay,
+        "DAMAGE_AMPLIFICATION_MAGE_AURA_MULTIPLIER": (
+            combat.MAGE_DAMAGE_AMPLIFICATION_AURA_MULTIPLIER_CEILING
+        ),
+        capability + "BASIC_DAMAGE": jnp.max(combat.BASIC_DAMAGE_BY_CLASS),
+        capability + "BASIC_HEALING": jnp.max(combat.BASIC_HEALING_BY_CLASS),
+        capability + "ULTIMATE_COOLDOWN_DURATION": cooldown,
+        capability + "ANTI_HEAL_ROGUE_POISON_DURATION": (
+            combat.ROGUE_POISON_ANTI_HEAL_DURATION_TICKS
+        ),
+        capability + "DAMAGE_AMPLIFICATION_MAGE_BURST_DURATION": (
+            combat.MAGE_BURST_DAMAGE_DURATION_TICKS
+        ),
+        capability + "DAMAGE_AMPLIFICATION_MAGE_BURST_MULTIPLIER": (
+            combat.MAGE_BURST_DAMAGE_MULTIPLIER
+        ),
+        capability + "SLOW_FLOOR_PRIEST_BLESSING_OF_FREEDOM_DURATION": (
+            combat.PRIEST_HEAL_SPEED_FLOOR_DURATION_TICKS
+        ),
+        capability + "DAMAGE_AMPLIFICATION_MAGE_AURA_RADIUS": (
+            combat.MAGE_DAMAGE_AMPLIFICATION_AURA_RADIUS
+        ),
+        capability + "DAMAGE_AMPLIFICATION_MAGE_AURA_MULTIPLIER": (
+            combat.MAGE_DAMAGE_AMPLIFICATION_AURA_MULTIPLIER
+        ),
+        capability + "DAMAGE_MITIGATION_WARRIOR_AURA_RADIUS": (
+            combat.WARRIOR_DAMAGE_MITIGATION_AURA_RADIUS
+        ),
+        capability + "ULTIMATE_HEALING": jnp.max(combat.ULTIMATE_HEALING_BY_CLASS),
+        capability + "ULTIMATE_DAMAGE": jnp.max(combat.ULTIMATE_DAMAGE_BY_CLASS),
+        capability + "OUT_OF_COMBAT_DELAY_STEPS": delay,
+        capability + "OUT_OF_COMBAT_HEALTH_REGEN_FRACTION_PER_STEP": jnp.max(
+            combat.OUT_OF_COMBAT_HEALTH_REGENERATION_FRACTION_PER_STEP_BY_CLASS
+        ),
+    }
+    for prefix in ("", capability):
+        for effect, ticks in slow.items():
+            bounds[f"{prefix}SLOW_{effect}_DURATION"] = ticks
+        for effect, ticks in stun.items():
+            bounds[f"{prefix}STUN_{effect}_DURATION"] = ticks
+    table = jnp.ones(UNIT_FEATURES, jnp.float32)
+    for name, bound in bounds.items():
+        table = table.at[getattr(core_types, f"AGENT_FEATURE_{name}")].set(bound)
+    return table
+
+
+def _over(values: Array, bound: Array) -> Array:
+    """Divide values by their bound; 0 where the bound is 0 (the value is then 0)."""
+    return jnp.where(bound > 0, values / jnp.where(bound > 0, bound, 1), 0).astype(
+        jnp.float32
+    )
+
+
+def _scaled_units(values: Array, observation: Observation) -> Array:
+    """Scale raw unit rows ending in (rows, 58), or (58,), to [0, 1] values.
+
+    values' leading axes match observation's. X and Y are divided by the game's map
+    size and the effective movement speed by the larger of the fastest class's base
+    speed and the game's spawn-shield speed; every other column by _unit_bounds.
+    """
+    context = observation.context_features
+    bounds = jnp.broadcast_to(_unit_bounds(), (*context.shape[:-1], UNIT_FEATURES))
+    speed = jnp.maximum(
+        jnp.max(combat.BASE_MOVEMENT_SPEED_BY_CLASS),
+        observation.spawn_lifecycle.spawn_shield_speed_by_agent,
+    )
+    bounds = (
+        bounds.at[..., AGENT_FEATURE_X]
+        .set(context[..., CONTEXT_FEATURE_MAP_WIDTH])
+        .at[..., AGENT_FEATURE_Y]
+        .set(context[..., CONTEXT_FEATURE_MAP_HEIGHT])
+        .at[..., AGENT_FEATURE_EFFECTIVE_MOVEMENT_SPEED]
+        .set(speed)
+    )
+    if values.ndim > context.ndim:
+        bounds = bounds[..., None, :]
+    return _over(values, bounds)
+
+
+def _scaled_observation(observation: Observation) -> Observation:
+    """Divide every numeric field of Team Deathmatch observation rows by its largest
+    possible value in that game.
+
+    The largest values come from Core's tables and from the game's own settings in the
+    row (map size, tick limit, score threshold, shield and wave settings), never from
+    data. Flags, one-hots, class IDs, obstacle types and objective rows (zero in Team
+    Deathmatch) are unchanged. Every result lies in [0, 1], except an obstacle's angle,
+    which lies in [-1, 1]. Only the row after a game's last tick can hold a score above
+    the threshold, and so a result above 1; no agent acts on that row.
+    """
+    context, lifecycle = observation.context_features, observation.spawn_lifecycle
+    width = context[..., CONTEXT_FEATURE_MAP_WIDTH]
+    height = context[..., CONTEXT_FEATURE_MAP_HEIGHT]
+    threshold = context[..., CONTEXT_FEATURE_TDM_SCORE_THRESHOLD]
+    arena = jnp.maximum(width, height)
+    teams = jnp.full_like(width, MAX_AGENTS_PER_TEAM)
+    context_bounds = jnp.ones_like(context)
+    for column, bound in {
+        CONTEXT_FEATURE_CURRENT_TIMESTEP: context[..., CONTEXT_FEATURE_EPISODE_HORIZON],
+        CONTEXT_FEATURE_EPISODE_HORIZON: context[..., CONTEXT_FEATURE_EPISODE_HORIZON],
+        CONTEXT_FEATURE_MAP_WIDTH: arena,
+        CONTEXT_FEATURE_MAP_HEIGHT: arena,
+        CONTEXT_FEATURE_ALLY_TEAM_SIZE: teams,
+        CONTEXT_FEATURE_ENEMY_TEAM_SIZE: teams,
+        CONTEXT_FEATURE_TDM_ALLY_SCORE: threshold,
+        CONTEXT_FEATURE_TDM_ENEMY_SCORE: threshold,
+        CONTEXT_FEATURE_TDM_SCORE_THRESHOLD: threshold,
+        CONTEXT_FEATURE_TDM_RED_ZONE_DEPTH: arena,
+    }.items():
+        context_bounds = context_bounds.at[..., column].set(bound)
+    obstacles = observation.map_obstacle_features
+    obstacle_bounds = jnp.ones_like(obstacles[..., :1, :])
+    for column, bound in {
+        OBSTACLE_FEATURE_X: width,
+        OBSTACLE_FEATURE_Y: height,
+        OBSTACLE_FEATURE_RADIUS: arena,
+        OBSTACLE_FEATURE_WIDTH: arena,
+        OBSTACLE_FEATURE_HEIGHT: arena,
+        OBSTACLE_FEATURE_THETA: jnp.full_like(width, jnp.pi),
+    }.items():
+        obstacle_bounds = obstacle_bounds.at[..., 0, column].set(bound)
+    pads = lifecycle.spawn_pad_positions_by_agent_by_team
+    pad_bounds = jnp.stack((width, height), axis=-1)[..., None, None, :]
+    shield = lifecycle.spawn_shield_configured_duration_by_agent
+    speed = jnp.maximum(
+        jnp.max(combat.BASE_MOVEMENT_SPEED_BY_CLASS),
+        lifecycle.spawn_shield_speed_by_agent,
+    )
+    period = lifecycle.respawn_wave_period_step_count_by_agent_by_team
+    return observation._replace(
+        self_features=_scaled_units(observation.self_features, observation),
+        ally_unit_features=_scaled_units(observation.ally_unit_features, observation),
+        enemy_unit_features=_scaled_units(observation.enemy_unit_features, observation),
+        map_obstacle_features=_over(obstacles, obstacle_bounds),
+        context_features=_over(context, context_bounds),
+        spawn_lifecycle=lifecycle._replace(
+            spawn_pad_positions_by_agent_by_team=_over(pads, pad_bounds),
+            spawn_shield_actual_durations_by_agent_by_team=_over(
+                lifecycle.spawn_shield_actual_durations_by_agent_by_team,
+                shield[..., None, None],
+            ),
+            spawn_shield_configured_duration_by_agent=_over(shield, shield),
+            spawn_shield_speed_by_agent=_over(
+                lifecycle.spawn_shield_speed_by_agent, speed
+            ),
+            respawn_wave_period_step_count_by_agent_by_team=_over(period, period),
+            respawn_wave_countdowns_by_agent_by_team=_over(
+                lifecycle.respawn_wave_countdowns_by_agent_by_team, period
+            ),
+        ),
+    )
+
+
+def encode_observation_target(observation: Observation) -> Array:
+    """Turn agents' own Team Deathmatch observations into scaled float32 vectors.
+
+    Parameters
+    ----------
+    observation : Observation
+        Observation rows with any leading shape L, for example (T, B, 10). Training
+        data only: a row may belong to an agent of the other team. Reflect rows with
+        ``policies.input.mirror_observation`` first when the learner plays in a
+        reflected view.
+
+    Returns
+    -------
+    Array
+        Float32 (*L, OBSERVATION_TARGET_SIZE), 1,480 values: the fields of the row's
+        own observation in the actor input layout's order, with class IDs, obstacle
+        types and the own roster index as indicators, and every numeric field divided
+        by its largest possible value in that game. Values lie in [0, 1], except an
+        obstacle's angle, in [-1, 1]. Hidden and unused rows stay zero, as the agent
+        saw them.
+
+    Raises
+    ------
+    ValueError
+        A field's static shape disagrees with the shared leading axes or the layout.
+
+    Notes
+    -----
+    For models of the other agents (baselines/agent_models), which reconstruct it in
+    training. It never enters an actor. Pure JAX: no host data checks, I/O or random
+    draws. Only Team Deathmatch's bounds are here: other modes' objective rows and
+    scores are not scaled, so TrainConfig refuses those modes (a run built by hand must
+    too).
+    """
+    leading = observation.self_features.shape[:-1]
+    rows = _ObservationOnly(_scaled_observation(observation))
+    fields = _observation_fields(rows, _OBSERVATION_LAYOUT, leading)
+    return _pack(fields, _OBSERVATION_LAYOUT, leading)
+
+
+_HANDED_PART_WIDTH = NUM_MOVE_ACTIONS + NUM_TARGET_ACTIONS + NUM_ULTIMATE_ACTIONS
+"""Values in one other agent's handed row: its move, target and Ultimate parts (22)."""
+
+_HANDED_WIDTH = 2 * MAX_AGENTS_PER_TEAM * _HANDED_PART_WIDTH
+"""Width K of one actor's flat handed block: five ally and five enemy rows (220)."""
+
+
+def _encode_handed_rows(  # pyright: ignore[reportUnusedFunction] - Used by the oracle and the PPO, QMIX and PQN steps.
+    rows: PreviousTimestepActionObservation,
+) -> Array:
+    """Flatten each actor's current-action oracle rows into its network block.
+
+    Parameters
+    ----------
+    rows : PreviousTimestepActionObservation
+        Float32 rows with leading axes L, then (5, part size) per field, in the
+        actor's own frame (after the same spawn-frame step as its observation).
+        The current-action oracle (training/_oracle.py) builds them.
+
+    Returns
+    -------
+    Array
+        Float32 (*L, 220), in a fixed order: ally move, ally target, ally
+        Ultimate, enemy move, enemy target, enemy Ultimate, each field's five
+        rows in relation-row order. A zero row means that agent was not handed.
+
+    Notes
+    -----
+    Pure JAX; works inside jit and vmap. This block is separate from the 5,165
+    actor features and enters only an oracle network's post-memory layer.
+    """
+    fields = (
+        rows.ally_previous_timestep_move_actions_one_hot,
+        rows.ally_previous_timestep_select_target_actions_one_hot,
+        rows.ally_previous_timestep_use_ultimate_actions_one_hot,
+        rows.enemy_previous_timestep_move_actions_one_hot,
+        rows.enemy_previous_timestep_select_target_actions_one_hot,
+        rows.enemy_previous_timestep_use_ultimate_actions_one_hot,
+    )
+    return jnp.concatenate(
+        [field.reshape((*field.shape[:-2], -1)) for field in fields], axis=-1
+    )
+
+
+def encode_training_state(
+    state: EnvState, config: EnvConfig, *, schema: int = TRAINING_STATE_SCHEMA_VERSION
+) -> Array:
     """Encode one privileged physical-state view per game for training only.
 
     Parameters
@@ -587,39 +1130,54 @@ def encode_training_state(state: EnvState, config: EnvConfig) -> Array:
         axes may broadcast to L, using ordinary right-aligned broadcasting. For
         example, scalar-game config works with (B,) states, and (B,) config works
         with (T, B) states. Keep values paired with their actual game/decision.
+    schema : {2, 3}, default=TRAINING_STATE_SCHEMA_VERSION (2)
+        The training-state schema, a static Python int. 2 is the 920-feature
+        view that Team Deathmatch runs use, as every run saved before schema 3
+        did. 3 adds the other modes' fields. training_state_schema(task) says
+        which one a run of a mode uses.
 
     Returns
     -------
     Array
-        Float32 (*L, TRAINING_STATE_FEATURE_SIZE), 920 features under
-        TRAINING_STATE_SCHEMA_VERSION 2 and TRAINING_STATE_FEATURE_OFFSETS. State
-        fields precede config fields in declaration order, so the Red Zone
-        depth (map units) follows the score threshold. Task IDs have four
-        indicators, including Neutral and reserved KOTH/CTF; profile team IDs
-        have three. Class, team and accepted-action indicators for unused slots
-        are zero. Dead members keep physical state and history. All ordered
-        spawn pads remain present. No seed, map ID or other runner ID is added.
+        Float32 (*L, TRAINING_STATE_FEATURE_SIZES[schema]): 920 features
+        under schema 2 and 973 under schema 3, at TRAINING_STATE_FEATURE_OFFSETS
+        (schema 2's offsets are the same). In schema 2, state fields precede
+        config fields in declaration order, so the Red Zone depth (map units)
+        follows the score threshold. Schema 3 appends the Capture the Flag and
+        King of the Hills state, then their settings. The flag carriers are
+        one indicator per agent row, in alive_mask's order: 1 when that agent
+        carries the enemy flag, so no slot number is a feature value. Each
+        hill's owner is two indicators, Team A then Team B, both zero when
+        nobody owns it; contested hills are 1. Outside their mode these 53
+        features are zero. Task IDs have four indicators: Neutral, TDM, KOTH
+        and CTF; profile team IDs have three. Class, team and accepted-action
+        indicators for unused slots are zero. Dead members keep physical state
+        and history. All ordered spawn pads remain present. No seed, map ID or
+        other runner ID is added.
 
     Raises
     ------
     ValueError
-        State axes disagree, a per-game field shape is wrong, or config leading
-        axes cannot broadcast to the state axes.
+        schema is not 2 or 3, state axes disagree, a per-game field shape is
+        wrong, or config leading axes cannot broadcast to the state axes.
 
     Notes
     -----
     Use this view only in a separate critic or mixer. It must not influence
     actor-producing System inputs or memory. Inputs are unchanged; the function
     works in jit/vmap/scan without host data checks or I/O. Core-valid dtypes,
-    categories and state/config pairing are caller preconditions. Reserved task
-    indicators do not enable those tasks in Core. Boolean fields become 0/1;
-    physical values retain units. Integers above 16,777,216 may round in float32.
+    categories and state/config pairing are caller preconditions. Boolean
+    fields become 0/1; physical values retain units. Integers above 16,777,216
+    may round in float32.
     Store this view once per game, not once per teammate; any critic broadcast
     belongs at network application. No normalization or recurrent reset occurs.
     """
+    if schema not in _TRAINING_STATE_LAYOUTS:
+        raise ValueError(f"Training state schema must be 2 or 3; received {schema!r}")
+    layout = _TRAINING_STATE_LAYOUTS[schema]
     leading = state.step_count.shape
     fields: dict[str, Array] = {}
-    for name, suffix, _ in _TRAINING_STATE_LAYOUT:
+    for name, suffix, _ in layout:
         owner, path = name.split(".", maxsplit=1)
         fields[name] = _checked_array(
             _read_field(state if owner == "state" else config, path),
@@ -629,7 +1187,7 @@ def encode_training_state(state: EnvState, config: EnvConfig) -> Array:
             broadcast=owner == "config",
         )
     active = fields["config.agent_profile.active_mask"]
-    for name, suffix, _ in _TRAINING_STATE_LAYOUT:
+    for name, suffix, _ in layout:
         if suffix and suffix[0] == MAX_AGENT_SLOTS:
             mask = active.reshape(
                 (*leading, MAX_AGENT_SLOTS, *((1,) * (len(suffix) - 1)))
@@ -651,4 +1209,76 @@ def encode_training_state(state: EnvState, config: EnvConfig) -> Array:
     for field, count in (("class_ids", NUM_CLASSES), ("team_ids", TEAM_B_ID + 1)):
         name = f"config.agent_profile.{field}"
         fields[name] = _categories(fields[name], count, active)
-    return _pack(fields, _TRAINING_STATE_LAYOUT, leading)
+    if schema == 3:
+        carriers = fields["state.capture_the_flag_flag_carrier_slots"]
+        fields["state.capture_the_flag_flag_carrier_slots"] = _categories(
+            carriers, MAX_AGENT_SLOTS, carriers >= 0
+        ).max(axis=-2)
+        owners = fields["state.king_of_the_hills_hill_owners"]
+        fields["state.king_of_the_hills_hill_owners"] = _categories(
+            owners - 1, 2, owners > 0
+        )
+    return _pack(fields, layout, leading)
+
+
+def tdm_hypermarl_strip_slices() -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return the TDM self-identity feature slices zeroed by HyperMARL.
+
+    Derives both half-open slices programmatically from ``ACTOR_FEATURE_OFFSETS``
+    on the current 5,165-feature actor layout:
+
+    1. The 6-d self-class one-hot inside ``observation.self_features``
+       (``[6:12]``).
+    2. The 5-d ``observation.self_ally_index`` one-hot (``[1475:1480]``).
+
+    Returns
+    -------
+    tuple[tuple[int, int], tuple[int, int]]
+        Half-open ``(start, end)`` feature index pairs ``((6, 12), (1475, 1480))``.
+    """
+    self_feat = ACTOR_FEATURE_OFFSETS["observation.self_features"]
+    self_ally = ACTOR_FEATURE_OFFSETS["observation.self_ally_index"]
+    assert self_feat.start is not None
+    assert self_ally.start is not None and self_ally.stop is not None
+    return (
+        (self_feat.start + 6, self_feat.start + 12),
+        (self_ally.start, self_ally.stop),
+    )
+
+
+def encode_class_capabilities() -> Array:
+    """Return the static ``(5, 13)`` physical capability table for classes 1..5.
+
+    Rows correspond to Mage, Warrior, Hunter, Rogue, and Priest in class-ID
+    order (``0..4``). Columns are the 13 continuous public class capability
+    tables in ``core.combat`` (max health, base movement speed, body radius,
+    observation radius, basic range/damage/healing, ultimate range/cooldown/
+    damage/healing, and out-of-combat delay and regeneration fraction), each
+    divided by its positive maximum across classes so every entry lies in
+    ``[0, 1]``. Contains no arbitrary slot IDs or hidden state.
+
+    Returns
+    -------
+    Array
+        Float32 array of shape ``(5, 13)`` with pairwise-distinct rows.
+    """
+    tables = (
+        combat.MAX_HEALTH_BY_CLASS,
+        combat.BASE_MOVEMENT_SPEED_BY_CLASS,
+        combat.BODY_RADIUS_BY_CLASS,
+        combat.OBSERVATION_RADIUS_BY_CLASS,
+        combat.BASIC_INTERACTION_RADIUS_BY_CLASS,
+        combat.BASIC_DAMAGE_BY_CLASS,
+        combat.BASIC_HEALING_BY_CLASS,
+        combat.ULTIMATE_INTERACTION_RADIUS_BY_CLASS,
+        combat.ULTIMATE_COOLDOWN_BY_CLASS,
+        combat.ULTIMATE_DAMAGE_BY_CLASS,
+        combat.ULTIMATE_HEALING_BY_CLASS,
+        combat.OUT_OF_COMBAT_DELAY_STEPS_BY_CLASS,
+        combat.OUT_OF_COMBAT_HEALTH_REGENERATION_FRACTION_PER_STEP_BY_CLASS,
+    )
+    cols = [
+        _over(table[1:6].astype(jnp.float32), jnp.max(table).astype(jnp.float32))
+        for table in tables
+    ]
+    return jnp.stack(cols, axis=-1)

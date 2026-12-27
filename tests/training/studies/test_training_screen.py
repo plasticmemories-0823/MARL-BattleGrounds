@@ -9,6 +9,9 @@ The separate launcher tests own real process-group shutdown and source copies.
 The declaration pins Red Zone depth 0.0 for its base and every calibration
 job's config, and the frozen package's content identity is prepared at that
 depth, so the screen keeps one point per death.
+Once a stopped screen runs again, neither it nor its restarted case shows the
+old stop reason, a second fault shows its own, and an expired resume shows the
+deadline.
 """
 
 from __future__ import annotations
@@ -506,14 +509,89 @@ def test_expired_resume_only_writes_reports_and_preserves_original_clock(
     report = Mock(return_value={})
     monkeypatch.setattr(screen, "_run_job", run)
     monkeypatch.setattr(analysis, "analyze_screen", report)
+    atomic_json(tmp_path / "study.json", before | {"error": "OSError: old fault"})
     result = screen.run_mappo_screen(tmp_path, resume=True)
     assert result["status"] == "expired"
+    assert result["error"] == "Original numerical deadline has expired"
     assert all(
         result[key] == before[key]
         for key in ("started_at_seconds", "stop_at", "deadline_at")
     )
     run.assert_not_called()
     report.assert_called_once_with(tmp_path)
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_resumed_screen_and_case_drop_the_old_stop_reason(
+    tmp_path: Path,
+    declaration: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    again: bool,
+) -> None:
+    from marl_battlegrounds.training import analysis
+
+    _study(tmp_path, declaration)
+    first = _frozen_budgets(tmp_path, declaration)["cases"][0]["name"]
+    monkeypatch.setattr(analysis, "analyze_screen", Mock(return_value={"complete": 1}))
+    monkeypatch.setattr(screen, "_print_progress", Mock())
+    monkeypatch.setattr(screen, "_share_initialization", Mock())
+    monkeypatch.setattr(screen, "_run_job", Mock(side_effect=OSError("old fault")))
+    with pytest.raises(OSError, match="old fault"):
+        screen.run_mappo_screen(tmp_path, resume=True)
+    saved = screen._launch._read(tmp_path / "study.json")
+    assert saved["error"] == "OSError: old fault"
+    assert saved["cases"][first]["error"] == "old fault"
+
+    def run(*args: object, **kwargs: object) -> None:
+        running = screen._launch._read(tmp_path / "study.json")
+        assert running["status"] == "running"
+        assert "error" not in running
+        assert "error" not in running["cases"][first]
+        if again:
+            raise OSError("new fault")
+
+    monkeypatch.setattr(screen, "_run_job", run)
+    if again:
+        with pytest.raises(OSError, match="new fault"):
+            screen.run_mappo_screen(tmp_path, resume=True)
+        after = screen._launch._read(tmp_path / "study.json")
+        assert after["error"] == "OSError: new fault"
+        assert after["cases"][first]["error"] == "new fault"
+        return
+    screen.run_mappo_screen(tmp_path, resume=True)
+    after = screen._launch._read(tmp_path / "study.json")
+    assert after["status"] == "complete"
+    assert "error" not in after
+    assert all(
+        case["status"] == "complete" and "error" not in case
+        for case in after["cases"].values()
+    )
+    text = screen.screen_status_text(screen.screen_status(tmp_path))
+    assert "Reason for Stopping" not in text
+
+
+def test_case_that_finished_before_a_stop_drops_its_old_reason(
+    tmp_path: Path, declaration: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marl_battlegrounds.training import analysis
+
+    saved = _study(tmp_path, declaration)
+    budgets = _frozen_budgets(tmp_path, declaration)
+    for row in budgets["cases"]:
+        job = tmp_path / "jobs" / row["name"]
+        (job / "run").mkdir(parents=True)
+        atomic_json(job / "run/status.json", {"status": "complete"})
+        atomic_json(job / "process.json", {"state": "exited", "exit_code": 0})
+    first = budgets["cases"][0]["name"]
+    saved["cases"][first] = {"status": "interrupted", "error": "old stop"}
+    atomic_json(tmp_path / "study.json", saved)
+    monkeypatch.setattr(analysis, "analyze_screen", Mock(return_value={"complete": 1}))
+    monkeypatch.setattr(screen, "_print_progress", Mock())
+    monkeypatch.setattr(screen, "_share_initialization", Mock())
+    monkeypatch.setattr(screen, "_run_job", Mock(side_effect=AssertionError))
+    result = screen.run_mappo_screen(tmp_path, resume=True)
+    assert result["cases"][first]["status"] == "complete"
+    assert "error" not in result["cases"][first]
 
 
 def test_explicit_resume_reuses_deadline_and_frozen_environment(
@@ -541,7 +619,7 @@ def test_explicit_resume_reuses_deadline_and_frozen_environment(
     assert spawn.call_args.kwargs["stdin"] == subprocess.DEVNULL
     assert spawn.call_args.kwargs["start_new_session"] is True
     env = spawn.call_args.kwargs["env"]
-    assert env["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.85"
+    assert env["XLA_CLIENT_MEM_FRACTION"] == "0.85"
     assert env["JAX_COMPILATION_CACHE_DIR"] == str(root / "compilation-cache")
     saved = screen._launch._read(root / "study.json")
     assert saved == original
@@ -612,6 +690,10 @@ def test_prepare_builds_isolated_cpu_package_and_generated_status_command(
     )
     for name in ("screen.py", "_launch.py", "_run_io.py"):
         shutil.copy2(Path(screen.__file__).parent / name, training / name)
+    shutil.copy2(
+        Path(screen.__file__).parents[1] / "_compiler_options.py",
+        package / "_compiler_options.py",
+    )
     (repository / ".gitignore").write_text("docs/dev/milestone*.md\n")
     private = repository / "docs/dev/milestone_fixture.md"
     private.parent.mkdir(parents=True)

@@ -3,17 +3,16 @@
 Run ``python scripts/dev/generate_experiment_configs.py`` from the checkout, or add
 ``--check`` to reject drift without writing. Requires the hydra extra. Only packaged
 YAML changes. This tool starts no numerical backend or training; software_check values
-exercise wiring and are not paper hyperparameters. The default recipe holds the settings
-of each method's tournament policy run (SELECTED_RECIPES;
-scripts/paper_experiments/hyperparameter_search.md, Final Policies): its seed, learner
-settings, games, reward and 250,675,200-transition budget, and the search's training and
-validation settings. The dataclass defaults are unchanged.
+exercise wiring and are not paper hyperparameters. The default recipe of each method is
+its entry in marl_battlegrounds.training.tuned_recipes, which training.tuned_config also
+reads. The dataclass defaults are unchanged.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import inspect
 import json
 from copy import deepcopy
 from dataclasses import MISSING, asdict, fields, is_dataclass
@@ -22,138 +21,20 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
-from marl_battlegrounds.baselines.config import PPOConfig, PQNConfig, QMIXConfig
+from marl_battlegrounds.baselines.config import (
+    PPOConfig,
+    PQNConfig,
+    QMIXConfig,
+    uses_local_critic,
+)
 from marl_battlegrounds.baselines.methods import TRAINING_METHODS, method_settings_field
 from marl_battlegrounds.training.config import TrainConfig
+from marl_battlegrounds.training.psro import train_psro
+from marl_battlegrounds.training.tuned_recipes import TUNED_RECIPES
 
 ROOT = (
     Path(__file__).resolve().parents[2] / "src/marl_battlegrounds/experiments/configs"
 )
-_PPO_SELECTED = {
-    "actor_lr": 0.0001,
-    "critic_lr": 0.00025,
-    "rollout_length": 32,
-    "epochs": 4,
-    "minibatches": 2,
-    "groups": 2,
-    "gamma": 0.999,
-    "gae_lambda": 0.95,
-    "clip_epsilon": 0.2,
-    "entropy_coefficient": 0.01,
-    "value_coefficient": 0.5,
-    "max_grad_norm": 0.5,
-    "adam_epsilon": 1e-05,
-    "input_scale": 0.01,
-    "value_normalization": True,
-}
-_PER_AGENT_REWARD = "marl_battlegrounds.training.reward_recipes:combat_support_reward"
-_TEAM_REWARD = "marl_battlegrounds.training.reward_recipes:combat_support_team_reward"
-# Training and validation settings shared by every tournament policy run. Each
-# ran 250,675,200 transitions: 40,108,032 with routine checks every 10%, then
-# a continuation with 20 checks, one every 5% of the added budget. As shares of
-# the whole budget those are 0.016 to 0.16 in steps of 0.016, then 0.202 to 1.0
-# in steps of 0.042 (30 checks). The six fixed recurrent MAPPO training models
-# and the pooled 250M validation model are not packaged, so the opponents and
-# the validation panel keep the API defaults.
-_TOURNAMENT_PROTOCOL: dict[str, Any] = {
-    "total_env_steps": 250675200,
-    "keep_past": 12,
-    "past_capture_interval": 1376256,
-    "validation_maps": [42, 43, 44, 46],
-    "validation_fractions": [
-        *(round(0.016 * i, 3) for i in range(1, 11)),
-        *(round(0.16 + 0.042 * i, 3) for i in range(1, 21)),
-    ],
-    "routine_seed_pairs": 4,
-    "confirmation_seed_pairs": 8,
-    "retain_all_actors": True,
-}
-# The settings of each method's tournament policy run, with its seed
-# (scripts/paper_experiments/hyperparameter_search.md, Final Policies). recipe=default
-# applies them over the dataclass defaults; every value is that run's saved
-# one. For QMIX that run's recipe differs from the method's final recipe
-# (target copies every 128 updates instead of reward scale 10).
-SELECTED_RECIPES: dict[str, dict[str, Any]] = {
-    "mappo": {
-        **_TOURNAMENT_PROTOCOL,
-        "seed": 20261002,
-        "num_envs": 512,
-        "reward": _PER_AGENT_REWARD,
-        "ppo": _PPO_SELECTED,
-    },
-    "ippo": {
-        **_TOURNAMENT_PROTOCOL,
-        "seed": 20261001,
-        "num_envs": 512,
-        "reward": _PER_AGENT_REWARD,
-        "ppo": _PPO_SELECTED,
-    },
-    "ff_mappo": {
-        **_TOURNAMENT_PROTOCOL,
-        "seed": 12259871,
-        "num_envs": 512,
-        "reward": _TEAM_REWARD,
-        "ppo": {**_PPO_SELECTED, "actor_lr": 0.0003},
-    },
-    "ff_ippo": {
-        **_TOURNAMENT_PROTOCOL,
-        "seed": 20261001,
-        "num_envs": 512,
-        "reward": _PER_AGENT_REWARD,
-        "ppo": _PPO_SELECTED,
-    },
-    "qmix": {
-        **_TOURNAMENT_PROTOCOL,
-        "seed": 12259871,
-        "num_envs": 768,
-        "reward": _TEAM_REWARD,
-        "qmix": {
-            "rollout_length": 32,
-            "buffer_size": 172,
-            "min_buffer_size": 32,
-            "sample_sequence_length": 20,
-            "sample_batch_size": 128,
-            "epochs": 48,
-            "q_lr": 0.0001,
-            "hard_update": True,
-            "update_period": 128,
-            "tau": 0.01,
-            "gamma": 0.99,
-            "eps_min": 0.05,
-            "eps_decay": 2000000,
-            "input_scale": 0.01,
-            "reward_scale": 1.0,
-        },
-    },
-    "pqn_vdn": {
-        **_TOURNAMENT_PROTOCOL,
-        "seed": 12259871,
-        "num_envs": 768,
-        "reward": _TEAM_REWARD,
-        "pqn": {
-            "rollout_length": 128,
-            "memory_window": 4,
-            "epochs": 4,
-            "num_minibatches": 12,
-            "q_lr": 0.00025,
-            "lr_linear_decay": True,
-            "max_grad_norm": 1.0,
-            "gamma": 0.99,
-            "td_lambda": 0.85,
-            "eps_start": 1.0,
-            "eps_finish": 0.01,
-            # The tournament run explored over 5% of its 40M run's 407 planned
-            # learning blocks (20.35 blocks, about 2M transitions); this is the
-            # share of a 250M run's 2,549 blocks that gives the same span.
-            "eps_decay_fraction": 0.00798352295017654,
-            "input_scale": 1.0,
-            "reward_scale": 10.0,
-            "normalization": "batch_norm",
-        },
-    },
-}
-
-
 # The Season 0 field in rank order: the six tournament actors (relative to models_dir,
 # the hyperparameter-search root; scripts/paper_experiments/hyperparameter_search.md,
 # "The six tournament policies") and the three scripted systems, then Random as a
@@ -440,9 +321,10 @@ def presets() -> dict[str, dict[str, Any]]:
             "opponent_pool": {
                 "self": 0.6,
                 "past": 0.2,
-                "tdm-alpha": 1 / 15,
-                "tdm-beta": 1 / 15,
-                "tdm-gamma": 1 / 15,
+                "tdm-alpha-v2": 0.05,
+                "tdm-beta-v2": 0.05,
+                "tdm-gamma-v2": 0.05,
+                "tdm-delta": 0.05,
             }
         },
         "curriculum_preset/none.yaml": {},
@@ -482,10 +364,12 @@ def presets() -> dict[str, dict[str, Any]]:
             }
         },
         "job": {"chdir": False},
+        # A resume has no output_dir, so its records go beside the result
+        # folder it continues, as for scenario evaluation and the stages.
         "run": {
             "dir": (
                 "${marl_launch_dir:${oc.select:evaluation.output_dir,null},"
-                "${name},null}"
+                "${name},null,${oc.select:evaluation.resume_from,null}}"
             )
         },
         "output_subdir": ".hydra",
@@ -493,7 +377,7 @@ def presets() -> dict[str, dict[str, Any]]:
     result["evaluate.yaml"] = {
         "defaults": ["_self_", {"evaluation": "default"}, {"resources": "inherit"}],
         "checkpoint": "???",
-        "opponent": "tdm-alpha",
+        "opponent": "tdm-alpha-v2",
         "preview": False,
         "name": "evaluation",
         "hydra": evaluation_hydra,
@@ -582,9 +466,9 @@ def presets() -> dict[str, dict[str, Any]]:
     result["scenarios.yaml"] = {
         "defaults": ["_self_"],
         "systems": [
-            {"name": "TDM-Beta", "method": "tdm-beta"},
-            {"name": "TDM-Gamma", "method": "tdm-gamma"},
-            {"name": "TDM-Alpha", "method": "tdm-alpha"},
+            {"name": "TDM-Beta v2", "method": "tdm-beta-v2"},
+            {"name": "TDM-Gamma v2", "method": "tdm-gamma-v2"},
+            {"name": "TDM-Alpha v2", "method": "tdm-alpha-v2"},
             {"name": "Random", "method": "random"},
         ],
         "models_dir": None,
@@ -625,9 +509,9 @@ def presets() -> dict[str, dict[str, Any]]:
     result["llm_challenge.yaml"] = {
         "defaults": ["_self_"],
         "systems": [
-            {"name": "TDM-Beta", "method": "tdm-beta"},
-            {"name": "TDM-Gamma", "method": "tdm-gamma"},
-            {"name": "TDM-Alpha", "method": "tdm-alpha"},
+            {"name": "TDM-Beta v2", "method": "tdm-beta-v2"},
+            {"name": "TDM-Gamma v2", "method": "tdm-gamma-v2"},
+            {"name": "TDM-Alpha v2", "method": "tdm-alpha-v2"},
         ],
         "models_dir": None,
         "skip": ["Random"],
@@ -663,6 +547,50 @@ def presets() -> dict[str, dict[str, Any]]:
         "seed": 20261007,
         "num_envs": 128,
         "metrics": "full",
+        "output_dir": "???",
+        "hydra": deepcopy(stage_hydra),
+    }
+    # PSRO: the oracle is a training method with its tournament recipe; the seeded
+    # members and the panel are the Season 0 training opponents and validation
+    # panel, read from the released opponent bundle by name. Every other
+    # population setting is train_psro's own default.
+    population: dict[str, Any] = json.loads(
+        json.dumps(
+            {
+                name: parameter.default
+                for name, parameter in inspect.signature(train_psro).parameters.items()
+                if parameter.default is not inspect.Parameter.empty
+            }
+        )
+    )
+    result["psro.yaml"] = {
+        "defaults": [
+            "_self_",
+            {"method": "ippo"},
+            {"recipe": "default"},
+            {"recipe_settings": "${recipe}_${method}"},
+        ],
+        **base,
+        "psro": {
+            "seed_members": [
+                "recurrent-mappo-combat-support-low-amounts-step-30081024",
+                "recurrent-mappo-combat-support-step-35094528",
+                "recurrent-mappo-tactical-support-step-40108032",
+                "recurrent-mappo-tactical-support-high-amounts-step-25067520",
+                "recurrent-mappo-tactical-support-zero-sum-step-35094528",
+                "recurrent-mappo-tactical-support-high-amounts-zero-sum-step-40108032",
+                "tdm-alpha",
+                "tdm-beta",
+            ],
+            "panel": [
+                "tdm-alpha",
+                "tdm-beta",
+                "tdm-gamma",
+                "recurrent-mappo-combat-support-pooled-step-250675200",
+            ],
+            "opponent_bundle": None,
+            **population,
+        },
         "output_dir": "???",
         "hydra": deepcopy(stage_hydra),
     }
@@ -799,8 +727,22 @@ def presets() -> dict[str, dict[str, Any]]:
             "method": method,
             field: _defaults(settings[field]),
         }
+        if method == "happo":
+            # HAPPO updates one actor group at a time, so it needs one per class.
+            result["method/happo.yaml"]["ppo"]["parameter_sharing"] = "class"
+        if method == "tarmac":
+            # TarMAC runs the paper's second message round by default.
+            result["method/tarmac.yaml"]["ppo"]["message_rounds"] = 2
+        elif field == "ppo":
+            # Only TarMAC has message choices; other methods refuse them.
+            del result[f"method/{method}.yaml"]["ppo"]["messages"]
+            del result[f"method/{method}.yaml"]["ppo"]["message_rounds"]
+        if field == "ppo" and uses_local_critic(method):
+            # An IPPO critic reads only the actor's view, so it has no
+            # agent-specific state choice; centralized critics do.
+            del result[f"method/{method}.yaml"]["ppo"]["agent_specific_state"]
         result[f"recipe_settings/default_{method}.yaml"] = deepcopy(
-            SELECTED_RECIPES[method]
+            dict(TUNED_RECIPES[method])
         )
         software: dict[str, Any] = {
             "seed": 710,
@@ -825,6 +767,10 @@ def presets() -> dict[str, dict[str, Any]]:
                 "groups": 2,
                 "minibatches": 2,
             }
+            if method == "happo":
+                software[field]["parameter_sharing"] = "class"
+            if method == "tarmac":
+                software[field]["message_rounds"] = 2
         elif field == "qmix":
             software[field] = {
                 "rollout_length": 4,

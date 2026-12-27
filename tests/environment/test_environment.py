@@ -2,11 +2,19 @@
 
 The tests cover configuration ownership, metric selection, batched execution
 and episode bookkeeping. Optional training facts must match Core exactly,
-leave actor inputs and native rewards unchanged, and retain producing terminal
+carry no objective records on a Team Deathmatch handle, leave actor inputs
+and native rewards unchanged, and retain producing terminal
 facts through AutoReset while using neutral values for padding. make refuses
 any supplied Red Zone depth, even the
 default 5.0 or 0.0, when an exact env_config owns the rules, and refuses one
-with neither map_id nor env_config.
+with neither map_id nor env_config; it refuses None as a depth, and reads the
+default score of 20 and 300 steps as left out. make refuses a task name that is not
+supported, and its message lists the supported names ("koth" is told that
+King of the Hills is not released). Each handle plays one
+task mode: its task's, or neutral for "tdm" given a neutral env_config. reset
+refuses a host config of another mode, make refuses a batch that mixes modes,
+and inside vmap Core receives the handle's mode as one unbatched value, so a
+mode branch stays a cond instead of a select over every mode.
 """
 
 from collections.abc import Callable
@@ -387,6 +395,14 @@ def test_make_refuses_a_supplied_red_zone_depth_without_a_map_or_with_env_config
     make("tdm", env_config=config)
 
 
+def test_make_refuses_an_unsupported_task_and_names_the_supported_ones() -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"^King of the Hills is not released yet\. It arrives in March 2027",
+    ):
+        make("koth")
+
+
 def test_terminal_win_counts_observed_kills_separately_from_initialized_score(
     scalar_step: Step,
 ) -> None:
@@ -684,9 +700,14 @@ def test_optional_training_facts_match_core_without_changing_public_step(
         **expected.combat_transition_facts._asdict(),
         **expected.death_facts._asdict(),
     }
-    for name, value in facts._asdict().items():
+    assert facts.capture_the_flag_facts is None
+    assert facts.king_of_the_hills_facts is None
+    arrays = {k: v for k, v in facts._asdict().items() if v is not None}
+    for name, value in arrays.items():
         np.testing.assert_array_equal(value, authority[name])
-    assert sum(np.asarray(value).nbytes for value in facts) == 391 * (batch or 1)
+    assert sum(np.asarray(value).nbytes for value in arrays.values()) == 391 * (
+        batch or 1
+    )
     _assert_tree_exact(original[:4], actual[:4])
     _assert_tree_exact(original[4], actual[4]._replace(training_facts=None))
     for side in (0, 1):
@@ -697,6 +718,8 @@ def test_optional_training_facts_match_core_without_changing_public_step(
     padded = enabled.step(key, actual[1], actions)[4].training_facts
     assert padded is not None and not np.any(padded.has_transition)
     for name, value in padded._asdict().items():
+        if value is None:
+            continue
         expected_value = -1 if name.endswith("global_slot_by_source") else 0
         np.testing.assert_array_equal(value, np.full_like(value, expected_value))
 
@@ -724,3 +747,47 @@ def test_training_facts_keep_terminal_deaths_through_autoreset() -> None:
 def test_training_facts_requires_an_explicit_boolean(value: object) -> None:
     with pytest.raises(TypeError, match="training_facts must be a boolean"):
         make("tdm", training_facts=cast(bool, value))
+
+
+def test_a_handle_refuses_a_config_of_another_mode() -> None:
+    env = make("tdm", map_id=0, num_envs=2, metrics="none")
+    with pytest.raises(ValueError, match="this environment plays task_mode 1"):
+        env.reset(jax.random.key(0), evaluation_env_config())
+
+
+def test_make_refuses_a_batch_that_mixes_modes() -> None:
+    mixed = jax.tree.map(
+        _stack,
+        evaluation_env_config(),
+        evaluation_env_config(
+            task_mode=TASK_MODE_TDM, team_deathmatch_score_threshold=5
+        ),
+    )
+    with pytest.raises(ValueError, match="mixes task modes"):
+        make("tdm", env_config=mixed, num_envs=2, metrics="none")
+
+
+def test_a_mode_branch_stays_a_branch_inside_vmap() -> None:
+    env = make("tdm", map_id=0, num_envs=2, metrics="none")
+    _, state = env.reset(jax.random.key(0))
+    program = jax.make_jaxpr(env.step)(
+        jax.random.key(1), state, env.sample_actions(jax.random.key(2), state)
+    )
+    # A mode batched across games turns every mode cond into select_n.
+    assert "cond[" in str(program)
+
+
+def test_make_reads_its_default_rules_as_left_out() -> None:
+    config = make(
+        "tdm", map_id=0, score_threshold=7, num_envs=None, balance_spawn_locations=False
+    )
+    ready = config.reset(jax.random.key(0))[1].config
+    for score in (None, 20):
+        kept = make("tdm", env_config=ready, score_threshold=score, max_steps=300)
+        state = kept.reset(jax.random.key(0))[1]
+        assert int(state.config.team_deathmatch_score_threshold) == 7
+    with pytest.raises(ValueError, match="cannot be combined"):
+        make("tdm", env_config=ready, score_threshold=21)
+    for given in ({"map_id": 0, "num_envs": 2}, {"env_config": ready}, {}):
+        with pytest.raises(TypeError, match="red_zone_depth"):
+            make("tdm", red_zone_depth=None, **given)  # pyright: ignore

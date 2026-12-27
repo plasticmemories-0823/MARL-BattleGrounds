@@ -12,7 +12,8 @@ HTTP requests.
 Every Submit's Core step runs compiled, for manual, scripted and policy
 Submits alike. SharedObs policy teams (ALPHA, BETA, GAMMA and Random) also run
 the policy executor compiled. This module wraps the real ``apply_policies`` and
-``step`` in ``jax.jit`` once, at import. JAX reuses a compiled program only
+``step`` in ``jax.jit`` once, at import, with XLA's early launch off
+(``early_launch_off_options``). JAX reuses a compiled program only
 while the controller pair and every array shape and dtype stay the same.
 Run uncompiled, one Submit took seconds, because every array operation ran on
 its own. NoSharedObs Random still runs uncompiled through
@@ -23,7 +24,8 @@ uncompiled.
 Loaded Systems (saved checkpoints, the built-in names and your own JAX
 methods) run through the same compiled pair program that evaluation uses, when
 both teams' methods run in JAX. Uncompiled, JAX rebuilt and recompiled the
-whole model on every turn (about 3 to 4 s per warm turn on CPU with 7b+pool).
+whole model on every turn (about 3 to 4 s per warm turn on CPU with a trained
+recurrent team).
 Weights, memory, inputs and keys stay dynamic, so later turns and Restart reuse
 the program. A pair with a host method (for example an LLM) runs uncompiled, as
 evaluation does; its JAX opponent stays compiled inside that shared route.
@@ -36,14 +38,14 @@ a compiled program on whether each input array is committed to a device; the
 first frame's arrays are not, later frames' arrays are, so without it every
 program compiled a second time on the second turn.
 
-Compile cost: the first Submit in a DevClient session (the first in this
-Python process) compiles for several seconds, about 6 s on CPU. The first
-Submit after switching to a controller pair not yet used in this process
-compiles the executor again, about 3 s. After that a Submit takes about
-0.03 s. With 7b+pool against TDM-Beta (1 Oct 2026): the first Lock In about
-4 to 7 s on CPU and 12.5 s on the RTX 5090, every later one 0.02 s, where the
-uncompiled route took 3 to 5 s on CPU and 5 to 7 s on the GPU per turn. These
-CPU and GPU times are examples, not guarantees. The old
+Compile cost: the first Submit in a DevClient session (the first in this Python
+process) compiles for several seconds, about 6 s on CPU. The first Submit after
+switching to a controller pair not yet used in this process compiles the
+executor again, about 3 s. After that the compiled part of a Submit takes about
+0.03 s. With a trained recurrent team against TDM-Beta (1 Oct 2026): the first
+Lock In about 4 to 7 s on CPU and 12.5 s on the RTX 5090, the compiled part of every
+later one 0.02 s, where the uncompiled route took 3 to 5 s on CPU and 5 to 7 s on the
+GPU per turn. These CPU and GPU times are examples, not guarantees. The old
 built-in command route holds the service lock during execution. Queued System
 callbacks run outside HTTP, router and service locks; adoption briefly locks
 the accepted state. The public launcher drains its queue on the caller thread.
@@ -73,6 +75,8 @@ from marl_battlegrounds._battle_client.model import (
     DebuggerSession,
     Lane,
     LaneAvailability,
+    LiveEvaluationContext,
+    LiveEvaluationFrame,
     PendingAction,
     ScenarioFrame,
     SubmissionKind,
@@ -82,6 +86,8 @@ from marl_battlegrounds._battle_client.model import (
     is_team_controller,
     normalize_slot_ownership,
 )
+from marl_battlegrounds._compiler_options import early_launch_off_options
+from marl_battlegrounds._task_settings import task_for_mode
 from marl_battlegrounds.core import env as core_env
 from marl_battlegrounds.core.config import validate_product_env_config
 from marl_battlegrounds.core.env import initialize_scenario_state, step
@@ -111,13 +117,11 @@ from marl_battlegrounds.environment import (
 from marl_battlegrounds.evaluation import policy_execution
 from marl_battlegrounds.evaluation._metrics.metrics import EvaluationTransitionViewV1
 from marl_battlegrounds.evaluation._recording.capture import (
-    capture_evaluation_transition_unit_v3,
-    capture_initial_evaluation_frame_v3,
+    capture_evaluation_transition_unit,
+    capture_initial_evaluation_frame,
 )
 from marl_battlegrounds.evaluation.models import (
     ActionMaskV1,
-    EvaluationEpisodeContextV4,
-    EvaluationFrameV3,
     ExecutionInformationMode,
 )
 from marl_battlegrounds.evaluation.policy_execution import (
@@ -125,9 +129,9 @@ from marl_battlegrounds.evaluation.policy_execution import (
     PolicyTree,
     System,
     SystemState,
+    _policy,  # pyright: ignore[reportPrivateUsage] - silent internal wire mapping
     apply_policies,
     init_systems,
-    policy,
     shared_policy,
 )
 from marl_battlegrounds.evaluation.recording_identity import (
@@ -164,11 +168,15 @@ from marl_battlegrounds.viewer.match_moments import MatchMomentHistoryV1
 # control.step; patching deeper internals would not reach a cached program.
 _COMPILED_APPLY_POLICIES = cast(
     Callable[..., tuple[Action, PolicyTree, PolicyTree]],
-    jax.jit(policy_execution.apply_policies, static_argnums=(0, 1)),
+    jax.jit(
+        policy_execution.apply_policies,
+        static_argnums=(0, 1),
+        compiler_options=early_launch_off_options(),
+    ),
 )
 _COMPILED_STEP = cast(
     Callable[..., tuple[EnvState, Observation, Reward, DoneFlags, ActionMask, Info]],
-    jax.jit(core_env.step),
+    jax.jit(core_env.step, compiler_options=early_launch_off_options()),
 )
 # The shared System pair authority, compiled the way evaluation compiles it:
 # the two call-structure descriptors are static, everything numerical is dynamic.
@@ -178,6 +186,7 @@ _COMPILED_SYSTEM_PAIR = cast(
         policy_execution._apply_system_pair,  # pyright: ignore[reportPrivateUsage]
         static_argnums=(0, 1),
         static_argnames=("keep_learning_outputs",),
+        compiler_options=early_launch_off_options(),
     ),
 )
 
@@ -305,7 +314,7 @@ def make_neutral_joint_action() -> Action:
 
 
 def _validate_active_context_slot(
-    context: EvaluationEpisodeContextV4,
+    context: LiveEvaluationContext,
     global_slot: int,
     *,
     name: str,
@@ -327,7 +336,7 @@ def _active_context_slots(session: DebuggerSession) -> tuple[int, ...]:
 
 
 def _target_action_from_context(
-    context: EvaluationEpisodeContextV4,
+    context: LiveEvaluationContext,
     actor_global_slot: int,
     target_global_slot: int | None,
 ) -> int:
@@ -412,7 +421,7 @@ def lane_availability(
 
 
 def _default_pending_actions(
-    context: EvaluationEpisodeContextV4,
+    context: LiveEvaluationContext,
     action_mask: ActionMask | ActionMaskV1,
 ) -> tuple[PendingAction, ...]:
     """Build one exact fixed-slot draft tuple for a fresh decision epoch."""
@@ -452,7 +461,7 @@ def _replace_controlled_pending_action(
 
 
 def build_interactive_joint_action(
-    context: EvaluationEpisodeContextV4,
+    context: LiveEvaluationContext,
     pending_actions: tuple[PendingAction, ...],
     *,
     actor_global_slots: tuple[int, ...],
@@ -461,7 +470,7 @@ def build_interactive_joint_action(
 
     Parameters
     ----------
-    context : EvaluationEpisodeContextV4
+    context : LiveEvaluationContext
         Recorded episode roster and target-action mapping.
     pending_actions : tuple[PendingAction, ...]
         Exactly ten fixed-slot pending rows from the current decision.
@@ -616,13 +625,14 @@ def _configured_policy(
     del session, team_identity
     if controller == "manual":
         return Policy("manual", _manual_policy)
-    return policy(
+    return _policy(
         {
             "reactive_tdm": "tdm-alpha",
             "random_valid": "random",
             "scenario_5": "tdm-beta",
             "tdm_gamma": "tdm-gamma",
-        }[controller]
+        }[controller],
+        warn=False,
     )
 
 
@@ -669,13 +679,14 @@ def _prepare_session_systems(
         else:
             methods.append(
                 shared_policy(
-                    policy(
+                    _policy(
                         {
                             "reactive_tdm": "tdm-alpha",
                             "random_valid": "random",
                             "scenario_5": "tdm-beta",
                             "tdm_gamma": "tdm-gamma",
-                        }[controller]
+                        }[controller],
+                        warn=False,
                     )
                 )
             )
@@ -752,7 +763,7 @@ def _initial_system_state(
     observation: Observation,
     action_mask: ActionMask,
     availability: Array | None,
-    context: EvaluationEpisodeContextV4,
+    context: LiveEvaluationContext,
     registrations: tuple[tuple[str, dict[str, object]], tuple[str, dict[str, object]]]
     | None,
     *,
@@ -771,7 +782,11 @@ def _initial_system_state(
         return None, None, None
     if availability is None:
         raise ValueError("Systems require SharedObs source permissions")
-    env = make("tdm", metrics="none", balance_spawn_locations=False)
+    # The handle plays the snapshot config's own mode: "tdm" also plays the
+    # neutral mode of lab scenes, as in evaluate.
+    env = make(
+        task_for_mode(int(config.task_mode)) or "tdm", env_config=config, metrics="none"
+    )
     if context.seed_protocol.seed_protocol.identifier == "episode-fold-in-v1":
         from marl_battlegrounds.evaluation.evaluate import episode_keys
 
@@ -979,14 +994,14 @@ def _build_configured_joint_action(session: DebuggerSession) -> Action:
 
 
 def build_scripted_joint_action(
-    context: EvaluationEpisodeContextV4,
+    context: LiveEvaluationContext,
     frame: ScenarioFrame,
 ) -> Action:
     """Build a potentially multi-actor scripted request from neutral defaults.
 
     Parameters
     ----------
-    context : EvaluationEpisodeContextV4
+    context : LiveEvaluationContext
         Recorded episode roster and target-action mapping.
     frame : ScenarioFrame
         One script frame containing distinct actor commands; omitted actors
@@ -1149,7 +1164,7 @@ def _validate_fixed_setup(
     identifier = scenario.packaged_scenario_id
     if identifier is None:
         return 1
-    from marl_battlegrounds.evaluation.tdm_scenarios import (
+    from marl_battlegrounds.modes.team_deathmatch.scenarios import (
         TDM_BETA_SCENARIO_IDS,
         _pressure_identity,  # pyright: ignore[reportPrivateUsage]
         build_tdm_qualification_seed_schedule,
@@ -1177,7 +1192,7 @@ def _validate_fixed_setup(
 
 
 def _validate_fixed_initial_frame(
-    scenario: DebuggerScenario, frame: EvaluationFrameV3
+    scenario: DebuggerScenario, frame: LiveEvaluationFrame
 ) -> None:
     """Check the exact authored start before initializing any supplied method."""
     specification = scenario.scenario_specification
@@ -1382,12 +1397,15 @@ def create_session(
         config,
         execution_information_mode,
     )
-    initial_frame = capture_initial_evaluation_frame_v3(
-        evaluation_context,
-        state,
-        observation,
-        action_mask,
-        information_availability,
+    initial_frame = cast(
+        LiveEvaluationFrame,
+        capture_initial_evaluation_frame(
+            evaluation_context,
+            state,
+            observation,
+            action_mask,
+            information_availability,
+        ),
     )
     _validate_fixed_initial_frame(scenario, initial_frame)
     status_source_evidence_state = initialize_status_source_evidence_v2(
@@ -1894,11 +1912,11 @@ def submit_joint_action(
         process) compiles for several seconds, about 6 s on CPU, counting the
         executor's compile when a policy plays. The first Submit after
         switching to a controller pair not yet used in this process compiles
-        the executor again, about 3 s. After that a Submit takes about 0.03 s
-        while array shapes and dtypes stay the same. These historical CPU times
-        are examples, not guarantees. Old built-in dispatch holds the service
-        lock; queued System calls run outside HTTP, router and service locks.
-        Publishing the accepted result briefly locks the service state.
+        the executor again, about 3 s. After that the compiled part of a Submit
+        takes about 0.03 s while array shapes and dtypes stay the same. These
+        historical CPU times are examples, not guarantees. Old built-in dispatch holds
+        the service lock; queued System calls run outside HTTP, router and service
+        locks. Publishing the accepted result briefly locks the service state.
     """
     terminal_reason = _terminal_reason(session)
     if terminal_reason is not None:
@@ -1953,7 +1971,7 @@ def submit_joint_action(
             error,
         ) from error
     try:
-        transition, successor_frame = capture_evaluation_transition_unit_v3(
+        transition, successor_frame = capture_evaluation_transition_unit(
             session.evaluation_context,
             session.current_evaluation_frame,
             next_state,
@@ -2078,10 +2096,10 @@ def submit_interactive(
         first in this Python process) compiles for several seconds, about 6 s
         on CPU. The first Submit after switching to a controller pair not yet
         used in this process compiles the executor again, about 3 s. After
-        that a Submit takes about 0.03 s. These historical CPU times are examples,
-        not guarantees. Old built-in dispatch holds the service lock. Queued
-        System callbacks run outside HTTP, router and service locks, on their
-        execution owner. Publishing the result briefly locks accepted state.
+        that the compiled part of a Submit takes about 0.03 s. These historical CPU
+        times are examples, not guarantees. Old built-in dispatch holds the service
+        lock. Queued System callbacks run outside HTTP, router and service locks, on
+        their execution owner. Publishing the result briefly locks accepted state.
     """
     if session.episode_sealed:
         return session
@@ -2171,10 +2189,10 @@ def warm_compiled_turn(session: DebuggerSession) -> bool:
 
     Runs one Submit on ``session`` exactly as Lock In would and throws the
     result away. This compiles the policy and Core step programs (about 4 to
-    7 s on CPU and 12 s on the RTX 5090 for 7b+pool) before the page opens or
-    while new controllers load, instead of on the first Lock In. The game,
-    the session and every method's memory are unchanged: sessions are
-    immutable and JAX methods are pure.
+    7 s on CPU and 12 s on the RTX 5090 for a trained recurrent team) before
+    the page opens or while new controllers load, instead of on the first Lock In. The
+    game, the session and every method's memory are unchanged: sessions are immutable
+    and JAX methods are pure.
 
     Parameters
     ----------
@@ -2457,12 +2475,15 @@ def _restart_session(
         config,
         next_information_mode,
     )
-    initial_frame = capture_initial_evaluation_frame_v3(
-        evaluation_context,
-        state,
-        observation,
-        action_mask,
-        information_availability,
+    initial_frame = cast(
+        LiveEvaluationFrame,
+        capture_initial_evaluation_frame(
+            evaluation_context,
+            state,
+            observation,
+            action_mask,
+            information_availability,
+        ),
     )
     _validate_fixed_initial_frame(scenario, initial_frame)
     status_source_evidence_state = initialize_status_source_evidence_v2(

@@ -641,6 +641,8 @@ def test_changed_reward_child_refill_resume_and_learning(
         for line in (child.run_dir / "training_updates.jsonl").read_text().splitlines()
     ]
     assert rows and all(row["custom_reward_mean"] == 7.0 for row in rows)
+    if method == "qmix":
+        assert [row["replay_rows_per_lane"] for row in rows] == [1]
     assert all(row["shaping_mean"] == 0.0 for row in rows)
     before_resume = ends[child.run_dir]
     resumed = train(resume_from=child.final_checkpoint)
@@ -658,5 +660,70 @@ def test_changed_reward_child_refill_resume_and_learning(
         equal(next_boundary.recent, before_resume.recent)
     assert grandchild.completed_updates > child.completed_updates
     grandchild_end = ends[grandchild.run_dir]
+    if method == "qmix":
+        log = (grandchild.run_dir / "training_updates.jsonl").read_text()
+        last = json.loads(log.splitlines()[-1])
+        assert last["replay_rows_per_lane"] == 4
+        assert int(grandchild_end.replay.current_index) == 4
+        assert not bool(grandchild_end.replay.is_full)
     train(resume_from=grandchild.final_checkpoint)
     equal(ends[grandchild.run_dir], grandchild_end)
+
+
+@pytest.mark.parametrize("method", ["ff_ippo", "qmix", "pqn_vdn"])
+def test_a_child_with_another_discount_resumes_and_extends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: TrainingMethod
+) -> None:
+    from tests.helpers.training_continuation_helpers import fixed_source
+    from tests.helpers.training_learner_helpers import equal
+    from tests.training.opponents.test_training_scripted_teams import METHODS
+
+    from marl_battlegrounds.training import extend_training, runner, train
+    from marl_battlegrounds.training.runner import TrainConfig
+
+    fixed_source(monkeypatch, method)
+    _, ends = capture_runs(monkeypatch)
+    config = TrainConfig(
+        method=method,
+        num_envs=4,
+        total_env_steps=16,
+        keep_past=0,
+        checkpoint_interval_updates=1,
+        metrics="none",
+        verbose=False,
+        **METHODS[method],
+    )
+    parent = train(config, output_dir=tmp_path / "parent")
+    family = "ppo" if method == "ff_ippo" else method.removesuffix("_vdn")
+    child = extend_training(
+        parent.final_checkpoint,
+        additional_env_steps=16,
+        output_dir=tmp_path / "child",
+        changes={family: {"gamma": 0.9}},
+    )
+    whole = ends[child.run_dir]
+    assert float(whole.carry.discount) == pytest.approx(0.9)
+    save = runner._Run.save
+    cut = tmp_path / "cut"
+
+    def stop_after_one_update(execution: runner._Run) -> Path:
+        result = save(execution)
+        if execution.root == cut and 16 < execution.host["env_steps"] < 32:
+            raise KeyboardInterrupt("cut")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner._Run, "save", stop_after_one_update)
+        with pytest.raises(KeyboardInterrupt, match="cut"):
+            extend_training(
+                parent.final_checkpoint,
+                additional_env_steps=16,
+                output_dir=cut,
+                changes={family: {"gamma": 0.9}},
+            )
+    equal(ends[train(resume_from=cut).run_dir], whole)
+    grown = extend_training(
+        child.final_checkpoint, additional_env_steps=8, output_dir=tmp_path / "next"
+    )
+    assert grown.completed_env_steps == 40
+    assert float(ends[grown.run_dir].carry.discount) == pytest.approx(0.9)

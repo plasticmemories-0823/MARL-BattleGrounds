@@ -58,6 +58,8 @@ mlruns/
 !docs/images/battle.gif
 *.webm
 *.npz
+# Recorded arrays that the tests compare against are tracked.
+!tests/fixtures/**/*.npz
 *.npy
 *.pkl
 *.pickle
@@ -72,14 +74,6 @@ Thumbs.db
 # Local IDE settings
 .vscode/
 .idea/
-
-
-# Offline, source-verified baseline numerical reference.
-!tests/fixtures/baseline_donor/recurrent_mappo.npz
-!tests/fixtures/baseline_donor/ppo_variants.npz
-!tests/fixtures/baseline_donor/qmix.npz
-!tests/fixtures/baseline_donor/mappo_registration_params.npz
-!tests/fixtures/baseline_donor/pqn.npz
 
 # Private local authoring product; public clients have no dependency on it.
 /.local/dev_client/

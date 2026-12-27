@@ -21,9 +21,11 @@ from typing import Any, Literal, cast
 
 from marl_battlegrounds._method_loading import validate_saved_method_reference
 from marl_battlegrounds._task_settings import (
-    DEFAULT_TDM_RED_ZONE_DEPTH,
+    DEFAULT_RED_ZONE_DEPTHS,
     AgentClassName,
+    TaskName,
     _validate_roster,  # pyright: ignore[reportPrivateUsage]
+    check_task_name,
 )
 from marl_battlegrounds.baselines.config import (
     DEFAULT_PQN_CONFIG,
@@ -31,7 +33,10 @@ from marl_battlegrounds.baselines.config import (
     PPOConfig,
     PQNConfig,
     QMIXConfig,
+    check_ppo_method_settings,
+    is_recurrent_method,
     pqn_planned_learning_blocks,
+    read_ppo_settings,
     saved_settings,
     validate_ppo_batch_size,
     validate_pqn_batch_size,
@@ -40,6 +45,7 @@ from marl_battlegrounds.baselines.config import (
 from marl_battlegrounds.baselines.methods import (
     TrainingMethod,
     is_ppo_method,
+    is_pqn_method,
     method_settings_field,
     validate_training_method,
 )
@@ -129,33 +135,58 @@ def _validate_shaping_number(value: float, *, name: str) -> None:
 class TrainConfig:
     """Declare one experiment without opening files or starting a backend.
 
+    ``training.tuned_config(method)`` returns a method's settings from the paper's ten
+    training runs.
+
     Parameters
     ----------
     seed : int, default=42
         Root seed for model and independent collection/shuffle/sampling streams.
-    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "qmix", "pqn_vdn"}, \
-default="mappo"
+    method : {"mappo", "ippo", "ff_mappo", "ff_ippo", "happo", "tarmac", \
+"qmix", "pqn_vdn", "pqn_iql"}, default="mappo"
         Learner saved with the run. MAPPO uses physical critic inputs; IPPO
         uses each actor's permitted inputs. The ff_ methods use two 128-wide
-        layers without recurrent memory. "qmix" is recurrent QMIX with compact
-        replay, configured by qmix instead of ppo. "pqn_vdn" is recurrent
-        PQN-VDN (no replay or target network), configured by pqn.
+        layers without recurrent memory. "happo" (HAPPO, Kuba et al., ICLR
+        2022) keeps recurrent MAPPO's networks and critic inputs but updates
+        one actor group at a time, in a random order, each weighted by the
+        earlier groups' policy change. It needs per-group actors: a ppo equal
+        to the default PPOConfig() becomes PPOConfig(parameter_sharing="class"),
+        one actor per class; any other ppo must set parameter_sharing "class"
+        or "none" (one actor per slot), and "all" is refused. Class sharing
+        refuses a curriculum system roster that repeats a class. HAPPO actors
+        cannot be saved as a portable model file, which holds one set of
+        weights; share or load the actor folder instead. "tarmac"
+        (TarMAC, Das et al., ICML 2019) is recurrent MAPPO's learner, critic
+        and recipe with learned messages between teammates: each actor reads,
+        by attention, what its teammates sent at the end of the last tick.
+        It needs parameter_sharing
+        "all". ppo.messages picks "attention" (the paper), "mean" or "blocked"
+        (its controls); every other method refuses a value other than
+        "attention". ppo.message_rounds is 1 (the default) or 2 (the paper's
+        second round; TarMAC's packaged recipes use 2), and every other method
+        refuses 2. TarMAC actors exchange messages, so they cannot be saved as a
+        portable model file yet; share or load the actor folder (load_system, opponent
+        pools, tournaments). "qmix" is recurrent QMIX with compact replay, configured by
+        qmix instead of ppo. "pqn_vdn" is recurrent PQN-VDN (team-sum utilities,
+        no replay or target network), configured by pqn. "pqn_iql" is recurrent
+        PQN-IQL (independent per-agent Q-learning, no replay or target network),
+        configured by pqn.
     num_envs : int, default=32
         Fixed even environment batch. Recurrent PPO methods require
         divisibility by PPO groups times minibatches. Feedforward methods
         require divisibility by groups, and rollout_length*num_envs by groups
         times minibatches. QMIX has no divisibility rule, but
         num_envs*qmix.rollout_length*5 must fit a signed 32-bit integer.
-        PQN-VDN needs num_envs divisible by pqn.num_minibatches and the
-        int32 guards of ``validate_pqn_batch_size``.
+        PQN-VDN and PQN-IQL need num_envs divisible by pqn.num_minibatches
+        and the int32 guards of ``validate_pqn_batch_size``.
     total_env_steps : int, default=10000000
         Exact real environment transitions, divisible by num_envs. Resets and
         padding do not count. Per-lane rounds must fit a signed 32-bit integer.
         Whole-run totals may exceed it. QMIX needs at least min_buffer_size
         rounds per game, and rounds times qmix.epochs must fit int32.
-        PQN-VDN needs at least memory_window + rollout_length + 1 rounds per
-        game (W initial random rounds, counted in the budget, then at least
-        one learning round) and planned optimizer steps within int32.
+        PQN-VDN and PQN-IQL need at least memory_window + rollout_length + 1
+        rounds per game (W initial random rounds, counted in the budget, then
+        at least one learning round) and planned optimizer steps within int32.
     curriculum, shaping : bool, default=False
         Enable the existing 17-stage schedule and chosen team reward adjustment.
         A custom list has 1..17 stages with positive share, maps, and either
@@ -169,9 +200,14 @@ default="mappo"
         of 1/30, 5%, 5% and 50% of requested experience. Keeps canonical 5v5
         and all training maps. Cannot be combined with curriculum=True.
         Evaluation stays K20/H300. Actual played shares can lag stage changes.
-    red_zone_depth : float, default=DEFAULT_TDM_RED_ZONE_DEPTH (5.0)
+        It is Team Deathmatch's curriculum: another task raises ValueError.
+    red_zone_depth : float or None, default=None
         Team Deathmatch Red Zone depth in map units for every training game
-        and every validation game of this run. When an agent dies inside its
+        and every validation game of this run. None means the task's default
+        from DEFAULT_RED_ZONE_DEPTHS: 5.0 for "tdm" and 0.0 for "ctf", which
+        has no Red Zone, so a Capture the Flag run accepts only None or 0.0.
+        The config keeps the resolved float and saved configs write it, so a
+        Team Deathmatch run still saves 5.0. When an agent dies inside its
         own team's Red Zone (the strip this deep at its own spawn side), the
         enemy team gets 2 points instead of 1; it is still one kill and one
         death. 0.0 keeps one point per death. It must be a Python float that
@@ -217,10 +253,17 @@ default="mappo"
         Actual publication boundaries must be at least one maximum game length
         apart. An incompatible short run fails before files are written; use
         keep_past=0 or a sparse schedule for a short wiring check.
-    learner_slots : tuple of int or None, default=None
+    learner_slots : tuple of int, mapping or None, default=None
         Physical team slots owned by the learner; None means all five. Slots
         never move when teammates are assigned. Every training stage needs at
         least one active learner slot. Frozen partners fill the other active slots.
+        A mapping from slot subsets to finite positive shares draws one
+        subset per game instead, for example
+        ``{(0,): 1.0, (0, 1): 1.0}`` gives the learner slot 0 in about half
+        the games and slots 0 and 1 in the rest; each team draws its own.
+        Config files write it as rows such as ``[{slots: [0], weight: 1.0}]``.
+        A mapping with one subset is that subset's fixed slots. Host partners
+        need fixed slots.
     partners : mapping or sequence or None, default=None
         Frozen partner names with relative weights, or a repeating game-start
         order, using the same choice rule and released-name handling as
@@ -252,7 +295,9 @@ default="mappo"
     pinned_opponent : str or None, default=None
         None keeps the pinned share playing that first-update actor. Otherwise
         a method reference that plays the pinned share instead: a built-in name
-        ("random", "tdm-alpha", "tdm-beta", "tdm-gamma"), an absolute path to
+        ("random", "tdm-alpha-v2", "tdm-beta-v2", "tdm-gamma-v2" or "tdm-delta";
+        "tdm-alpha", "tdm-beta" and "tdm-gamma" are deprecated and remain only
+        to reproduce earlier experiments), an absolute path to
         an actor export, complete learner checkpoint directory or portable
         model file (relative paths fail), a released model name such as
         ``"MARL-BattleGrounds/tdm-season-0-qmix@100M"`` or its exact ``hf://``
@@ -275,25 +320,32 @@ default="mappo"
         complete learner checkpoint folder, a portable model file, a released
         model name such as ``"MARL-BattleGrounds/tdm-season-0-qmix@final"`` or
         its exact ``hf://`` address. A relative path uses the current directory.
-        The critic, optimizer,
-        memory and counters start fresh. PQN also imports running statistics;
-        QMIX starts its target Q from the same weights and uses fresh mixers.
+        The actor may come from a run of any mode: a Team Deathmatch actor can
+        start a Capture the Flag run and the reverse, since every mode shares
+        one input layout. Only "tdm" can be played in this release.
+        This is a warm start: the critic, optimizer, memory and counters start fresh,
+        and exploration starts at its usual first rate. PQN also imports running
+        statistics, restarting at 1 each
+        variance that never saw a changing value in the source run (such as
+        another mode's rows); QMIX starts its target Q from the same weights
+        and uses fresh mixers.
         Resume restores the full saved learner and never reloads this path.
         The source identity and known protected-controller exposure are kept;
         a released name is saved as its exact ``hf://`` address.
     ppo : PPOConfig, default=PPOConfig()
         Immutable donor network update settings, including rollout length,
         input scale and spawn frame. A shared random initialization result can
-        be reused only by a run with the same scale and frame. QMIX and
-        PQN-VDN runs must leave it at the default; it is not saved for them.
+        be reused only by a run with the same scale and frame. QMIX, PQN-VDN
+        and PQN-IQL runs must leave it at the default; it is not saved for them.
     qmix : QMIXConfig or None, default=None
         QMIX settings (replay sizes, sampling, target rule, exploration, input
         scale and spawn frame). None means DEFAULT_QMIX_CONFIG for a QMIX run
         and is required for other runs. It is saved only for QMIX.
     pqn : PQNConfig or None, default=None
-        PQN-VDN settings (T, H, epochs, minibatches, rates, schedules, input
-        scale and spawn frame). None means DEFAULT_PQN_CONFIG for a PQN-VDN
-        run and is required for other runs. It is saved only for PQN-VDN.
+        PQN-VDN and PQN-IQL settings (T, H, epochs, minibatches, rates,
+        schedules, input scale, normalization and spawn frame). None means
+        DEFAULT_PQN_CONFIG for a PQN-VDN or PQN-IQL run and is required for
+        other runs. It is saved only for PQN-VDN and PQN-IQL.
     metrics : {"priority", "none"}, default="priority"
         Existing episode metric level. No replay recording is implied.
     retain_all_actors : bool, default=False
@@ -323,10 +375,10 @@ default="mappo"
     validation_fractions : tuple[float, ...], default=(0.1, ..., 1.0)
         Increasing experience fractions, rounded up to the next completed
         collection block. For PPO and QMIX blocks end at multiples of
-        rollout_length rounds; for PQN-VDN they end at multiples of T rounds
-        up to its W = memory_window + rollout_length initial rounds, then at
-        W + j * T, and at the final round (for example 4,096, 4,224, 8,320
-        transitions at 32 games with the defaults).
+        rollout_length rounds; for PQN-VDN and PQN-IQL they end at multiples
+        of T rounds up to their W = memory_window + rollout_length initial
+        rounds, then at W + j * T, and at the final round (for example 4,096,
+        4,224, 8,320 transitions at 32 games with the defaults).
         Initialization is diagnostic only. The final fraction must be one.
     routine_seed_pairs, confirmation_seed_pairs : int, default=10, 50
         Independent seed pairs per validation map and opponent.
@@ -346,23 +398,31 @@ default="mappo"
         historical two-actor panel refuses them.
     checkpoint_interval_updates : int or None, default=None
         Recovery-save interval in completed updates: PPO updates for PPO,
-        optimizer steps for QMIX and PQN-VDN. A save happens whenever
+        optimizer steps for QMIX, PQN-VDN and PQN-IQL. A save happens whenever
         completed_updates crosses a multiple of it (a QMIX block adds epochs
-        steps, so 24 to 28 crosses 25; a PQN-VDN block adds epochs *
-        num_minibatches steps, and initial chunks add none). None means 25
-        for PPO and 1600 for QMIX and PQN-VDN (at the defaults: 102,400
-        transitions at 32 games for QMIX, 25 learning blocks for PQN-VDN);
-        QMIX checkpoints carry the replay (about 1 GB at 32 games);
-        the resolved number is what is saved. Initialization, capture points
-        and the final boundary always save. The number is resolved when the
-        config is built, so ``dataclasses.replace(ppo_config, method="qmix")``
-        or ``method="pqn_vdn"`` keeps PPO's 25; pass
+        steps, so 24 to 28 crosses 25; a PQN-VDN or PQN-IQL block adds epochs *
+        num_minibatches steps, and initial chunks add none). None means 400
+        for PPO and 16000 for QMIX, PQN-VDN and PQN-IQL (at the defaults:
+        1,024,000 transitions at 32 games for QMIX, 250 learning blocks for
+        PQN-VDN and PQN-IQL).
+        A crash or a stop loses the work done since the last save, and each
+        save costs host time (QMIX checkpoints carry the replay, about 1 GB
+        at 32 games), so a smaller number loses less work but makes a run
+        take longer. With ``retain_all_actors`` every save also exports an
+        actor, so this number also sets how often a run exports one; the
+        tournament rules ask for an export at least every 5 million training
+        steps. The resolved number is what is saved, so a resume keeps its
+        run's interval. Initialization, capture points and the final boundary
+        always save. The number is resolved when the
+        config is built, so ``dataclasses.replace(ppo_config, method="qmix")``,
+        ``method="pqn_vdn"`` or ``method="pqn_iql"`` keeps PPO's 400; pass
         ``checkpoint_interval_updates=None`` in that replace call to get the
-        1600 default.
+        16000 default.
     checkpoint_env_steps : tuple[int, ...], default=()
         Additional exact actor capture points, each exactly at a collection
         boundary in transitions (the same boundaries as validation_fractions:
-        for PQN-VDN these are offset by its W initial rounds, so 8,320 is a
+        for PQN-VDN and PQN-IQL these are offset by their W initial rounds, so
+        8,320 is a
         boundary at 32 games with the defaults and 8,192 is refused).
     random_diagnostic_seed_pairs : int or None, default=None
         Enable fixed Random diagnostics at initialization, checkpoint_env_steps
@@ -385,6 +445,34 @@ default="mappo"
         Adds no numerical calls or device transfers. Full-run use is qualified by
         the separate measured reporting-cost check. False skips display and extra
         ETA calculation while retaining required counters, timings and status.
+    task : str, default="tdm"
+        The game mode every training and validation game of this run plays: a
+        task name that ``make`` accepts: "tdm" (Team Deathmatch) or "ctf"
+        (Capture the Flag).
+        Only "tdm" can be played in this release.
+        Saved configs leave it out when it is "tdm", so every Team Deathmatch
+        run keeps the bytes it had before the setting existed, and a saved
+        config without it reads as "tdm". A continuation cannot change it.
+    validate_training_partners : bool, default=True
+        True gives each training partner its own familiar validation rows.
+        False skips them, so validation, and the checkpoint choice it makes,
+        plays only validation_partners, which must then be declared or bound.
+        Any method with partners accepts it; a resume keeps the saved value.
+    validation_num_envs : int or None, default=None
+        Parallel validation game count used by ``train`` for routine and
+        confirmation validation passes. None keeps the default: ``32`` on GPU
+        and ``min(32, num_envs)`` on CPU. A given value must be a positive
+        Python integer (booleans rejected); GPU validation accepts ``32`` or
+        ``64``. None is omitted from ``config_to_dict`` so runs that do not set
+        it keep their historical saved bytes. Resumes and continuations keep
+        the saved setting so one run lineage never mixes validation batch
+        widths.
+    validation_chunk_size : int or None, default=None
+        Number of ticks per recording block during training validation passes.
+        None keeps the default ``128``. A given value must be a positive Python
+        integer (booleans rejected). None is omitted from ``config_to_dict`` so
+        runs that do not set it keep their historical saved bytes. Resumes and
+        continuations keep the saved setting.
 
     Raises
     ------
@@ -399,13 +487,13 @@ default="mappo"
     total_env_steps: int = 10_000_000
     curriculum: bool | Sequence[Mapping[str, object]] = False
     score_threshold_curriculum: bool = False
-    red_zone_depth: float = DEFAULT_TDM_RED_ZONE_DEPTH
+    red_zone_depth: float | None = None
     shaping: bool = False
     reward: str | None = None
     shaping_coefficient: float = 0.01
     shaping_mode: Literal["potential", "score_delta"] = "potential"
     opponents: Mapping[str, float] | Sequence[str] | None = None
-    learner_slots: tuple[int, ...] | None = None
+    learner_slots: tuple[int, ...] | Mapping[tuple[int, ...], float] | None = None
     partners: Mapping[str, float] | Sequence[str] | None = None
     validation_partners: Mapping[str, str] | None = None
     validation_partner_labels: Mapping[str, str] | None = None
@@ -435,18 +523,26 @@ default="mappo"
     slot_diagnostic: bool = False
     purpose: Literal["development", "demonstration"] = "development"
     verbose: bool = True
+    # Newer settings stay last, so every setting keeps its place when given by position.
+    task: TaskName = "tdm"
+    validate_training_partners: bool = True
+    validation_num_envs: int | None = None
+    validation_chunk_size: int | None = None
 
     def __post_init__(self) -> None:
         """Reject invalid host settings without allocating numerical arrays.
 
         Resolves qmix=None to DEFAULT_QMIX_CONFIG for QMIX runs, pqn=None to
-        DEFAULT_PQN_CONFIG for PQN-VDN runs and checkpoint_interval_updates=None
-        to 25 (PPO) or 1600 (QMIX and PQN-VDN). red_zone_depth is checked by
+        DEFAULT_PQN_CONFIG for PQN-VDN runs, the untouched default ppo to
+        PPOConfig(parameter_sharing="class") for HAPPO runs and
+        checkpoint_interval_updates=None to 400 (PPO) or 16000 (QMIX and
+        PQN-VDN). red_zone_depth is checked by
         the shared host copy of Core's scalar rules
         (``_validate_red_zone_depth``); map widths are checked later,
         when train prepares the content.
         """
         method = validate_training_method(self.method)
+        check_task_name(self.task)
         if not isinstance(cast(object, self.ppo), PPOConfig):
             raise TypeError("ppo must be PPOConfig")
         if method == "qmix":
@@ -457,14 +553,12 @@ default="mappo"
             if not isinstance(cast(object, self.qmix), QMIXConfig):
                 raise TypeError("qmix must be QMIXConfig or None")
         elif self.qmix is not None:
-            raise ValueError(
-                "A PQN-VDN run takes no QMIX settings"
-                if method == "pqn_vdn"
-                else "A PPO run takes no QMIX settings"
-            )
-        if method == "pqn_vdn":
+            label = {"pqn_vdn": "PQN-VDN", "pqn_iql": "PQN-IQL"}.get(method, "PPO")
+            raise ValueError(f"A {label} run takes no QMIX settings")
+        if is_pqn_method(method):
+            label = "PQN-IQL" if method == "pqn_iql" else "PQN-VDN"
             if self.ppo != PPOConfig():
-                raise ValueError("A PQN-VDN run takes no PPO settings")
+                raise ValueError(f"A {label} run takes no PPO settings")
             if self.pqn is None:
                 object.__setattr__(self, "pqn", DEFAULT_PQN_CONFIG)
             if not isinstance(cast(object, self.pqn), PQNConfig):
@@ -475,11 +569,21 @@ default="mappo"
                 if method == "qmix"
                 else "A PPO run takes no PQN settings"
             )
+        if is_ppo_method(method):
+            check_ppo_method_settings(method, self.ppo)
+        if method == "happo" and self.ppo.parameter_sharing == "all":
+            if self.ppo != PPOConfig():
+                raise ValueError(
+                    "HAPPO updates one actor group at a time; give its ppo "
+                    "settings parameter_sharing='class' (one actor per class) "
+                    "or 'none' (one per slot)"
+                )
+            object.__setattr__(self, "ppo", PPOConfig(parameter_sharing="class"))
         if self.checkpoint_interval_updates is None:
             object.__setattr__(
                 self,
                 "checkpoint_interval_updates",
-                25 if is_ppo_method(method) else 1600,
+                400 if is_ppo_method(method) else 16000,
             )
         if type(self.seed) is not int:
             raise TypeError("seed must be a Python integer, not bool")
@@ -495,6 +599,10 @@ default="mappo"
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive Python integer")
+        for name in ("validation_num_envs", "validation_chunk_size"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ValueError(f"{name} must be a positive Python integer or None")
         for name in (
             "score_threshold_curriculum",
             "shaping",
@@ -502,6 +610,7 @@ default="mappo"
             "retain_all_actors",
             "slot_diagnostic",
             "verbose",
+            "validate_training_partners",
         ):
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f"{name} must be bool")
@@ -513,10 +622,27 @@ default="mappo"
                 "curriculum",
                 json.loads(json.dumps(self.curriculum, allow_nan=False)),
             )
+        _check_happo_rosters(self.method, self.ppo, self.curriculum)
+        _check_ppo_rivals(self)
         if self.curriculum and self.score_threshold_curriculum:
             raise ValueError("Choose team/map curriculum or score-threshold curriculum")
+        if self.score_threshold_curriculum and self.task != "tdm":
+            raise ValueError(
+                f"score_threshold_curriculum is Team Deathmatch's; task {self.task!r} "
+                "cannot use it"
+            )
 
-        _validate_red_zone_depth(self.red_zone_depth)
+        depth = (
+            DEFAULT_RED_ZONE_DEPTHS[self.task]
+            if self.red_zone_depth is None
+            else self.red_zone_depth
+        )
+        object.__setattr__(self, "red_zone_depth", _validate_red_zone_depth(depth))
+        if self.task != "tdm" and depth != 0.0:
+            raise ValueError(
+                f"red_zone_depth must be 0.0 or left out for task {self.task!r}, "
+                "which has no Red Zone"
+            )
         if self.num_envs % 2:
             raise ValueError("num_envs must be even for paired spawn ends")
         if self.total_env_steps % self.num_envs:
@@ -568,14 +694,9 @@ default="mappo"
                 "released model name or hf:// address, or None"
             )
         if self.learner_slots is not None:
-            slots = tuple(self.learner_slots)
-            if (
-                not slots
-                or len(set(slots)) != len(slots)
-                or any(type(slot) is not int or not 0 <= slot < 5 for slot in slots)
-            ):
-                raise ValueError("learner_slots needs distinct slots from 0 through 4")
-            object.__setattr__(self, "learner_slots", slots)
+            object.__setattr__(
+                self, "learner_slots", learner_slot_value(self.learner_slots)
+            )
         if self.partners is not None:
             names = opponent_selection_names(self.partners)
             if {"self", "past"} & set(names):
@@ -833,17 +954,23 @@ def config_to_dict(config: TrainConfig) -> dict[str, Any]:
         and settings objects become dictionaries. Only the run's own settings
         block is kept (``methods.method_settings_field``): a PPO config omits
         qmix and pqn, so historical PPO bytes are unchanged; a QMIX config
-        keeps only its resolved qmix settings and a PQN-VDN config only its
-        resolved pqn settings, in the form ``baselines.config.saved_settings``
-        gives (QMIX/PQN reward_scale 1.0 and PQN normalization "batch_norm"
-        are left out, so runs that do not use them keep their historical
-        bytes). red_zone_depth is always written as a JSON
+        keeps only its resolved qmix settings and a PQN-VDN or PQN-IQL config
+        only its resolved pqn settings, in the form
+        ``baselines.config.saved_settings`` gives (PPO messages "attention",
+        PPO message_rounds 1, PPO agent_specific_state,
+        critic_use_uncontrolled and greedy_eval False, PPO agent_model,
+        bm_poam and hypermarl None, QMIX/PQN reward_scale 1.0 and PQN
+        normalization "batch_norm" are left out, so runs that do not use them
+        keep their historical bytes). red_zone_depth is always written as a JSON
         number such as 5.0 (map units; 0.0 means the Red Zone rule is off), so
         every new saved config states its scoring rule. The schema version
         stays 1 (a config saved before the rule lacks the key).
         validation_maps is written as a sorted list only when it is set;
         None (all five validation maps) is left out, so default runs keep
         the exact bytes they had before the setting existed.
+        validation_num_envs and validation_chunk_size are likewise omitted when
+        None, task when it is "tdm", and validate_training_partners when it is
+        True, for the same reason.
 
     Notes
     -----
@@ -851,11 +978,24 @@ def config_to_dict(config: TrainConfig) -> dict[str, Any]:
     metadata, which checkpoints carry as metadata.config, and compares two of
     them to check a resume config. config_from_dict reads it back.
     """
-    data = json.loads(json.dumps(asdict(config)))
+    data = json.loads(
+        json.dumps(
+            asdict(config)
+            | {"learner_slots": saved_learner_slots(config.learner_slots)}
+        )
+    )
+    # Older runs never saved these keys; leaving their defaults out keeps
+    # their saved configs and every comparison with them unchanged.
     if data["validation_maps"] is None:
-        # Older runs never saved this key; leaving the default out keeps
-        # their saved configs and every comparison with them unchanged.
         del data["validation_maps"]
+    if data["validation_num_envs"] is None:
+        del data["validation_num_envs"]
+    if data["validation_chunk_size"] is None:
+        del data["validation_chunk_size"]
+    if data["task"] == "tdm":
+        del data["task"]
+    if data["validate_training_partners"]:
+        del data["validate_training_partners"]
     kept = method_settings_field(config.method)
     for name in ("ppo", "qmix", "pqn"):
         if name != kept:
@@ -875,11 +1015,15 @@ def config_from_dict(value: dict[str, Any]) -> TrainConfig:
         A JSON object with optional schema_version=1. Omitted settings use
         TrainConfig defaults; ppo, qmix and pqn are settings objects. A config
         may contain only its own method's block: a QMIX config no ppo or pqn,
-        a PQN-VDN config no ppo or qmix, a PPO config no qmix or pqn (method
+        a PQN-VDN or PQN-IQL config no ppo or qmix, a PPO config no qmix or pqn
+        (method
         defaults to "mappo"). red_zone_depth is the Red Zone depth in map
-        units; 0.0 turns the rule off. An omitted validation_maps means None,
-        all five validation maps, which is also how every config saved before
-        the setting existed reads.
+        units; 0.0 turns the rule off. An omitted validation_maps,
+        validation_num_envs or validation_chunk_size means None (the default
+        five validation maps and 32/128 validation batch on GPU, or
+        min(32, num_envs)/128 on CPU), which is also how every config saved
+        before those settings existed reads. An omitted task means "tdm", and
+        an omitted validate_training_partners means True, for the same reason.
 
     Returns
     -------
@@ -889,7 +1033,7 @@ def config_from_dict(value: dict[str, Any]) -> TrainConfig:
         become tuples. A JSON
         integer red_zone_depth (not true or false) becomes the equal float, so
         6 reads as 6.0; an omitted depth takes the TrainConfig default
-        (DEFAULT_TDM_RED_ZONE_DEPTH, 5.0).
+        (the task's DEFAULT_RED_ZONE_DEPTHS entry: 5.0 for "tdm").
 
     Raises
     ------
@@ -919,7 +1063,9 @@ def config_from_dict(value: dict[str, Any]) -> TrainConfig:
     if unknown:
         raise ValueError(f"Unknown training config fields: {sorted(unknown)}")
     method = data.get("method", "mappo")
-    label = {"qmix": "QMIX", "pqn_vdn": "PQN-VDN"}.get(str(method), "PPO")
+    label = {"qmix": "QMIX", "pqn_vdn": "PQN-VDN", "pqn_iql": "PQN-IQL"}.get(
+        str(method), "PPO"
+    )
     kept = method_settings_field(method)
     for name in ("ppo", "qmix", "pqn"):
         if name != kept and name in data:
@@ -927,7 +1073,7 @@ def config_from_dict(value: dict[str, Any]) -> TrainConfig:
     if "ppo" in data:
         if not isinstance(data["ppo"], dict):
             raise TypeError("ppo must be a JSON object")
-        data["ppo"] = PPOConfig(**cast(dict[str, Any], data["ppo"]))
+        data["ppo"] = read_ppo_settings(cast(dict[str, Any], data["ppo"]))
     if "qmix" in data and data["qmix"] is not None:
         if not isinstance(data["qmix"], dict):
             raise TypeError("qmix must be a JSON object")
@@ -971,6 +1117,110 @@ _STAGES = 17
 
 
 _MAPS = 42
+
+
+def _check_ppo_rivals(config: TrainConfig) -> None:
+    """Validate optional PPOConfig agent-modeling settings against ``TrainConfig``.
+
+    Parameters
+    ----------
+    config : TrainConfig
+        Training configuration whose ``ppo`` optional blocks (``agent_model``,
+        ``bm_poam``, ``hypermarl``) are checked against the run's
+        method, task, batch size, rollout length, and initial actor.
+
+    Raises
+    ------
+    ValueError
+        Any optional agent-modeling setting is paired with an incompatible method, task,
+        batch size, rollout length, or ``initial_actor``.
+    """
+    ppo = config.ppo
+    if ppo.agent_model is not None:
+        if not is_ppo_method(config.method):
+            raise ValueError("ppo.agent_model needs a PPO-family method")
+        if config.task != "tdm":
+            raise ValueError('ppo.agent_model needs task "tdm"')
+        from marl_battlegrounds.baselines.agent_models.hosts import make_agent_model
+
+        own = make_agent_model(ppo.agent_model).minibatches(ppo.minibatches)
+        if config.num_envs % ppo.minibatches or config.num_envs % own:
+            raise ValueError(
+                "ppo.agent_model needs num_envs divisible by ppo.minibatches "
+                f"({ppo.minibatches}) and by the model's own minibatches ({own})"
+            )
+        if ppo.agent_model.lookahead >= ppo.rollout_length:
+            raise ValueError(
+                f"ppo.agent_model looks {ppo.agent_model.lookahead} steps ahead, "
+                f"so ppo.rollout_length ({ppo.rollout_length}) must be larger"
+            )
+        if config.initial_actor is not None:
+            raise ValueError(
+                "ppo.agent_model cannot start from an initial actor's weights"
+            )
+    if (
+        ppo.bm_poam is not None
+        and ppo.bm_poam.enabled
+        and not is_ppo_method(config.method)
+    ):
+        raise ValueError("ppo.bm_poam needs a PPO-family method")
+    if ppo.hypermarl is not None and ppo.hypermarl.enabled:
+        if not is_recurrent_method(config.method) or config.method in (
+            "happo",
+            "tarmac",
+        ):
+            raise ValueError('ppo.hypermarl needs recurrent "mappo" or "ippo"')
+        if config.task != "tdm":
+            raise ValueError('ppo.hypermarl needs task "tdm"')
+        if config.initial_actor is not None:
+            raise ValueError(
+                "ppo.hypermarl cannot start from an initial actor's weights"
+            )
+
+
+def _check_happo_rosters(method: str, ppo: PPOConfig, curriculum: object) -> None:
+    """Refuse HAPPO class sharing when a learner roster repeats a class.
+
+    Parameters
+    ----------
+    method : str
+        The run's method name; only "happo" is checked.
+    ppo : PPOConfig
+        The run's PPO settings; only parameter_sharing "class" is checked.
+    curriculum : object
+        A TrainConfig curriculum (bool) or a custom stage list, already
+        checked by ``_custom_stages``; None means no curriculum change.
+
+    Raises
+    ------
+    ValueError
+        A stage's "system" roster names a class twice. HAPPO's class update
+        trains each class's actor on that class's one row per game, so the
+        second row would never train. Default and team_size rosters never
+        repeat a class; parameter_sharing "none" accepts any roster.
+
+    Notes
+    -----
+    TrainConfig checks its own curriculum, ``init_learner`` its schedule's, and
+    extend_training a changes.curriculum. No I/O.
+    """
+    if (
+        method != "happo"
+        or ppo.parameter_sharing != "class"
+        or curriculum is None
+        or type(curriculum) is bool
+    ):
+        return
+    for stage in cast(Sequence[Mapping[str, Any]], curriculum):
+        roster = cast(Mapping[str, Sequence[str]], stage.get("rosters", {})).get(
+            "system", ()
+        )
+        if len(set(roster)) != len(roster):
+            raise ValueError(
+                "HAPPO with parameter_sharing 'class' trains one row per class, "
+                f"but a system roster repeats a class: {list(roster)}; use "
+                "parameter_sharing 'none' (one actor per slot) for it"
+            )
 
 
 def _custom_stages(value: object) -> tuple[Mapping[str, object], ...]:
@@ -1071,6 +1321,91 @@ def _freeze_continuation(value: Mapping[str, object]) -> Mapping[str, object]:
     if not isinstance(cast(object, value), Mapping):
         raise ValueError("Continuation declaration must be a mapping")
     return cast(Mapping[str, object], freeze(value))
+
+
+def learner_slot_value(
+    value: object,
+) -> tuple[int, ...] | dict[tuple[int, ...], float]:
+    """Check one learner_slots value and return fixed slots or subset shares.
+
+    Parameters
+    ----------
+    value : object
+        A sequence of distinct physical slots 0 to 4; a mapping from such
+        slot subsets to finite positive shares; or that mapping's saved form,
+        a list of ``{"slots": [...], "weight": w}`` rows.
+
+    Returns
+    -------
+    tuple of int or dict
+        Fixed slots in their given order, or a dict from sorted slot subsets
+        to float shares in their given order. A mapping with one subset
+        returns that subset as fixed slots.
+
+    Raises
+    ------
+    ValueError
+        A slot, subset, row or share is invalid, or a subset repeats.
+    """
+
+    def subset(slots: object) -> tuple[int, ...]:
+        """Require distinct physical slots and keep their order."""
+        if isinstance(slots, (str, bytes)) or not isinstance(slots, Sequence):
+            raise ValueError("learner_slots needs distinct slots from 0 through 4")
+        result = tuple(cast(Sequence[object], slots))
+        if (
+            not result
+            or len(set(result)) != len(result)
+            or any(type(slot) is not int or not 0 <= slot < 5 for slot in result)
+        ):
+            raise ValueError("learner_slots needs distinct slots from 0 through 4")
+        return cast(tuple[int, ...], result)
+
+    if isinstance(value, Mapping):
+        pairs = list(cast(Mapping[object, object], value).items())
+    elif isinstance(value, Sequence) and value and isinstance(value[0], Mapping):
+        rows = cast(Sequence[object], value)
+        if any(
+            not isinstance(row, Mapping)
+            or set(cast(Mapping[object, object], row)) != {"slots", "weight"}
+            for row in rows
+        ):
+            raise ValueError("learner_slots rows need exactly slots and weight")
+        pairs = [
+            (row["slots"], row["weight"])
+            for row in cast(Sequence[Mapping[str, object]], rows)
+        ]
+    else:
+        return subset(cast(object, value))
+    shares: list[float] = []
+    for _, share in pairs:
+        if isinstance(share, bool) or not isinstance(share, (int, float)):
+            raise ValueError("learner_slots shares must be real numbers")
+        shares.append(float(share))
+    if not all(math.isfinite(share) and share > 0 for share in shares) or (
+        not math.isfinite(sum(shares))
+    ):
+        raise ValueError("learner_slots shares must be finite and positive")
+    subsets = {
+        tuple(sorted(subset(slots))): share
+        for (slots, _), share in zip(pairs, shares, strict=True)
+    }
+    if len(subsets) != len(pairs):
+        raise ValueError("learner_slots subsets must be distinct")
+    return next(iter(subsets)) if len(subsets) == 1 else subsets
+
+
+def saved_learner_slots(
+    value: tuple[int, ...] | Mapping[tuple[int, ...], float] | None,
+) -> list[int] | list[dict[str, Any]] | None:
+    """Return a learner_slots value as JSON, in its saved and logged form.
+
+    Fixed slots give a slot list, subset shares give one {"slots", "weight"}
+    row per subset in the mapping's order, and None stays None.
+    """
+    if value is None or not isinstance(value, Mapping):
+        return None if value is None else list(value)
+    return [{"slots": list(slots), "weight": share} for slots, share in value.items()]
 
 
 def opponent_selection_names(selection: object) -> tuple[str, ...]:

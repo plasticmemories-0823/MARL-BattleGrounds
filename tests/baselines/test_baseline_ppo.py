@@ -3,6 +3,8 @@
 These CPU tests use real-width actor Systems through public environment calls,
 including legal action probabilities, death, respawn, reset and padding. Small
 fixed donor tensors isolate group averaging and complete Adam-state preservation.
+Large numbers in slots without a sample, the actor's inputs included, change no
+update.
 Input-scale checks pair inference and PPO with explicit feature multiplication,
 preserve default parameters, and distinguish recorded inference settings.
 Spawn-frame checks reject bad names including the removed "right", keep
@@ -536,7 +538,7 @@ def test_empty_samples_preserve_nonzero_adam_memory_and_skip_networks_independen
         warmed, batch._replace(actor_samples=empty, critic_samples=empty), config
     )
     _assert_tree_equal(unchanged, warmed)
-    assert all(np.all(np.asarray(value) == 0) for value in metrics)
+    assert all(np.all(np.asarray(value) == 0) for value in jax.tree.leaves(metrics))
     critic_only, _ = _update(warmed, batch._replace(actor_samples=empty), config)
     _assert_tree_equal(
         (critic_only.actor_params, critic_only.actor_opt_state),
@@ -591,6 +593,7 @@ def test_excluded_samples_do_not_change_statistics_and_dead_members_still_train_
     )
     expected, expected_metrics = _update(state, batch, config)
     changed = batch._replace(
+        actor_features=batch.actor_features.at[..., 3:, :].set(50.0),
         advantages=batch.advantages.at[..., 3:].set(50_000),
         old_log_prob=batch.old_log_prob.at[..., 3:].set(2),
         targets=batch.targets.at[..., 3].set(-50_000),

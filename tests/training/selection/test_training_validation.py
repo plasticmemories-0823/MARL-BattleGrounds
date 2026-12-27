@@ -34,6 +34,21 @@ panel and ranked actors at every valid depth, preserving the ranking depth
 version. mean_kill_difference and the selection tiebreak use
 recorded kills, not points (two points for one Red Zone kill), and selection
 refuses to mix Red Zone scoring rules.
+
+Modes: task="tdm" gives the same bytes and ID as no task, and a saved TDM
+training config adds no task to its validation declaration. task="ctf" (depth
+0.0 only) adds "task" to both descriptions, the declaration and the tasks built
+from it, with a new ID and every other field unchanged; another depth or an
+unknown mode is refused before any validation file is written. Every pass
+request carries its mode ("task"), which the pass and slot routes play. A
+panel member's Random qualification is checked in the result's own mode.
+
+Portable model files: validate_checkpoint gives a file the same identity and the
+same games as the actor folder it was made from, on a frozen panel and on a
+System panel, and a file that is not a portable model is refused. A file made
+from a Policy gives an opponents panel the task, games and result of the System it
+loads, by a full or a relative path and on resume; a historical panel and the
+slot diagnostic refuse it before they write anything.
 """
 
 import itertools
@@ -43,6 +58,7 @@ import os
 import shutil
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
@@ -55,7 +71,7 @@ from marl_battlegrounds.baselines.ppo import initialize_ppo
 from marl_battlegrounds.evaluation._recording.recording_context import (
     capture_recording_provenance,
 )
-from marl_battlegrounds.evaluation.policy_execution import System
+from marl_battlegrounds.evaluation.policy_execution import System, policy
 from marl_battlegrounds.evaluation.recording_identity import tree_digest
 from marl_battlegrounds.evaluation.results import load_results
 from marl_battlegrounds.training.analysis import (
@@ -68,19 +84,24 @@ from marl_battlegrounds.training.checkpoints import (
     export_system,
     load_system,
 )
+from marl_battlegrounds.training.config import TrainConfig, config_to_dict
 from marl_battlegrounds.training.validation import (
     _collection_boundary,
     _panel_digest,
     _pending,
+    _qualify_random,
     _rows,
     _run_pass,
     _saved_run,
     create_panel,
+    declared_panel_task,
     evaluation_backend,
     load_panel,
     make_slot_diagnostic_schedule,
     panel_task_description,
     resolve_validation_schedule,
+    run_slot_diagnostic,
+    run_validation_declaration,
     validate_checkpoint,
     validate_random,
     validation_task_description,
@@ -478,8 +499,9 @@ def test_real_cpu_tail_resume_uses_all_saved_games_and_keeps_frozen_weights(
         validation = import_module("marl_battlegrounds.training.validation")
 
         def short_schedule(
-            *, maps: list[int], seed_blocks: int, red_zone_depth: float
+            *, maps: list[int], seed_blocks: int, red_zone_depth: float, task: str
         ) -> object:
+            assert task == "tdm"
             team_a, team_b = canonical_tournament_rosters()
             return make_slot_diagnostic_schedule(
                 maps=maps,
@@ -526,6 +548,7 @@ def test_real_cpu_tail_resume_uses_all_saved_games_and_keeps_frozen_weights(
         "chunk_size": 1,
         "focal_team": 0,
         "red_zone_depth": 6.0,
+        "task": "tdm",
     }
     events: list[dict[str, Any]] = []
     before = artifact_identity(actors[0])
@@ -573,6 +596,99 @@ def test_real_cpu_tail_resume_uses_all_saved_games_and_keeps_frozen_weights(
 
         warmed = fresh("warm-6", 6.0)
         assert fresh("new-5", 5.0) == fresh("new-0", 0.0) == warmed > 0
+
+
+@pytest.mark.parametrize("kind", ("frozen", "opponents"))
+def test_a_portable_model_file_validates_like_its_actor_folder(
+    kind: str,
+    actors: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from marl_battlegrounds.portable_models import export_model
+
+    evaluator = import_module("marl_battlegrounds.evaluation.evaluate")
+    for name in ("evaluate", "_verify_evaluation"):
+        short = partial(getattr(evaluator, name), max_steps=2)
+        monkeypatch.setattr(evaluator, name, short)
+    panel = (
+        create_panel(*actors, output_dir=tmp_path / "panel", test_only=True)
+        if kind == "frozen"
+        else create_panel(opponents=("tdm-alpha",), output_dir=tmp_path / "panel")
+    )
+    file = export_model(actors[0], tmp_path / "actor.zip")
+    folder_result, file_result = (
+        validate_checkpoint(
+            source, panel, output_dir=tmp_path / name, seed_pairs=1, num_envs=2
+        )
+        for name, source in (("folder", actors[0]), ("file", file))
+    )
+    # Only the pass folders and the name of the team's loader may differ.
+    assert folder_result.pop("pass_paths") != file_result.pop("pass_paths")
+    folder_basis = folder_result["sampling_evidence"].pop("basis")
+    file_basis = file_result["sampling_evidence"].pop("basis")
+    assert "Portable model file" in file_basis
+    assert "Portable model file" not in folder_basis
+    assert file_result == folder_result
+    assert file_result["complete"] and file_result["games"] == (
+        20 if kind == "frozen" else 10
+    )
+    wrong = tmp_path / "wrong.zip"
+    wrong.write_bytes(b"not a model")
+    with pytest.raises(ValueError):
+        validate_checkpoint(
+            wrong, panel, output_dir=tmp_path / "wrong", seed_pairs=1, num_envs=2
+        )
+
+
+@pytest.mark.parametrize("by", ("path", "relative path", "relative text"))
+def test_a_policy_s_model_file_validates_like_the_system_it_loads(
+    by: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marl_battlegrounds.portable_models import export_model, load_portable_model
+
+    evaluator = import_module("marl_battlegrounds.evaluation.evaluate")
+    for name in ("evaluate", "_verify_evaluation"):
+        short = partial(getattr(evaluator, name), max_steps=2)
+        monkeypatch.setattr(evaluator, name, short)
+    panel = create_panel(opponents=("tdm-alpha",), output_dir=tmp_path / "panel")
+    file = Path(export_model(policy("tdm-beta"), tmp_path / "beta.zip"))
+    monkeypatch.chdir(tmp_path)
+    relative = Path(file.name)
+    source = {"path": file, "relative path": relative, "relative text": file.name}[by]
+
+    def validate(checkpoint: System | Path | str, folder: str) -> dict[str, Any]:
+        return validate_checkpoint(
+            checkpoint, panel, output_dir=tmp_path / folder, seed_pairs=1, num_envs=2
+        )
+
+    from_file = validate(source, "file")
+    assert validate(source, "file") == from_file  # the saved task is found again
+    from_system = validate(load_portable_model(file), "system")
+    assert from_file.pop("pass_paths") != from_system.pop("pass_paths")
+    assert from_file == from_system
+    assert from_file["complete"] and from_file["games"] == 10
+    assert not {"checkpoint_id", "env_steps"} & from_file.keys()  # no learner's claims
+
+
+def test_only_an_opponents_panel_takes_a_policy_s_model_file(
+    actors: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from marl_battlegrounds.portable_models import export_model
+
+    file = export_model(policy("random"), tmp_path / "random.zip")
+    frozen = create_panel(*actors, output_dir=tmp_path / "panel", test_only=True)
+    out = tmp_path / "out"
+    refused = (
+        lambda: validate_checkpoint(file, frozen, output_dir=out),
+        lambda: run_slot_diagnostic(file, actors[0], output_dir=out),
+        lambda: run_slot_diagnostic(actors[0], file, output_dir=out),
+        lambda: create_panel(actors[0], file, output_dir=out, test_only=True),
+    )
+    for call in refused:
+        with pytest.raises(ValueError, match="holds a Policy, not a saved learner's"):
+            call()
+        assert not out.exists()
 
 
 def test_loaded_actor_contains_only_the_original_actor_tree(
@@ -780,6 +896,100 @@ def test_task_descriptions_record_the_depth_and_keep_legacy_bytes(
     with pytest.raises(ValueError, match="must not exceed map_width"):
         validate_random(actors[0], output_dir=wide, seed_pairs=1, red_zone_depth=25.0)
     assert not wide.exists()
+
+
+def test_task_descriptions_record_another_mode_and_keep_team_deathmatch_bytes(
+    actors: tuple[Path, Path], tmp_path: Path
+) -> None:
+    identity = artifact_identity(actors[0])
+    actor = {
+        "checkpoint_id": identity["metadata"]["checkpoint_id"],
+        "actor_digest": identity["actor_digest"],
+        "env_steps": identity["env_steps"],
+    }
+    panel = create_panel(opponents=[str(actors[0])], output_dir=tmp_path / "panel")
+    routes: list[tuple[Any, dict[str, Any]]] = [
+        (
+            validation_task_description,
+            dict(
+                **actor,
+                panel_digest="random-diagnostic-v1",
+                purpose="random",
+                seed_pairs=10,
+                members=(("Random", "builtin-random"),),
+                red_zone_depth=0.0,
+            ),
+        ),
+        (
+            panel_task_description,
+            dict(
+                **actor,
+                panel=panel,
+                purpose="routine",
+                seed_pairs=4,
+                red_zone_depth=0.0,
+            ),
+        ),
+    ]
+    for describe, options in routes:
+        team_deathmatch = describe(**options)
+        assert describe(**options, task="tdm") == team_deathmatch
+        assert "task" not in team_deathmatch
+        capture_the_flag = describe(**options, task="ctf")
+        assert capture_the_flag["task"] == "ctf"
+        assert capture_the_flag["task_id"] != team_deathmatch["task_id"]
+        assert {
+            key: value
+            for key, value in capture_the_flag.items()
+            if key not in ("task", "task_id")
+        } == {key: value for key, value in team_deathmatch.items() if key != "task_id"}
+        with pytest.raises(ValueError, match=r"red_zone_depth must be 0\.0"):
+            describe(**{**options, "red_zone_depth": 5.0}, task="ctf")
+        with pytest.raises(ValueError, match="King of the Hills is not released"):
+            describe(**options, task="koth")
+    declarations = {
+        task: run_validation_declaration(
+            config_to_dict(TrainConfig(task=task, num_envs=4, total_env_steps=64)),
+            panel,
+        )
+        for task in ("tdm", "ctf")
+    }
+    assert "task" not in declarations["tdm"]
+    assert declarations["ctf"]["task"] == "ctf"
+    declared = declared_panel_task(
+        declarations["ctf"], panel, **actor, purpose="routine"
+    )
+    assert declared["task"] == "ctf"
+    folder = tmp_path / "ctf-at-depth-5"
+    with pytest.raises(ValueError, match=r"red_zone_depth must be 0\.0"):
+        validate_random(actors[0], output_dir=folder, seed_pairs=1, task="ctf")
+    assert not folder.exists()
+
+
+def test_random_qualification_is_checked_in_the_result_mode(
+    actors: tuple[Path, Path],
+) -> None:
+    identity = artifact_identity(actors[0])
+    member = {
+        "checkpoint_id": identity["metadata"]["checkpoint_id"],
+        "actor_digest": identity["actor_digest"],
+        "env_steps": identity["env_steps"],
+    }
+    for task in ("tdm", "ctf"):
+        description = validation_task_description(
+            **member,
+            panel_digest="random-diagnostic-v1",
+            purpose="random",
+            seed_pairs=10,
+            members=(("Random", "builtin-random"),),
+            red_zone_depth=0.0,
+            task=task,
+        )
+        result = {**_diagnostic(identity), **description}
+        assert _qualify_random(member, result)["task_id"] == description["task_id"]
+    del result["task"]
+    with pytest.raises(ValueError, match="exact complete Random task"):
+        _qualify_random(member, result)
 
 
 def test_ranked_actors_load_at_new_depth_without_relabelling_ranking(

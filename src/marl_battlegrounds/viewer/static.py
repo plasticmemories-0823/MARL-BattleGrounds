@@ -2,6 +2,8 @@
 
 The debugger and replay launchers call these helpers for static mode. They open
 one figure and wait for the display window; they do not start an HTTP server.
+Without a display they refuse with a message naming the browser Replay Viewer,
+instead of returning without showing anything.
 Replay rendering reads saved evidence and never advances the simulator.
 Matplotlib is imported only when a static display is requested.
 """
@@ -17,6 +19,16 @@ if TYPE_CHECKING:
     from marl_battlegrounds.evaluation._replays.replay_v2 import ReplayArtifactV2
     from marl_battlegrounds.evaluation._replays.replay_v3 import ReplayArtifactV3
     from marl_battlegrounds.evaluation._replays.replay_v4 import ReplayArtifactV4
+    from marl_battlegrounds.evaluation._replays.replay_v5 import ReplayArtifactV5
+
+# Every replay version this view opens (evaluated only by type checkers).
+type _StaticReplay = (
+    ReplayArtifactV1
+    | ReplayArtifactV2
+    | ReplayArtifactV3
+    | ReplayArtifactV4
+    | ReplayArtifactV5
+)
 
 
 class _PyplotLike(Protocol):
@@ -32,9 +44,16 @@ class _PyplotLike(Protocol):
 
 
 def _load_pyplot() -> _PyplotLike:
-    """Import Matplotlib on demand and explain the optional install when unavailable."""
+    """Import Matplotlib on demand and check that it can open a window.
+
+    Raises ImportError, naming the optional install, when Matplotlib is
+    missing. Raises OSError when the session has no display: Matplotlib then
+    falls back to a backend that only writes files (such as "agg"), and
+    ``show`` would return at once and show nothing. The message points to the
+    browser Replay Viewer instead.
+    """
     try:
-        return cast(_PyplotLike, import_module("matplotlib.pyplot"))
+        pyplot = import_module("matplotlib.pyplot")
     except ImportError as exc:
         msg = (
             "Matplotlib is required for static Visual Debugger and Analyzer "
@@ -42,6 +61,21 @@ def _load_pyplot() -> _PyplotLike:
             "Run pip install 'marl-battlegrounds[viz]'."
         )
         raise ImportError(msg) from exc
+    backends = import_module("matplotlib.backends")
+    backend = str(import_module("matplotlib").get_backend()).lower()
+    file_only = backends.backend_registry.list_builtin(
+        backends.BackendFilter.NON_INTERACTIVE
+    )
+    if backend in file_only:
+        msg = (
+            f"--static opens a desktop window, and this session has no display "
+            f"(Matplotlib is using its {backend!r} backend). Open the browser "
+            "Replay Viewer instead: python -m marl_battlegrounds replay FILE. On "
+            "a remote machine, add --no-open --port 8765, forward the port with "
+            "ssh -L 8765:127.0.0.1:8765 and open the printed 127.0.0.1 link."
+        )
+        raise OSError(msg)
+    return cast(_PyplotLike, pyplot)
 
 
 def run_static_replay_renderer(
@@ -72,6 +106,9 @@ def run_static_replay_renderer(
         If the replay cannot be loaded or the frame index is invalid.
     ImportError
         If Matplotlib is unavailable.
+    OSError
+        If the session has no display, so no window can open; the message
+        points to the browser Replay Viewer.
 
     Notes
     -----
@@ -97,7 +134,7 @@ def run_static_replay_renderer(
 
 def run_static_replay_artifact_renderer(
     *,
-    replay: "ReplayArtifactV1 | ReplayArtifactV2 | ReplayArtifactV3 | ReplayArtifactV4",
+    replay: _StaticReplay,
     frame_index: int,
     show_ranges: bool,
 ) -> int:
@@ -105,10 +142,12 @@ def run_static_replay_artifact_renderer(
 
     Parameters
     ----------
-    replay : ReplayArtifactV1, ReplayArtifactV2, ReplayArtifactV3 or ReplayArtifactV4
+    replay : ReplayArtifactV1, ReplayArtifactV2, ReplayArtifactV3, ReplayArtifactV4 or
+        ReplayArtifactV5
         Exact supported replay model, with matching frame and transition sequences.
         Replay V4 records the Red Zone depth; this Matplotlib view does not draw
-        the Red Zone strips.
+        the Red Zone strips. Replay V5 is any mode's replay, Capture the Flag's
+        included; the view draws its bases and flags.
     frame_index : int
         Zero-based frame index, including zero for the reset frame.
     show_ranges : bool
@@ -127,6 +166,9 @@ def run_static_replay_artifact_renderer(
         If the frame index is not a Python integer in range.
     ImportError
         If Matplotlib is unavailable.
+    OSError
+        If the session has no display, so no window can open; the message
+        points to the browser Replay Viewer.
 
     Notes
     -----
@@ -140,6 +182,7 @@ def run_static_replay_artifact_renderer(
     from marl_battlegrounds.evaluation._replays.replay_v2 import ReplayArtifactV2
     from marl_battlegrounds.evaluation._replays.replay_v3 import ReplayArtifactV3
     from marl_battlegrounds.evaluation._replays.replay_v4 import ReplayArtifactV4
+    from marl_battlegrounds.evaluation._replays.replay_v5 import ReplayArtifactV5
     from marl_battlegrounds.rendering.evaluation_adapter import (
         EvaluationScenePresentationStateV1,
         build_researcher_analyzer_projection_v2,
@@ -151,6 +194,7 @@ def run_static_replay_artifact_renderer(
         ReplayArtifactV2,
         ReplayArtifactV3,
         ReplayArtifactV4,
+        ReplayArtifactV5,
     ):
         raise TypeError("replay must be an exact supported replay artifact.")
     if type(frame_index) is not int:

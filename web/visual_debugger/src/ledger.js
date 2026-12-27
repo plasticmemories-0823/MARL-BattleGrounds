@@ -1,5 +1,5 @@
 /**
- * @file The Replay Viewer's right-hand rail (the Arena Stage panels, owner,
+ * @file The Replay Viewer's right-hand rail (the Arena Stage panels,
  * 3 Oct 2026): its six tabs and the parts of their content this module draws.
  * The content follows Scribe's Ledger's (full Metrics, Actions as This Tick
  * and Next Tick, the Visuals organization); the look is the BattleClient
@@ -39,6 +39,7 @@
 import {
   canonicalAgentIdentity,
   fullRecordChipWords,
+  scoreCountText,
   teamLabelFromId,
 } from "./agent-identity.js";
 import {
@@ -48,6 +49,7 @@ import {
   isAuthorizedPresentationFrame,
 } from "./authorized-presentation-adapter.js";
 import { explainTechnicalFact } from "./explanations.js";
+import { hasMatchSummarySheet } from "./match-summary.js";
 import {
   createMetricSubjectChips,
   metricValueText,
@@ -150,6 +152,7 @@ export const TECHNICAL_FRAME_GROUPS = Object.freeze([
       "map",
       "observation_mode",
       "episode_limit",
+      "flag_return",
       "seeds",
     ]),
   }),
@@ -396,7 +399,8 @@ const MATCH_SUMMARY_STEMS = Object.freeze(["score", "kills", "deaths", "return"]
  *
  * heading: on the completion frame a verdict, for example "Team B Wins · 17 –
  * 20 · Score Limit Reached · Tick 204" or "Draw · 19 – 16 · No Team Reached
- * 20 · A Lead at Tick 300 Wins Nothing"; before it "Match in Progress · Up to
+ * 20 Points · A Lead at Tick 300 Wins Nothing" (the unit from scoreCountText);
+ * before it "Match in Progress · Up to
  * Tick 118". teams: Team A first, then Team B; each lists Score, Total Kills,
  * Total Deaths and Return with the catalog's own labels, values and CSV names
  * from the Episode Results rows. The summary never shows the ending early:
@@ -415,7 +419,7 @@ const MATCH_SUMMARY_STEMS = Object.freeze(["score", "kills", "deaths", "return"]
 export function ledgerMatchSummary(presentation, metricSummary) {
   if (!isAuthorizedPresentationFrame(presentation)) return null;
   const match = /** @type {Record<string, any>} */ (presentation).match_summary;
-  if (match?.task_mode !== 1) return null;
+  if (!hasMatchSummarySheet(match?.task_mode)) return null;
   const tickFact = authorizedPresentationTechnicalFacts(presentation).find(
     (fact) => fact.id === "simulator_step",
   );
@@ -436,7 +440,7 @@ export function ledgerMatchSummary(presentation, metricSummary) {
       !both && scoreA !== scoreB && match.episode_limit
         ? ` · A Lead at Tick ${match.episode_limit} Wins Nothing`
         : "";
-    heading = `Draw · ${scoreA} – ${scoreB} · ${both ? "Both Teams Reached" : "No Team Reached"} ${threshold}${lead}`;
+    heading = `Draw · ${scoreA} – ${scoreB} · ${both ? "Both Teams Reached" : "No Team Reached"} ${scoreCountText(match.task_mode, threshold)}${lead}`;
   } else {
     heading =
       tick === null ? "Match in Progress" : `Match in Progress · Up to Tick ${tick}`;
@@ -844,7 +848,7 @@ export function mountLedgerHeader(doc) {
   summary.hidden = true;
   const header = doc.createElement("div");
   header.className = "ledger-header";
-  // The header is its own block before the card (owner, 4 Oct 2026): in the
+  // The header is its own block before the card (4 Oct 2026): in the
   // Replay Viewer's Metrics tab only the card under it scrolls.
   body.prepend(summary);
   card.before(header);

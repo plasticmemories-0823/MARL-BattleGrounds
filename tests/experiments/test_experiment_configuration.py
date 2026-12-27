@@ -1,23 +1,30 @@
 """Check packaged settings and previews against the existing public config API.
 
-The default recipe applies the settings of each method's tournament policy run
-(the six-method hyperparameter search) over the API defaults: its seed, learner
-settings, games, reward, the 250,675,200-transition budget with the lineage's
-30 check steps, and the search's past-copy, validation-map, seed-pair and
-actor-retention settings. The expected values below are those runs' saved
-settings, written out independently of the generator.
+The default recipe applies the tuned settings of each method's ten training runs over
+the API defaults: learner settings, games, reward, the 250,675,200-step budget with
+its 33 check steps, and the runs' past-copy, validation-map, seed-pair, save-interval
+and actor-retention settings. The expected values below are written out independently
+of the package's table. tuned_config gives the same settings in Python, both equal
+each method's launch file in scripts/paper_experiments/tdm_baselines/final/ apart
+from its seeds and opponents, and changes keep every other tuned value.
 Cover all original fields (plus actor retention, the Q methods' reward_scale,
-PQN normalization and validation_maps, whose default is left out of saved
-configs), six method groups, complete pool replacement, ordinary
-Hydra overrides and rejection paths. Subprocess probes forbid numerical imports,
-factory calls and workers. These are software checks, not learning experiments.
+PQN normalization, TarMAC's messages and message_rounds, PPO's
+critic_use_uncontrolled, greedy_eval, agent_model, bm_poam and hypermarl,
+and validation_maps, validation_num_envs, validation_chunk_size,
+task and validate_training_partners, whose defaults are left out of saved configs),
+eight method groups,
+complete pool replacement, ordinary Hydra overrides and rejection paths. Each method's
+software_check settings file also builds a valid TrainConfig on its own, as the
+every-method software check reads it without the method group. Subprocess probes
+forbid numerical imports, factory calls and workers. These are software checks,
+not learning experiments.
 """
 
 import json
 import os
 import subprocess
 import sys
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,11 +34,21 @@ from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
 from marl_battlegrounds.baselines.config import PPOConfig, PQNConfig, QMIXConfig
-from marl_battlegrounds.baselines.methods import TRAINING_METHODS, method_settings_field
+from marl_battlegrounds.baselines.methods import (
+    TRAINING_METHODS,
+    TrainingMethod,
+    method_settings_field,
+)
 from marl_battlegrounds.experiments.hydra import resolve_training_config, run_training
-from marl_battlegrounds.training.config import TrainConfig, config_to_dict
+from marl_battlegrounds.training.config import (
+    TrainConfig,
+    config_from_dict,
+    config_to_dict,
+)
+from marl_battlegrounds.training.tuned_recipes import tuned_config
 
 ROOT = Path(__file__).resolve().parents[2]
+LAUNCH_FILES = ROOT / "scripts/paper_experiments/tdm_baselines/final"
 FIELDS = [
     (record.__name__, item.name)
     for record in (TrainConfig, PPOConfig, QMIXConfig, PQNConfig)
@@ -50,18 +67,23 @@ PPO_SELECTED = {
     "actor_lr": 0.0001,
     "critic_lr": 0.00025,
     "rollout_length": 32,
+    "epochs": 10,
+    "clip_epsilon": 0.1,
     "gamma": 0.999,
     "input_scale": 0.01,
 }
-# Method -> (seed, games, learner settings that differ from the API defaults).
+CENTRAL = {**PPO_SELECTED, "agent_specific_state": True}
+# Method -> (games, updates between saves, learner settings unlike the API defaults).
 SELECTED: dict[str, tuple[int, int, dict[str, Any]]] = {
-    "mappo": (20261002, 512, PPO_SELECTED),
-    "ippo": (20261001, 512, PPO_SELECTED),
-    "ff_mappo": (12259871, 512, {**PPO_SELECTED, "actor_lr": 0.0003}),
-    "ff_ippo": (20261001, 512, PPO_SELECTED),
+    "mappo": (512, 25, CENTRAL),
+    "ippo": (512, 25, PPO_SELECTED),
+    "ff_mappo": (512, 25, {**CENTRAL, "actor_lr": 0.0003}),
+    "ff_ippo": (512, 25, PPO_SELECTED),
+    "happo": (512, 25, {**CENTRAL, "parameter_sharing": "class"}),
+    "tarmac": (512, 25, {**CENTRAL, "message_rounds": 2}),
     "qmix": (
-        12259871,
         768,
+        1600,
         {
             "rollout_length": 32,
             "buffer_size": 172,
@@ -74,13 +96,23 @@ SELECTED: dict[str, tuple[int, int, dict[str, Any]]] = {
         },
     ),
     "pqn_vdn": (
-        12259871,
         768,
-        # 5% of the 40M run's 407 blocks, as a share of a 250M run's 2,549.
+        1600,
+        # 5% of a 40M run's 407 blocks, as a share of a 250M run's 2,549.
         {
             "num_minibatches": 12,
             "eps_decay_fraction": 0.00798352295017654,
             "reward_scale": 10.0,
+        },
+    ),
+    "pqn_iql": (
+        768,
+        256,
+        {
+            "num_minibatches": 12,
+            "eps_decay_fraction": 0.00798352295017654,
+            "reward_scale": 10.0,
+            "normalization": "all_layer_norm",
         },
     ),
 }
@@ -89,49 +121,27 @@ TEAM = "marl_battlegrounds.training.reward_recipes:combat_support_team_reward"
 REWARD = {
     "mappo": PER_AGENT,
     "ippo": PER_AGENT,
-    "ff_mappo": TEAM,
+    "ff_mappo": PER_AGENT,
     "ff_ippo": PER_AGENT,
+    "happo": PER_AGENT,
+    "tarmac": PER_AGENT,
     "qmix": TEAM,
     "pqn_vdn": TEAM,
+    "pqn_iql": PER_AGENT,
 }
-# Every tournament run: 40,108,032 transitions with a check every 10%, then a
-# continuation to 250,675,200 with a check every 5% of the added budget.
+# Checks every 1.6% up to 16% of the budget and every 4.2% after it, plus three more
+# at 24, 32 and 40%.
 PROTOCOL: dict[str, Any] = {
+    "seed": 20261201,
     "total_env_steps": 250675200,
     "keep_past": 12,
     "past_capture_interval": 1376256,
-    "validation_maps": [42, 43, 44, 46],
+    "validation_maps": [42, 43, 44, 45, 46],
     "validation_fractions": [
-        0.016,
-        0.032,
-        0.048,
-        0.064,
-        0.08,
-        0.096,
-        0.112,
-        0.128,
-        0.144,
-        0.16,
-        0.202,
-        0.244,
-        0.286,
-        0.328,
-        0.37,
-        0.412,
-        0.454,
-        0.496,
-        0.538,
-        0.58,
-        0.622,
-        0.664,
-        0.706,
-        0.748,
-        0.79,
-        0.832,
-        0.874,
-        0.916,
-        0.958,
-        1.0,
+        *(0.016, 0.032, 0.048, 0.064, 0.08, 0.096, 0.112, 0.128, 0.144, 0.16),
+        *(0.202, 0.24, 0.244, 0.286, 0.32, 0.328, 0.37, 0.4, 0.412, 0.454),
+        *(0.496, 0.538, 0.58, 0.622, 0.664, 0.706, 0.748, 0.79, 0.832, 0.874),
+        *(0.916, 0.958, 1.0),
     ],
     "routine_seed_pairs": 4,
     "confirmation_seed_pairs": 8,
@@ -140,25 +150,64 @@ PROTOCOL: dict[str, Any] = {
 
 
 @pytest.mark.parametrize("method", TRAINING_METHODS)
-def test_default_recipe_is_the_selected_search_recipe(
-    method: str, tmp_path: Path
+def test_default_recipe_is_the_ten_runs_recipe(
+    method: TrainingMethod, tmp_path: Path
 ) -> None:
     actual = config_to_dict(
         resolve_training_config(composed(f"method={method}"), base_dir=tmp_path)
     )
+    # The defaults fixture predates HAPPO, TarMAC and PQN-IQL.
     defaults: dict[str, Any] = json.loads(
         (ROOT / "tests/fixtures/training_config_defaults.json").read_text()
-    )[method]
+    )[
+        "mappo"
+        if method in ("happo", "tarmac")
+        else ("pqn_vdn" if method == "pqn_iql" else method)
+    ]
+    defaults = {**defaults, "method": method}
     block = method_settings_field(method)
-    seed, games, settings = SELECTED[method]
+    games, save_every, settings = SELECTED[method]
     assert actual == {
         **defaults,
         **PROTOCOL,
-        "seed": seed,
         "num_envs": games,
+        "checkpoint_interval_updates": save_every,
         "reward": REWARD[method],
         block: {**defaults[block], **settings},
     }
+    assert config_to_dict(tuned_config(method)) == actual
+    study = cast(Any, OmegaConf.load(LAUNCH_FILES / f"{method}.yaml"))
+    (launch,) = cast(Any, OmegaConf.to_container(study))["cases"]
+    assert launch["seeds"] == list(range(20261201, 20261211))
+    launched = config_to_dict(config_from_dict({**launch["config"], "seed": 20261201}))
+    assert set(launched.pop("opponents")) > {"self", "past", "tdm-alpha"}
+    assert launched == {k: v for k, v in actual.items() if k != "opponents"}
+
+
+def test_changes_keep_every_other_tuned_value() -> None:
+    tuned = tuned_config("happo")
+    assert tuned_config("happo", seed=1, num_envs=64) == replace(
+        tuned, seed=1, num_envs=64
+    )
+    some = {"actor_lr": 0.0003}
+    assert tuned_config("happo", ppo=some).ppo == replace(tuned.ppo, actor_lr=0.0003)
+    assert some == {"actor_lr": 0.0003} and tuned_config("happo") == tuned
+    assert tuned_config("mappo", ppo=PPOConfig()).ppo == PPOConfig()
+    assert tuned_config("qmix", qmix={}) == tuned_config("qmix")
+    pqn = tuned_config("pqn_iql", pqn={"epochs": 2}).pqn
+    assert pqn is not None and (pqn.epochs, pqn.num_minibatches) == (2, 12)
+    assert TrainConfig(method="happo") != tuned
+    wrong: list[tuple[dict[str, Any], type[Exception]]] = [
+        ({"sead": 1}, TypeError),
+        ({"ppo": {"actor_rate": 1}}, TypeError),
+        ({"ppo": {"actor_lr": -1.0}}, ValueError),
+        ({"qmix": {}}, ValueError),
+    ]
+    for changes, error in wrong:
+        with pytest.raises(error):
+            tuned_config("happo", **changes)
+    with pytest.raises(ValueError, match="must be mappo"):
+        tuned_config(cast(Any, "sappo"))
 
 
 @pytest.mark.parametrize(("record", "field"), FIELDS)
@@ -169,6 +218,9 @@ def test_every_api_field_is_available(record: str, field: str, tmp_path: Path) -
         "PQNConfig": ("pqn_vdn", "pqn"),
     }
     method, block = blocks.get(record, ("mappo", None))
+    if field in ("messages", "message_rounds"):
+        # Only TarMAC's method group lists its message choices.
+        method = "tarmac"
     cfg = composed(f"method={method}")
     resolved = resolve_training_config(cfg, base_dir=tmp_path)
     effective = config_to_dict(resolved)
@@ -181,9 +233,9 @@ def test_every_api_field_is_available(record: str, field: str, tmp_path: Path) -
         selected = composed(f"method={'qmix' if field == 'qmix' else 'pqn_vdn'}")
         assert field in selected
     elif field == "validation_maps":
-        # The default recipe uses the search's maps; the API default (all five
-        # maps) is left out of saved configs.
-        assert config_to_dict(resolved)[field] == [42, 43, 44, 46]
+        # The default recipe names all five maps; the API default, which means
+        # the same maps, is left out of saved configs.
+        assert config_to_dict(resolved)[field] == [42, 43, 44, 45, 46]
         api = resolve_training_config(
             composed(f"method={method}", "recipe=software_check"), base_dir=tmp_path
         )
@@ -193,6 +245,20 @@ def test_every_api_field_is_available(record: str, field: str, tmp_path: Path) -
             composed("validation_maps=[46,42,43,44]"), base_dir=tmp_path
         )
         assert config_to_dict(chosen)["validation_maps"] == [42, 43, 44, 46]
+    elif field in ("validation_num_envs", "validation_chunk_size"):
+        # Every recipe leaves validation batch sizes at None, omitted when saved.
+        assert cfg[field] is None and getattr(resolved, field) is None
+        assert field not in effective
+        chosen = resolve_training_config(composed(f"{field}=64"), base_dir=tmp_path)
+        assert config_to_dict(chosen)[field] == 64
+    elif field == "task":
+        # Every recipe trains Team Deathmatch, which saved configs leave out.
+        assert cfg[field] == resolved.task == "tdm"
+        assert field not in effective
+    elif field == "validate_training_partners":
+        # Every recipe checks its training partners, which saved configs leave out.
+        assert cfg[field] is True and resolved.validate_training_partners is True
+        assert field not in effective
     else:
         assert field in cfg
         assert field in effective
@@ -200,8 +266,12 @@ def test_every_api_field_is_available(record: str, field: str, tmp_path: Path) -
 
 def test_original_census_and_generated_presets_do_not_drift() -> None:
     # Original 88 fields, opt-in actor retention, QMIX and PQN reward_scale,
-    # PQN normalization and the validation map choice.
-    assert len(FIELDS) == 93
+    # PQN normalization, the validation map choice, the task, TarMAC's
+    # messages and message_rounds, the MAPPO critic's agent_specific_state,
+    # the training-partner check, PPO's critic_use_uncontrolled and greedy_eval,
+    # and PPO's optional agent_model, bm_poam and hypermarl settings,
+    # plus validation_num_envs and validation_chunk_size.
+    assert len(FIELDS) == 105
     result = subprocess.run(
         [
             sys.executable,
@@ -230,6 +300,19 @@ def test_method_switch_keeps_only_selected_settings(
 
 
 @pytest.mark.parametrize("method", TRAINING_METHODS)
+def test_software_check_settings_are_valid_without_the_method_group(
+    method: str,
+) -> None:
+    path = ROOT / "src/marl_battlegrounds/experiments/configs/recipe_settings"
+    settings = cast(
+        dict[str, Any],
+        OmegaConf.to_container(OmegaConf.load(path / f"software_check_{method}.yaml")),
+    )
+    del settings["seed"]
+    assert config_from_dict({**settings, "method": method}).method == method
+
+
+@pytest.mark.parametrize("method", TRAINING_METHODS)
 def test_explicit_wrong_method_block_is_rejected(method: str, tmp_path: Path) -> None:
     wrong = "qmix" if method_settings_field(method) == "ppo" else "ppo"
     with pytest.raises(ValueError, match=f"takes no {wrong}"):
@@ -244,9 +327,10 @@ def test_pool_and_curriculum_groups_are_complete_declarations(tmp_path: Path) ->
     assert result.opponents == {
         "self": 0.6,
         "past": 0.2,
-        "tdm-alpha": 1 / 15,
-        "tdm-beta": 1 / 15,
-        "tdm-gamma": 1 / 15,
+        "tdm-alpha-v2": 0.05,
+        "tdm-beta-v2": 0.05,
+        "tdm-gamma-v2": 0.05,
+        "tdm-delta": 0.05,
     }
     assert result.curriculum is True
     reset = composed(

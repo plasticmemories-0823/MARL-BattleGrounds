@@ -2,10 +2,14 @@
 
 These tests use temporary local files and a loopback HTTP server. They check
 bounded integrity reads, missing/corrupt data, custom caches, metadata closure,
-truthful controller evidence and failure before actions. No released Big 12,
-external downloads, games or public catalog mutation are needed. Reference
-loading keeps saved sampling facts; client scope checks live in the cached
-tournament execution tests.
+truthful controller evidence and failure before actions. The environment
+source manifest takes Core with or without core/objectives.py and the two solver
+files, and refuses an incomplete one, an unknown Core file or one solver file
+without the other. No released Big 12, external downloads, games or public
+catalog mutation are needed. Reference loading keeps saved sampling facts;
+client scope checks live in the cached tournament execution tests. A download
+works when the folder above its cache may be entered but not listed, whether or
+not the cache exists yet. Any other error while synchronizing still fails it.
 """
 
 from __future__ import annotations
@@ -431,6 +435,71 @@ def test_download_reads_bounded_chunks_and_file_sync_failure_does_not_publish(
     assert not list(verifier.cache_dir.rglob(".download-*"))
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may list every folder")
+@pytest.mark.parametrize(
+    ("mode", "exists"),
+    [(0o755, False), (0o755, True), (0o311, False), (0o311, True), (0o111, True)],
+)
+def test_download_works_below_a_folder_it_may_not_list(
+    tmp_path: Path, mode: int, exists: bool
+) -> None:
+    server_root = tmp_path / "http"
+    server_root.mkdir()
+    descriptor = _asset(server_root, "weights", b"weights")
+    descriptor["path"] = None
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    cache = shared / "cache"
+    if exists:
+        cache.mkdir()
+    with _server(server_root) as address:
+        descriptor["url"] = address + "/weights"
+        verifier = assets.AssetVerifier(_config(weights=descriptor), cache_dir=cache)
+        shared.chmod(mode)
+        try:
+            assert assets._download_asset(verifier, "weights") == len(b"weights")
+            assert verifier.require(("weights",))["weights"].read_bytes() == b"weights"
+        finally:
+            shared.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("place", "error"),
+    [("cache", PermissionError("refused")), ("parent", OSError("disk error"))],
+)
+@pytest.mark.parametrize("exists", [False, True])
+def test_other_cache_sync_errors_still_fail_the_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    error: OSError,
+    exists: bool,
+) -> None:
+    server_root = tmp_path / "http"
+    server_root.mkdir()
+    descriptor = _asset(server_root, "weights", b"weights")
+    descriptor["path"] = None
+    cache = tmp_path / "shared" / "cache"
+    cache.parent.mkdir()
+    if exists:
+        (cache / "sha256").mkdir(parents=True)
+    refused = (cache if place == "cache" else cache.parent).resolve()
+    original = assets._sync_directory
+
+    def sync(path: Path) -> None:
+        if path == refused:
+            raise error
+        original(path)
+
+    monkeypatch.setattr(assets, "_sync_directory", sync)
+    with _server(server_root) as address:
+        descriptor["url"] = address + "/weights"
+        verifier = assets.AssetVerifier(_config(weights=descriptor), cache_dir=cache)
+        with pytest.raises(type(error), match=str(error)):
+            assets._download_asset(verifier, "weights")
+    assert exists or not list(cache.rglob("sha256/*"))
+
+
 def test_download_rejects_local_urls_and_redirects(tmp_path: Path) -> None:
     from urllib.request import Request
 
@@ -657,6 +726,48 @@ def test_environment_execution_checks_source_and_dependency_identity(
     config["compatibility"]["environment_id"] = "0" * 64
     with pytest.raises(ValueError, match="differs from environment_id"):
         assets.verify_tournament_environment(config, verifier, execution=False)
+
+
+def test_source_manifest_takes_core_with_or_without_its_optional_files(
+    tmp_path: Path,
+) -> None:
+    from marl_battlegrounds.evaluation.tournament_config import canonical_json
+
+    def verify(files: list[dict[str, str]]) -> None:
+        config = _environment_config(tmp_path)
+        sources = {"format": "marlbg-environment-sources", "version": 1, "files": files}
+        config["assets"]["source"] = _asset(
+            tmp_path, "source", canonical_json(sources), "qualification"
+        )
+        config["compatibility"]["environment_id"] = sha256(
+            canonical_json(sources)
+        ).hexdigest()
+        assets.verify_tournament_environment(
+            config, assets.AssetVerifier(config), execution=False
+        )
+
+    def entry(path: str) -> dict[str, str]:
+        return {"path": path, "sha256": "0" * 64}
+
+    def adding(*paths: str) -> list[dict[str, str]]:
+        return sorted([*eight, *map(entry, paths)], key=lambda item: item["path"])
+
+    optional = ["core/_lane_solver.py", "core/_solver_kernel.py", "core/objectives.py"]
+    installed = assets.environment_source_manifest()["files"]
+    eight = [item for item in installed if item["path"] not in optional]
+    assert [item["path"] for item in installed] == [
+        item["path"] for item in adding(*optional)
+    ]
+    verify(eight)
+    verify(adding("core/objectives.py"))
+    verify(adding(*optional))
+    for refused in (
+        [item for item in eight if item["path"] != "core/env.py"],
+        adding("core/extra.py"),
+        adding("core/_lane_solver.py", "core/objectives.py"),
+    ):
+        with pytest.raises(ValueError, match="complete, unique and ordered"):
+            verify(refused)
 
 
 def test_reuse_can_analyze_recorded_versions_without_importing_the_runtime(

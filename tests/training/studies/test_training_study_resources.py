@@ -2,11 +2,18 @@
 
 Host validation rejects invalid capacity and environment settings. Real short
 subprocesses check concurrent admission, failure, bounded stop and explicit
-recovery without models or GPU allocation. Their timings measure orchestration,
+recovery without models or GPU allocation. Under the "stop" failure policy the
+other worker sleeps until it is stopped, so the stop finds it running however
+loaded the machine is. Their timings measure orchestration,
 not learner throughput. Fresh-process probes check settings before JAX import.
 GPU settings keep CUDA first and required, permit CPU checkpoint checks and
 turn off JAX's memory preallocation unless the caller set that flag. A declared
-compilation cache also keeps programs that compile in under a second. With two
+compilation cache also keeps programs that compile in under a second and keeps
+its folder path out of entry keys. The shared per-user compile cache default
+(XDG_CACHE_HOME, else the home folder's .cache, one subfolder per processor
+type, JAX's own one-second threshold) yields to any cache setting the caller
+already chose, keeps the caller's other cache settings, and study workers turn
+it on with or without declared resources. With two
 declared GPUs (probes only pretend to be GPU workers; no GPU is touched), a GPU
 whose case fails before any checkpoint is paused and recorded while the other
 GPU finishes every remaining case; when every GPU is paused the study stops
@@ -15,6 +22,15 @@ A declared GPU that is missing when a study starts or resumes is paused with
 reason "missing at start" while the other GPU (or a CPU slot) finishes every
 case; only a study whose every declared device is a missing GPU is refused,
 before any process starts. The device query reports missing UUIDs in order.
+A GPU running two or more workers makes the MPS check ask the control utility
+for its server list in the workers' environment (their CUDA_MPS_PIPE_DIRECTORY)
+and warn once, at the caller's line, naming that folder and the utility's first
+200 characters, unless it exits 0: a fake utility on PATH stands in for
+NVIDIA's, which prints "Cannot find MPS control daemon process" and exits 1
+when no daemon runs. A utility that is missing, cannot be executed, prints
+bytes that are not UTF-8 or never answers (10 seconds) warns too; one worker per
+GPU, a CPU entry or a GPU missing at start asks nothing. Both study start routes
+(foreground resume, detached start) pass the check their missing GPUs.
 """
 
 from __future__ import annotations
@@ -27,6 +43,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -36,8 +53,8 @@ from tests.training.studies.test_training_study import host_only as host_only
 
 from marl_battlegrounds.training import _launch, study
 
-_GPU = "GPU-6b11a0c4-14e8-6782-8932-1df56d599796"
-_OTHER_GPU = "GPU-8dcabaa4-3802-4240-98e3-6ddebbc6239d"
+_GPU = "GPU-00000000-1111-2222-3333-444444444444"
+_OTHER_GPU = "GPU-55555555-6666-7777-8888-999999999999"
 
 
 @pytest.mark.parametrize(
@@ -70,6 +87,7 @@ def test_resource_environment_preserves_researcher_imports(
     monkeypatch.setenv("PYTHONPATH", "/research/methods")
     monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     monkeypatch.setenv("JAX_ENABLE_X64", "true")
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
     monkeypatch.delenv("XLA_PYTHON_CLIENT_ALLOCATOR", raising=False)
     declared = {
         "devices": [{"device": _GPU, "max_workers": 2, "memory_fraction": 0.4}],
@@ -87,9 +105,11 @@ def test_resource_environment_preserves_researcher_imports(
     assert env["CUDA_VISIBLE_DEVICES"] == _GPU
     assert env["JAX_PLATFORMS"].split(",") == ["cuda", "cpu"]
     assert os.environ["JAX_PLATFORMS"] == inherited_platforms
-    assert env["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.4"
+    assert env["XLA_CLIENT_MEM_FRACTION"] == "0.4"
+    assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in env
     assert env["JAX_COMPILATION_CACHE_DIR"] == str(tmp_path / "cache")
     assert env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] == "0"
+    assert env["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"] == "none"
     assert not (tmp_path / "cache").exists()
     assert _launch.resource_environment(None) == dict(os.environ)
     cpu = _launch.resource_environment({"device": "cpu", "max_workers": 1})
@@ -97,6 +117,56 @@ def test_resource_environment_preserves_researcher_imports(
     monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
     with pytest.raises(ValueError, match="ignores memory_fraction"):
         _launch.resource_environment(normalized["devices"][0])
+
+
+@pytest.mark.parametrize(
+    ("given", "expected_folder"),
+    [
+        ({"XDG_CACHE_HOME": "/xdg"}, "/xdg"),
+        ({"XDG_CACHE_HOME": "relative", "HOME": "/home/r"}, "/home/r/.cache"),
+        ({"HOME": "/home/r"}, "/home/r/.cache"),
+        ({"HOME": "/home/r", "JAX_COMPILATION_CACHE_DIR": "/mine"}, None),
+        ({"HOME": "/home/r", "JAX_ENABLE_COMPILATION_CACHE": "false"}, None),
+    ],
+)
+def test_default_compile_cache_yields_to_the_callers_choice(
+    monkeypatch: pytest.MonkeyPatch, given: dict[str, str], expected_folder: str | None
+) -> None:
+    monkeypatch.setenv("HOME", given.get("HOME", "/home/r"))
+    result = _launch.default_compilation_cache(given)
+    if expected_folder is None:
+        assert result == {}
+        return
+    processor = _launch._processor_identity()
+    assert len(processor) == 12 and processor == _launch._processor_identity()
+    assert result == {
+        "JAX_COMPILATION_CACHE_DIR": expected_folder
+        + "/marl-battlegrounds/jax-compilation-cache/"
+        + processor,
+        "JAX_ENABLE_COMPILATION_CACHE": "true",
+        "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+    }
+    kept = _launch.default_compilation_cache(
+        {**given, "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "all"}
+    )
+    assert "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES" not in kept
+
+
+def test_study_worker_turns_on_the_default_cache_unless_one_is_chosen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / study._DECLARATION).write_text("{}")
+    request = {"attempt": 1}
+    monkeypatch.setattr(os, "environ", {"XDG_CACHE_HOME": "/xdg"})
+    facts = study._worker_resources(tmp_path, request)["environment"]
+    assert facts["JAX_COMPILATION_CACHE_DIR"] == (
+        "/xdg/marl-battlegrounds/jax-compilation-cache/" + _launch._processor_identity()
+    )
+    assert facts["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] is None
+    assert facts["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"] == "none"
+    monkeypatch.setattr(os, "environ", {"JAX_ENABLE_COMPILATION_CACHE": "false"})
+    facts = study._worker_resources(tmp_path, request)["environment"]
+    assert facts["JAX_COMPILATION_CACHE_DIR"] is None
 
 
 def _probe_program(path: Path) -> None:
@@ -242,6 +312,11 @@ def test_failed_worker_keeps_all_declared_cases(
 ) -> None:
     declared = _resource_study(tmp_path, monkeypatch, failure_policy)
     monkeypatch.setenv("RESOURCE_PROBE_FAIL", "1")
+    if failure_policy == "stop":
+        # The stop must find the other case still running on a loaded machine:
+        # one that finished first would leave a run without a checkpoint, which a
+        # resume rightly refuses to restart.
+        monkeypatch.setenv("RESOURCE_PROBE_DELAY", "30")
     root = tmp_path / "study"
     report = study.run_study(declared, output_dir=root)
     assert len(report["cases"]) == 4 and report["status"] == "incomplete"
@@ -256,6 +331,7 @@ def test_failed_worker_keeps_all_declared_cases(
         assert all(row["status"] == "complete" for row in report["cases"][1:])
     assert not study._launch.live_process_records(study._process_paths(root))
     monkeypatch.delenv("RESOURCE_PROBE_FAIL")
+    monkeypatch.delenv("RESOURCE_PROBE_DELAY", raising=False)
     repaired = study.run_study(resume_from=root)
     assert repaired["status"] == "complete"
     assert len(repaired["cases"][0]["attempts"]) == 2
@@ -317,6 +393,83 @@ def test_failed_gpu_is_paused_while_the_other_gpu_finishes_and_resume_clears_it(
     assert repaired["status"] == "complete" and repaired["paused_devices"] == {}
     assert len(repaired["cases"][0]["attempts"]) == 3
     assert not study._launch.live_process_records(study._process_paths(root))
+
+
+def _fake_mps_control(folder: Path, body: str) -> Path:
+    folder.mkdir()
+    tool = folder / "nvidia-cuda-mps-control"
+    tool.write_text("#!/bin/sh\n" + body + "\n")
+    tool.chmod(0o755)
+    return folder
+
+
+def test_a_shared_gpu_warns_when_no_mps_daemon_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = _launch.resource_settings(
+        {"devices": [{"device": _GPU, "max_workers": 2, "memory_fraction": 0.5}]},
+        base_dir=tmp_path,
+    )
+    alone = _launch.resource_settings(
+        {"devices": [{"device": _GPU}, {"device": "cpu", "max_workers": 2}]},
+        base_dir=tmp_path,
+    )
+    path, pipe, asked = os.environ["PATH"], str(tmp_path / "pipe"), tmp_path / "asked"
+    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", pipe)
+    answers = _fake_mps_control(
+        tmp_path / "answers", f'echo "$CUDA_MPS_PIPE_DIRECTORY $(cat)" > {asked}'
+    )
+    monkeypatch.setenv("PATH", f"{answers}{os.pathsep}{path}")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _launch.warn_without_mps(shared)
+        assert asked.read_text().split() == [pipe, "get_server_list"]
+        asked.unlink()
+        _launch.warn_without_mps(alone)
+        _launch.warn_without_mps(shared, [_GPU])
+        _launch.warn_without_mps(None)
+    assert not asked.exists()
+    no_daemon = _fake_mps_control(
+        tmp_path / "no-daemon", 'echo "Cannot find MPS control daemon process"; exit 1'
+    )
+    monkeypatch.setenv("PATH", f"{no_daemon}{os.pathsep}{path}")
+    with pytest.warns(UserWarning) as caught:
+        _launch.warn_without_mps(shared)
+    assert len(caught) == 1 and caught[0].filename == __file__
+    assert str(caught[0].message) == (
+        "No MPS daemon answered, so these runs will take turns on the card; start "
+        "one in this environment with `nvidia-cuda-mps-control -d`. (Pipe folder "
+        f"{pipe!r}: the control utility said: Cannot find MPS control daemon "
+        "process.)"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _launch.warn_without_mps(shared, [_GPU])
+    noisy = _fake_mps_control(
+        tmp_path / "noisy", "printf '\\377'; head -c 300 /dev/zero | tr '\\0' x; exit 1"
+    )
+    monkeypatch.setenv("PATH", f"{noisy}{os.pathsep}{path}")
+    with pytest.warns(UserWarning) as caught:
+        _launch.warn_without_mps(shared)
+    said = str(caught[0].message).split("said: ")[1].removesuffix(".)")
+    assert said == "\ufffd" + "x" * 199
+    unrunnable = tmp_path / "unrunnable"
+    unrunnable.mkdir()
+    (unrunnable / "nvidia-cuda-mps-control").write_text("#!/bin/sh\n")
+    monkeypatch.setenv("PATH", str(unrunnable))
+    with pytest.warns(UserWarning, match=r"could not run \(Permission denied\)"):
+        _launch.warn_without_mps(shared)
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing"))
+    with pytest.warns(UserWarning, match="is missing"):
+        _launch.warn_without_mps(shared)
+
+    def silent_daemon(command: list[str], **kwargs: object) -> None:
+        assert kwargs["timeout"] == 10
+        raise subprocess.TimeoutExpired(command, 10)
+
+    monkeypatch.setattr(_launch.subprocess, "run", silent_daemon)
+    with pytest.warns(UserWarning, match="within 10 seconds"):
+        _launch.warn_without_mps(shared)
 
 
 def test_declared_gpu_availability_is_checked_without_backend(
@@ -423,7 +576,14 @@ def test_real_detached_resource_study_and_live_duplicate_refusal(
 ) -> None:
     declared = _resource_study(tmp_path, monkeypatch, "continue")
     root = tmp_path / "detached"
+    checked: list[tuple[object, object]] = []
+
+    def record(resources: object, missing: object) -> None:
+        checked.append((resources, missing))
+
+    monkeypatch.setattr(_launch, "warn_without_mps", record)
     process = study.start_study(declared, output_dir=root)
+    assert checked == [(declared["resources"], [])]
     try:
         with pytest.raises(RuntimeError, match="active owned process"):
             study.start_study(resume_from=root)
@@ -537,6 +697,8 @@ def test_killed_worker_is_failure_not_a_user_stop(
 ) -> None:
     declared = _resource_study(tmp_path, monkeypatch, failure_policy)
     monkeypatch.setenv("RESOURCE_PROBE_KILL", "1")
+    if failure_policy == "stop":
+        monkeypatch.setenv("RESOURCE_PROBE_DELAY", "30")
     root = tmp_path / "killed"
     report = study.run_study(declared, output_dir=root)
     assert report["status"] == "incomplete"
@@ -650,7 +812,19 @@ def test_missing_gpu_at_resume_is_paused_while_the_other_gpu_finishes(
         return [_GPU]
 
     monkeypatch.setattr(study._launch, "missing_resource_devices", first_gpu_missing)
+    checked: list[tuple[object, object]] = []
+
+    def record(resources: object, missing: object) -> None:
+        checked.append((resources, missing))
+
+    monkeypatch.setattr(study._launch, "warn_without_mps", record)
     resumed = study.run_study(resume_from=root)
+    assert checked == [
+        (
+            {"devices": [{"device": d, "max_workers": 1} for d in (_GPU, _OTHER_GPU)]},
+            [_GPU],
+        )
+    ]
     assert resumed["status"] == "complete"
     paused = resumed["paused_devices"]
     assert list(paused) == [_GPU]

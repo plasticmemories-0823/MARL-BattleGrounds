@@ -1,7 +1,7 @@
 /**
  * @file The Camera look: Whole Map, Everyone in View (key V) and Battle Cam
  * (key B, Replay Viewer only), with the camera switch and its tips. (The
- * Camera Inset picture was removed, owner 4 Oct 2026.)
+ * Camera Inset picture was removed, 4 Oct 2026.)
  *
  * What it owns:
  * - The camera rules as pure functions of one tick (no memory of earlier
@@ -9,17 +9,17 @@
  *   killSlowMotion, and records(input), which turns them into drawing records.
  *   Every frame is a world rectangle in world units with y counting up.
  * - The words: the camera names, the keycaps and the exact texts of the
- *   plan (section 4.4) and the owner's row 12 give them.
+ *   tips.
  * - The camera switch (createCameraSwitch): a self-contained component the
  *   shell (Replay Viewer, slot #replay-camera-switch) and the BattleClient
  *   screen (slot #live-camera-switch) mount. In the Replay Viewer it shows no
- *   buttons since 4 Oct 2026 (the owner's key stack: the arena's V and B keys,
+ *   buttons since 4 Oct 2026 (the key stack: the arena's V and B keys,
  *   src/arena-buttons.js, are the camera's buttons, and no lit key means
  *   Whole Map); it owns the change tip, the one-time first-open tip (both
  *   shown in the scorebug's empty score half, #camera-tips, so they cover
  *   nothing) and the Battle Cam words (for screen readers only), and
  *   remembers the last camera in localStorage. In the BattleClient and the DevClient combat
- *   screen no switch shows (owner, 1 October 2026): V alone toggles Everyone
+ *   screen no switch shows (1 October 2026): V alone toggles Everyone
  *   in View, and the change tip (#camera-tip, "Everyone in View on · V: back
  *   to Whole Map" or "Whole Map on · V: Everyone in View") shows under the
  *   arena, over the deck header line's message, and goes after about 4 s or at
@@ -84,9 +84,11 @@ import { EMPTY_BUDGET, isRecord } from "./look-support.js";
  * }>} CameraBody
  *   One body of plan.camera.bodies: its START spot (null when not disclosed or
  *   for a return), its END spot and its state this tick.
- * @typedef {Readonly<{eventId?: string, kind: "blow" | "fall", points: ReadonlyArray<WorldPoint>}>} CameraFight
+ * @typedef {Readonly<{eventId?: string, kind: "blow" | "fall" | "flag", points: ReadonlyArray<WorldPoint>}>} CameraFight
  *   One fight of plan.camera.fights: a Basic or Ultimate ("blow", source and
- *   target spots) or a seen fall ("fall", the victim's END spot).
+ *   target spots), a seen fall ("fall", the victim's END spot) or a Capture
+ *   the Flag flag change ("flag", where it happened). Battle Cam frames a
+ *   "flag" like a blow; the Kill Cam lean reads only falls.
  * @typedef {Readonly<{
  *   audience?: "researcher" | "agent_pov" | null,
  *   bodies: ReadonlyArray<CameraBody>,
@@ -154,6 +156,13 @@ export const BODY_REACH = 0.56;
 
 /** How far (world units) a body kept inside a frame stays from its edge. */
 export const EDGE_INSET = 0.06;
+/**
+ * How far a flag's pennant reaches from its foot, in world units [x, y]: to
+ * the side it flies (toward the map's middle, so either way) and up (world y
+ * grows up the screen), about the pennant's width and height at
+ * the whole-map camera, so the clean-edge check keeps the whole pennant in.
+ */
+export const FLAG_REACH = Object.freeze([0.6, 0.95]);
 
 /** How far (world units) a camera frame may reach past the map edge. */
 export const MAP_EDGE_ALLOWANCE = 0.45;
@@ -423,7 +432,7 @@ function leftHomeEndX(redZone, worldWidth) {
  *
  * The arena's view tag (#pov-tag, "Agent POV · …" or "Oracle View · …") sits
  * on the arena's frame under the floor, starting just past the left home strip
- * and its corner bracket (the owner's store rule of 30 September 2026), so it
+ * and its corner bracket (the store rule of 30 September 2026), so it
  * never covers the left home end's bracket lines, a floor mark or the herald
  * cards' top band (3 October 2026). This returns the two
  * lengths that spot needs, as shares of the field's width (the battlefield
@@ -508,10 +517,16 @@ export function cameraEase(input) {
  * stand in, each at its scene position (sceneCameraBodies), so V frames
  * everyone on the very first turn too.
  *
+ * Capture the Flag: a flag in play off a seen body (a dropped flag, or one
+ * carried by a champion this view cannot see) is kept in the frame like a
+ * champion, and no edge cuts a pennant; flags at home are not kept, so V can
+ * still zoom in.
+ *
  * Return frozen {frame, zoom}: frame is a WorldFrame and zoom 1 means the Whole
  * Map frame {0, 0, worldWidth, worldHeight}. With no bodies at all, the Whole
  * Map. Agent POV: pass only the POV plan camera and POV scene; nothing else is
- * read, so only champions the team sees can be framed.
+ * read, so only champions the team sees can be framed (flag spots are public
+ * in every view).
  * Throw TypeError when the world size is not positive and finite. Pure.
  *
  * @param {Readonly<{camera?: PlanCamera | null, worldWidth: number, worldHeight: number, scene?: Record<string, any> | null}>} input
@@ -521,8 +536,13 @@ export function everyoneInViewFrame(input) {
   const world = worldOf(input);
   const planned = cameraBodies(input.camera);
   const bodies = planned.length > 0 ? planned : sceneCameraBodies(input.scene);
+  // A flag in play off a seen body (dropped, or carried by a champion this
+  // view cannot see) is kept in view like a champion; flags at home are not,
+  // or V could never zoom in, since the homes sit at the two ends.
   /** @type {WorldPoint[]} */
-  const must = [];
+  const must = sceneFlags(input.scene)
+    .filter((flag) => flag.inPlay)
+    .map((flag) => flag.foot);
   const drawn = drawnSpots(bodies, input.scene);
   for (const body of bodies) {
     if (body.state === "returning") {
@@ -866,7 +886,7 @@ export function records(input) {
 
 /**
  * Build arena nodes for camera records: none. The camera draws nothing on the
- * arena (its picture inset was removed, owner 4 Oct 2026); this keeps the
+ * arena (its picture inset was removed, 4 Oct 2026); this keeps the
  * shared look contract (records, build, update, tooltip). Returns a new empty
  * array whatever it is given.
  *
@@ -976,7 +996,7 @@ export function tooltip(record) {
  *   Its children are replaced and it gets class "camera-switch". In the
  *   Replay Viewer its hidden attribute is removed while camera_framing is on
  *   (set while off). In the BattleClient and the DevClient the slot stays
- *   hidden and empty: there is no switch on screen (owner, 1 October 2026).
+ *   hidden and empty: there is no switch on screen (1 October 2026).
  * - product: "replay_viewer" (three cameras, a button each unless
  *   switchCameras leaves one out, B, remembered camera, first-open
  *   tip and Battle Cam words) or "combat_debugger" (Whole Map and
@@ -988,8 +1008,8 @@ export function tooltip(record) {
  *   deck header line's message (#msg: its offsetLeft, offsetTop, offsetWidth and
  *   offsetHeight in CSS px, written as the tip's inline left, top, width and
  *   height), and src/styles/battleclient/overlays.css draws it there. So it
- *   never covers the arena, the scorebug, the rail or any control (owner,
- *   3 Oct 2026); the message shows again when the tip goes. Without a status
+ *   never covers the arena, the scorebug, the rail or any control
+ *   (3 Oct 2026); the message shows again when the tip goes. Without a status
  *   line, styles/camera.css places it at the bottom right of the window. A
  *   second mount replaces an older `#camera-tip`; destroy() removes it.
  * - applyFrame(frame, {ease}): called with the new camera frame (null for
@@ -1011,12 +1031,12 @@ export function tooltip(record) {
  *   by its key and its other on-screen button; the slot's data-camera names
  *   it while it is on, and no switch button is lit then. The Replay Viewer
  *   passes ["whole_map", "battle_cam"]: Everyone in View has its one button
- *   in the arena's corner (src/arena-buttons.js; owner, 3 Oct 2026).
+ *   in the arena's corner (src/arena-buttons.js; 3 Oct 2026).
  * - tipHost: Replay Viewer only, the element that holds the change tip and
  *   the first-open tip (default null: the slot holds them). The Replay
  *   Viewer passes the scorebug's #camera-tips (index.html), the empty inner
- *   half of the right-hand score column, so a tip covers nothing (owner,
- *   3 Oct 2026, Micro List M7). Its children are replaced at mount and its
+ *   half of the right-hand score column, so a tip covers nothing
+ *   (3 Oct 2026). Its children are replaced at mount and its
  *   hidden attribute is removed; the tips keep their own hidden flags.
  *   Ignored for "combat_debugger" (its tip goes to the deck's header line).
  *
@@ -1121,7 +1141,7 @@ export function createCameraSwitch(options) {
     group.append(button);
   }
   const words = element(doc, "span", "camera-switch__words");
-  // The BattleClient and DevClient show no switch (owner, 1 October 2026):
+  // The BattleClient and DevClient show no switch (1 October 2026):
   // V alone changes the camera, and its tip (#camera-tip) sits over the
   // deck header line's message under the arena, never over the arena, the HUD,
   // the rail or a control.
@@ -1605,7 +1625,9 @@ function cameraFights(camera) {
 
 /**
  * Every drawn body spot for the clean-edge check: the camera bodies' END spots
- * plus the audience scene's agent positions (earlier corpses).
+ * plus the audience scene's agent positions (earlier corpses), and in Capture
+ * the Flag each flag's pennant (its foot and its top corner, FLAG_REACH), so no
+ * frame cuts a flag in half. Base rings are ground, like stones, and may be cut.
  *
  * @param {CameraBody[]} bodies
  * @param {Record<string, any> | null | undefined} scene
@@ -1620,7 +1642,43 @@ function drawnSpots(bodies, scene) {
       if (spot !== null) spots.push(spot);
     }
   }
+  // A pennant flies to one side of its pole (toward its own home's wall), so
+  // both sides are kept in frame.
+  for (const { foot } of sceneFlags(scene)) {
+    spots.push(
+      foot,
+      [foot[0] + FLAG_REACH[0], foot[1] + FLAG_REACH[1]],
+      [foot[0] - FLAG_REACH[0], foot[1] + FLAG_REACH[1]],
+    );
+  }
   return spots;
+}
+
+/**
+ * The Capture the Flag flags of the audience scene, as {foot, inPlay}: the
+ * flag's world spot, and whether it is in play off a body this view sees (a
+ * dropped flag, or a carried flag whose carrier this view does not name). None
+ * outside Capture the Flag. Flag spots are public in every view. Pure.
+ *
+ * @param {Record<string, any> | null | undefined} scene
+ * @returns {Array<{foot: WorldPoint, inPlay: boolean}>}
+ */
+function sceneFlags(scene) {
+  const ctf = isRecord(scene) ? scene.capture_the_flag : null;
+  if (!isRecord(ctf) || !Array.isArray(ctf.flags)) return [];
+  /** @type {Array<{foot: WorldPoint, inPlay: boolean}>} */
+  const out = [];
+  for (const flag of ctf.flags) {
+    const foot = isRecord(flag) ? pointOf(flag.position) : null;
+    if (foot === null) continue;
+    out.push({
+      foot,
+      inPlay:
+        flag.state === "dropped" ||
+        (flag.state === "carried" && typeof flag.carrier_presentation_key !== "string"),
+    });
+  }
+  return out;
 }
 
 /**

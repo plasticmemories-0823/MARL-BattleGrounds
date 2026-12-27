@@ -7,17 +7,19 @@ A map's readable name may differ from its technical name (map 19 shows
 technical names alike; that changes only the label, never the stored name.
 New recording contexts are context V4 with the NoSharedObs V4 projection; the
 old-map records here are resolved config V1 at Red Zone depth 0.0, as recorded
-before the rule.
+before the rule. An installed package's source identity hashes its files, with no
+invented commit, and a process keeps the record its first call made; a checkout is
+read at every call, so an edit during a process reaches the next record.
 """
 
 import json
+import subprocess
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import pytest
 
-from marl_battlegrounds import _tdm_assets
 from marl_battlegrounds.evaluation import revision
 from marl_battlegrounds.evaluation._recording.recording_context import (
     build_recording_context,
@@ -28,10 +30,12 @@ from marl_battlegrounds.evaluation._replays.actor_projection import (
 from marl_battlegrounds.evaluation.models import (
     AggregationKeyV1,
     AssignedPolicySlotV2,
+    CodeRevisionV1,
     CodeRevisionV2,
     EvaluationEpisodeContextV4,
 )
 from marl_battlegrounds.evaluation.runtime_provenance import capture_runtime_provenance
+from marl_battlegrounds.modes.team_deathmatch import _assets as _tdm_assets
 from marl_battlegrounds.tasks import make_standard_team_deathmatch_config
 
 
@@ -452,7 +456,7 @@ def test_readable_map_name_changes_only_the_label() -> None:
         assert shown.technical_name == name
         assert shown.display_name == "Whispers of N'Zoth"
     labels = {
-        info.map_id: map_identity._registered_map(info.map_id).display_name  # pyright: ignore[reportPrivateUsage]
+        info.map_id: map_identity._registered_map(info.map_id, "tdm").display_name  # pyright: ignore[reportPrivateUsage]
         for info in list_tdm_maps()
     }
     assert labels[12] == "Foxhole" and labels[47] == "Teutoburg Forest"
@@ -551,12 +555,36 @@ def test_installed_package_records_real_content_without_inventing_git(
     assert isinstance(first, CodeRevisionV2)
     assert first.commit_sha is first.is_dirty is first.dirty_patch_digest is None
     assert first.source_tree_digest is not None
-    assert revision.discover_code_revision_v2() == first
     module.write_text("value = 2\n")
+    assert revision.discover_code_revision_v2() is first
+    edited = tmp_path / "edited" / "marl_battlegrounds" / "evaluation" / "revision.py"
+    edited.parent.mkdir(parents=True)
+    edited.write_text("value = 2\n")
+    monkeypatch.setattr(revision, "__file__", str(edited))
     assert (
         revision.discover_code_revision_v2().source_tree_digest
         != first.source_tree_digest
     )
+
+
+def test_a_checkout_is_read_at_every_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = tmp_path / "src" / "marl_battlegrounds" / "evaluation" / "revision.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("value = 1\n")
+    author = ("-c", "user.name=Revision Test", "-c", "user.email=r@example.invalid")
+    for arguments in (("init", "-q"), ("add", "src"), (*author, "commit", "-qm", "1")):
+        subprocess.run(
+            ("git", "-C", str(tmp_path), *arguments), check=True, capture_output=True
+        )
+    monkeypatch.setattr(revision, "__file__", str(module))
+    first = revision.discover_code_revision_v2()
+    assert isinstance(first, CodeRevisionV1)
+    assert first.is_dirty is False
+    module.write_text("value = 2\n")
+    assert revision.discover_code_revision_v2().is_dirty is True
 
 
 def test_scenario_metadata_preserves_actual_controller_and_execution_facts() -> None:
@@ -567,7 +595,7 @@ def test_scenario_metadata_preserves_actual_controller_and_execution_facts() -> 
         controller_identity,
         policy,
     )
-    from marl_battlegrounds.evaluation.tdm_scenarios import (
+    from marl_battlegrounds.modes.team_deathmatch.scenarios import (
         TDM_SCENARIO_PUBLIC_AGENT_IDS,
         build_tdm_qualification_seed_schedule,
     )
@@ -644,7 +672,7 @@ def test_scenario_metadata_cannot_replace_execution_authority(conflict: str) -> 
         controller_identity,
         policy,
     )
-    from marl_battlegrounds.evaluation.tdm_scenarios import (
+    from marl_battlegrounds.modes.team_deathmatch.scenarios import (
         build_tdm_qualification_seed_schedule,
     )
 
@@ -731,7 +759,7 @@ def _source_context(
         details["configurations"] = {source_id: {**source_content, "max_steps": 123}}
     elif change == "actual_hash":
         episode["configuration_digest"] = "0" * 64
-    return build_recording_context(
+    context = build_recording_context(
         actual,
         run_id="paired-map",
         phase="evaluation",
@@ -740,6 +768,8 @@ def _source_context(
         policies={"team_a": "A", "team_b": "B"},
         details=details,
     )[0]
+    assert type(context) is EvaluationEpisodeContextV4
+    return context
 
 
 @pytest.mark.parametrize("choice", [0, 1])

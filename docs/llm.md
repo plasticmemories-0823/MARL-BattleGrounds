@@ -122,7 +122,9 @@ with llm.Client("http://127.0.0.1:8000/v1", timeout=600) as client:
         "qwen3.5-4b-fp8", client=client, max_tokens=8192, request_editor=qwen_thinking,
         custom_version="qwen-thinking-v1", failure_policy="fallback",
     )
-    result = marl_bgs.evaluate(system, "tdm-alpha", num_episodes=2, maps=[47], num_envs=2)
+    result = marl_bgs.evaluate(
+        system, "tdm-alpha-v2", num_episodes=2, maps=[47], num_envs=2, output_dir="runs/llm-thinking"
+    )
 ```
 
 A `request_editor` gets the finished request and returns the one to send; the System
@@ -165,7 +167,7 @@ python -m marl_battlegrounds.experiments.llm_analysis field_dir=runs/llm-field o
 ```
 
 `llm_prompt` writes the exact text a model reads on one tick, with no model needed.
-`llm_challenge` plays your model as Team A against TDM-Beta, TDM-Gamma and TDM-Alpha on
+`llm_challenge` plays your model as Team A against TDM-Beta v2, TDM-Gamma v2 and TDM-Alpha v2 on
 maps 47-51; `'maps=[]' 'scenario_ids=[1,2,3,4,5,6,7,8]'` plays the scenarios instead.
 `llm_analysis` explains how it played, from the saved games and calls.
 

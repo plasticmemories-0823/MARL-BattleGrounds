@@ -7,11 +7,16 @@ Seeking and exporting then select stored values without replaying game physics.
 Full metrics require a matching recorded mechanics catalog. This computes the
 current scalar schema from captured facts. replay_metrics is the public route:
 one saved game's final values by column name, for any replay, including games
-played by people in the BattleClient. Historical stored metric reports
-keep their own recorded schemas and are not overwritten or relabeled. A
+played by people in the BattleClient. A Capture the Flag game (replay V5) is
+measured by its own columns (metric_columns_for_task_mode) and its exports name
+the "marlbg.ctf.scalar" schema (metric_schema_for_task_mode). Historical stored
+metric reports keep their own recorded schemas and are not overwritten or
+relabeled. A
 recording saved before the Red Zone rule (its context does not hold
 ResolvedEnvConfigV2) shows all 44 Red Zone columns as unavailable, never as
 invented zeros.
+Its two block programs compile under the package's outer_jit_compiler_options,
+the same compiler options as live evaluation's JAX-route games.
 """
 
 from __future__ import annotations
@@ -33,9 +38,12 @@ import numpy as np
 from jax import Array
 from numpy.typing import NDArray
 
+from marl_battlegrounds._compiler_options import outer_jit_compiler_options
 from marl_battlegrounds.core.types import (
     MAGE_CLASS_ID,
     PRIEST_CLASS_ID,
+    TASK_MODE_CTF,
+    TASK_MODE_TDM,
     WARRIOR_CLASS_ID,
     ActionMask,
     EnvConfig,
@@ -66,18 +74,19 @@ from marl_battlegrounds.evaluation.catalog import (
     reconstruct_env_config_v1,
 )
 from marl_battlegrounds.evaluation.metric_catalog import (
+    CAPTURE_THE_FLAG_METRIC_TOPICS,
     METRIC_COLUMNS,
-    METRIC_SCHEMA_ID,
-    METRIC_SCHEMA_VERSION,
     METRIC_TOPICS,
     METRIC_VIEW_LABELS,
     PRIORITY_METRIC_COLUMNS,
     STATUS_LABELS,
     MetricColumn,
+    metric_columns_for_task_mode,
     metric_guidance,
     metric_locations,
     metric_order_key,
     metric_primary_location,
+    metric_schema_for_task_mode,
     metric_search_facts,
     metric_search_terms,
     metric_topic_text,
@@ -176,31 +185,65 @@ def _source_digest() -> str:
 
 
 def _values(
-    config: EnvConfig, initial_step: Array, carry: _Carry, outcome: Array, *, full: bool
+    config: EnvConfig,
+    initial_step: Array,
+    carry: _Carry,
+    outcome: Array,
+    *,
+    full: bool,
+    task_mode: int,
 ) -> MetricValues:
     """Read current priority values, adding full values only for the static full
-    mode.
+    mode. The scores are the game's own mode's: captures in Capture the Flag,
+    Team Deathmatch's points otherwise.
     """
-    priority = priority_values(
-        config, carry.state, initial_step, carry.priority, outcome
+    scores = (
+        carry.state.capture_the_flag_scores
+        if task_mode == TASK_MODE_CTF
+        else carry.state.team_deathmatch_scores
     )
-    return full_values(carry.diagnostics, config, priority) if full else priority
+    priority = priority_values(
+        config, carry.state, initial_step, carry.priority, outcome, scores
+    )
+    if not full:
+        return priority
+    return full_values(carry.diagnostics, config, priority)
 
 
-@partial(jax.jit, static_argnames=("full",))
+@partial(
+    jax.jit,
+    static_argnames=("full", "task_mode"),
+    compiler_options=outer_jit_compiler_options(),
+)
 def _initialize(
-    config: EnvConfig, state: EnvState, *, full: bool
+    config: EnvConfig, state: EnvState, *, full: bool, task_mode: int
 ) -> tuple[_Carry, MetricValues]:
-    """Create one prefix's metric totals and values at the captured initial frame."""
+    """Create one prefix's metric totals and values at the captured initial frame.
+
+    task_mode is the replay's static task mode (TASK_MODE_TDM or TASK_MODE_CTF);
+    it picks the full totals and column list, and every later _scan_block and
+    _values call for the same replay passes the same mode.
+    """
     carry = _Carry(
-        state, initialize_priority(), initialize_full(config, state) if full else {}
+        state,
+        initialize_priority(),
+        initialize_full(config, state, task_mode=task_mode) if full else {},
     )
     return carry, _values(
-        config, state.step_count, carry, jnp.asarray(0, jnp.int32), full=full
+        config,
+        state.step_count,
+        carry,
+        jnp.asarray(0, jnp.int32),
+        full=full,
+        task_mode=task_mode,
     )
 
 
-@partial(jax.jit, static_argnames=("full",))
+@partial(
+    jax.jit,
+    static_argnames=("full", "task_mode"),
+    compiler_options=outer_jit_compiler_options(),
+)
 def _scan_block(
     config: EnvConfig,
     initial_step: Array,
@@ -208,12 +251,13 @@ def _scan_block(
     rows: _Transition,
     *,
     full: bool,
+    task_mode: int,
 ) -> tuple[_Carry, MetricValues]:
     """Reduce one fixed-size captured block without advancing simulator physics.
 
-    full is static; config/state/facts are numerical inputs. Valid rows update the
-    shared metric authorities and return prefix values. Padding leaves carry
-    unchanged and returns unavailable zeros that the host removes.
+    full and task_mode are static; config/state/facts are numerical inputs. Valid
+    rows update the shared metric authorities and return prefix values. Padding
+    leaves carry unchanged and returns unavailable zeros that the host removes.
     """
 
     def step(previous: _Carry, row: _Transition) -> tuple[_Carry, MetricValues]:
@@ -238,19 +282,25 @@ def _scan_block(
                 if full
                 else previous.diagnostics,
             )
+            facts = row.info.transition_facts
+            outcome = (
+                facts.capture_the_flag_facts.outcome
+                if task_mode == TASK_MODE_CTF
+                else facts.team_deathmatch_facts.outcome
+            )
             return current, _values(
-                config,
-                initial_step,
-                current,
-                row.info.transition_facts.team_deathmatch_facts.outcome,
-                full=full,
+                config, initial_step, current, outcome, full=full, task_mode=task_mode
             )
 
         def padding(_: None) -> tuple[_Carry, MetricValues]:
             """Preserve carry and emit unavailable zero values for a padded block
             row.
             """
-            size = len(METRIC_COLUMNS) if full else len(PRIORITY_METRIC_COLUMNS)
+            size = (
+                len(metric_columns_for_task_mode(task_mode))
+                if full
+                else len(PRIORITY_METRIC_COLUMNS)
+            )
             return previous, MetricValues(
                 jnp.zeros(size, jnp.float32), jnp.zeros(size, bool)
             )
@@ -282,6 +332,11 @@ class ReplayAnalysis:
         Recorded completion description for the final captured frame.
     columns : tuple[MetricColumn, ...]
         Ordered metric catalog entries represented by the stored arrays.
+    task_mode : int
+        TASK_MODE_CTF for a Capture the Flag game, TASK_MODE_TDM for every other
+        game (Team Deathmatch or the neutral combat mode), read once from the
+        recorded resolved config. It picks the columns, the topics and the
+        metric schema the catalog and metadata name (metric_schema_for_task_mode).
     frame_count : object
         Number of captured frames, including the initial frame.
 
@@ -299,6 +354,7 @@ class ReplayAnalysis:
     context: EvaluationEpisodeContext
     completion: EvaluationEpisodeCompletionV1
     columns: tuple[MetricColumn, ...]
+    task_mode: int
     _step_counts: tuple[int, ...]
     _values: NDArray[np.float32]
     _valid: NDArray[np.bool_]
@@ -386,6 +442,11 @@ class ReplayAnalysis:
                     ),
                 }
                 for topic in METRIC_TOPICS
+                + (
+                    CAPTURE_THE_FLAG_METRIC_TOPICS
+                    if self.task_mode == TASK_MODE_CTF
+                    else ()
+                )
                 if (
                     len(self.columns) > len(PRIORITY_METRIC_COLUMNS)
                     or topic.name == "priority"
@@ -763,9 +824,10 @@ class ReplayAnalysis:
         analysis object. This catalog contains no current-frame metric values.
         """
         class_names = self.context.static_mechanics_catalog.class_name_by_id
+        schema_id, schema_version = metric_schema_for_task_mode(self.task_mode)
         return {
-            "metric_schema_id": METRIC_SCHEMA_ID,
-            "metric_schema_version": METRIC_SCHEMA_VERSION,
+            "metric_schema_id": schema_id,
+            "metric_schema_version": schema_version,
             "source_replay_digest": self.source_replay_digest,
             "analysis_source_digest": self.analysis_source_digest,
             "topics": self._topics,
@@ -814,13 +876,14 @@ class ReplayAnalysis:
         time.
         """
         context = self.context
+        schema_id, schema_version = metric_schema_for_task_mode(self.task_mode)
         metadata: dict[str, object] = {
             "episode_id": context.identity.episode_id,
             "scope": scope,
             "frame_index": selected,
             "simulator_step_count": self._step_counts[selected],
-            "metric_schema_id": METRIC_SCHEMA_ID,
-            "metric_schema_version": METRIC_SCHEMA_VERSION,
+            "metric_schema_id": schema_id,
+            "metric_schema_version": schema_version,
             "source_replay_digest": self.source_replay_digest,
             "analysis_source_digest": self.analysis_source_digest,
             "completion_state": self.completion.completion_state
@@ -993,13 +1056,17 @@ def analyze_replay(bundle: LoadedReplayBundle, *, full: bool = False) -> ReplayA
     ReplayAnalysis
         ReplayAnalysis with read-only float32 values and boolean validity for
         initial frame plus every captured transition. Column order is current
-        PRIORITY_METRIC_COLUMNS or METRIC_COLUMNS, independent of old sidecars.
+        PRIORITY_METRIC_COLUMNS, or with full=True the full list of the game's
+        mode (metric_columns_for_task_mode): METRIC_COLUMNS for a Team
+        Deathmatch or neutral game, and for a Capture the Flag game (replay V5)
+        Team Deathmatch's columns without the Red Zone, then its own. It is
+        independent of old sidecars. A Capture the Flag game's score columns
+        count captures.
 
     Raises
     ------
     ValueError
-        The recorded task mode is outside neutral/TDM (0/1), or full
-        analysis sees a different mechanics catalog.
+        Full analysis sees a different mechanics catalog.
     RuntimeError
         Evaluation/Core source bytes change during analysis.
     TypeError
@@ -1019,17 +1086,23 @@ def analyze_replay(bundle: LoadedReplayBundle, *, full: bool = False) -> ReplayA
     """
     replay = bundle.replay
     context = replay.header.context
-    if context.resolved_env_config.task_mode not in (0, 1):
-        raise ValueError("scalar replay analysis supports TDM only")
     if full and context.static_mechanics_catalog != build_static_mechanics_catalog_v1():
         raise ValueError(
             "full analysis requires the recorded mechanics catalog version"
         )
     digest = _source_digest()
     config = reconstruct_env_config_v1(context)
+    # A Capture the Flag game measures its own columns; every other recorded game
+    # (Team Deathmatch or the neutral combat mode) measures Team Deathmatch's.
+    task_mode = (
+        TASK_MODE_CTF
+        if context.resolved_env_config.task_mode == TASK_MODE_CTF
+        else TASK_MODE_TDM
+    )
     initial = reconstruct_env_state_v1(replay.frames[0], host=True)
     carry, first = cast(
-        tuple[_Carry, MetricValues], _initialize(config, initial, full=full)
+        tuple[_Carry, MetricValues],
+        _initialize(config, initial, full=full, task_mode=task_mode),
     )
     first = jax.device_get(first)
     value_blocks = [np.asarray(first.values)[None]]
@@ -1074,14 +1147,20 @@ def analyze_replay(bundle: LoadedReplayBundle, *, full: bool = False) -> ReplayA
         batch = jax.tree.map(lambda *leaves: np.stack(leaves), *rows)
         carry, values = cast(
             tuple[_Carry, MetricValues],
-            _scan_block(config, initial_step, carry, batch, full=full),
+            _scan_block(
+                config, initial_step, carry, batch, full=full, task_mode=task_mode
+            ),
         )
         values = jax.device_get(values)
         value_blocks.append(np.asarray(values.values)[: len(transitions)])
         valid_blocks.append(np.asarray(values.valid)[: len(transitions)])
     scalars = np.concatenate(value_blocks)
     valid = np.concatenate(valid_blocks)
-    if full and not isinstance(context.resolved_env_config, ResolvedEnvConfigV2):
+    if (
+        full
+        and task_mode != TASK_MODE_CTF
+        and not isinstance(context.resolved_env_config, ResolvedEnvConfigV2)
+    ):
         # No Red Zone rule was recorded; do not report reconstructed depth-0
         # zeros as evidence.
         valid[:, _RED_ZONE_COLUMN_INDICES] = False
@@ -1090,7 +1169,9 @@ def analyze_replay(bundle: LoadedReplayBundle, *, full: bool = False) -> ReplayA
     if _source_digest() != digest:
         raise RuntimeError("evaluation source changed during replay analysis")
     original = bundle.metric_report_artifact
-    columns = METRIC_COLUMNS if full else PRIORITY_METRIC_COLUMNS
+    columns = (
+        metric_columns_for_task_mode(task_mode) if full else PRIORITY_METRIC_COLUMNS
+    )
     return ReplayAnalysis(
         source_replay_digest=replay.canonical_digest_sha256,
         analysis_source_digest=digest,
@@ -1104,6 +1185,7 @@ def analyze_replay(bundle: LoadedReplayBundle, *, full: bool = False) -> ReplayA
         context=context,
         completion=replay.completion,
         columns=columns,
+        task_mode=task_mode,
         _step_counts=tuple(frame.simulator_step_count for frame in replay.frames),
         _values=scalars,
         _valid=valid,
@@ -1132,7 +1214,8 @@ def replay_metrics(
         takes a few seconds and is most of this call's time.
     metrics : {'priority', 'full'}, default='priority'
         ``'priority'`` gives the priority columns, the default everywhere in
-        MARL-BGs; ``'full'`` gives every column of the full metric catalog.
+        MARL-BGs; ``'full'`` gives every column of the full metric catalog
+        for the game's mode.
 
     Returns
     -------
@@ -1144,7 +1227,9 @@ def replay_metrics(
         cannot provide, is NaN, as in those tables; a real zero stays 0.0. For
         example ``team_a_win`` is 1.0 or 0.0 once the game has ended, and the
         44 Red Zone columns are NaN for a replay recorded before the Red Zone
-        rule. Values are computed in float32 and returned as Python floats.
+        rule. A Capture the Flag game's full columns have no Red Zone and add
+        its own, such as ``agent_0_steps__carrying``; its scores count
+        captures. Values are computed in float32 and returned as Python floats.
 
     Raises
     ------
@@ -1152,9 +1237,9 @@ def replay_metrics(
         ``replay`` is neither a path nor a loaded replay, or the replay's
         captured data cannot be rebuilt with its declared types.
     ValueError
-        ``metrics`` is not ``'priority'`` or ``'full'``, the replay is not a
-        Team Deathmatch or neutral game, or a full measurement meets a replay
-        whose recorded game mechanics differ from this version's.
+        ``metrics`` is not ``'priority'`` or ``'full'``, or a full measurement
+        meets a replay whose recorded game mechanics differ from this
+        version's.
     RuntimeError
         The installed evaluation or Core source files change during the call.
     marl_battlegrounds.evaluation.replay_io.ReplayLoadError
@@ -1170,13 +1255,11 @@ def replay_metrics(
     When only finished games count, load the file with ``load_replay``, check
     its ``.replay.completion.completion_state`` and pass the loaded replay.
 
-    In our checks every value equaled the one ``evaluate`` saves for the same
-    game: on a CPU, and on a GPU in XLA's deterministic mode. In the GPU's
-    normal mode a few sums of fractional amounts, such as damage, differed in
-    the last digits, because the GPU may add numbers in another order
-    (``docs/evaluation.md``, "Same Seed, Same Game"); counts, kills, scores and
-    outcomes matched. ``docs/metrics.md``, "Measure a Saved Game", lists the
-    checks.
+    The values equal the ones ``evaluate`` saves for the same game, up to the
+    last digits of a few sums and averages of fractional amounts, such as
+    damage and distances, because a CPU or GPU may add the same numbers in
+    another order (``docs/evaluation.md``, "Same Seed, Same Game"). Counts,
+    kills, scores and outcomes match.
 
     Examples
     --------

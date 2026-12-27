@@ -77,15 +77,17 @@ from marl_battlegrounds.evaluation.replay_io import (
     preflight_replay_destination,
     save_replay,
 )
-from marl_battlegrounds.policies.actor import ActorAction
-from marl_battlegrounds.policies.input import ActorInput, Observations
-from marl_battlegrounds.policies.reactive_tdm_alpha import reactive_tdm_alpha_policy
-from marl_battlegrounds.policies.reactive_tdm_beta import (
+from marl_battlegrounds.modes.team_deathmatch.bots.alpha import (
+    reactive_tdm_alpha_policy,
+)
+from marl_battlegrounds.modes.team_deathmatch.bots.beta import (
     reactive_tdm_beta_controller_descriptor,
 )
-from marl_battlegrounds.policies.reactive_tdm_gamma import (
+from marl_battlegrounds.modes.team_deathmatch.bots.gamma import (
     reactive_tdm_gamma_controller_descriptor,
 )
+from marl_battlegrounds.policies.actor import ActorAction
+from marl_battlegrounds.policies.input import ActorInput, Observations
 from marl_battlegrounds.policies.shared_obs import (
     build_shared_obs_sensor_source_bank,
     execute_shared_obs_team_policy,
@@ -529,13 +531,14 @@ def test_scenario_controller_failure_is_atomic_and_policy_labelled(
         del args
         raise RuntimeError("injected scenario controller failure")
 
-    def injected_policy(name: str) -> Policy:
+    def injected_policy(name: str, *, warn: bool) -> Policy:
+        assert not warn
         original = policy(name)
         return (
             replace(original, apply=failed_policy) if name == "tdm-beta" else original
         )
 
-    monkeypatch.setattr(control, "policy", injected_policy)
+    monkeypatch.setattr(control, "_policy", injected_policy)
     with pytest.raises(control.DebuggerTransitionFailureV1) as raised:
         control.submit_interactive(session)
     assert raised.value.stable_code == "policy_action_build_failed"

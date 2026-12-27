@@ -11,9 +11,11 @@ pip install "marl-battlegrounds[all]"
 pip install "marl-battlegrounds[all,cuda13]"   # Linux with an NVIDIA GPU
 ```
 
-`all` adds the six built-in learners, Hydra launchers, notebook tools and still
+`all` adds the nine built-in learners, Hydra launchers, notebook tools and still
 frames. Python 3.12, 3.13 and 3.14 work; 3.14 is recommended. For every other
 route (uv, Docker, Windows, Colab, clusters), see [install.md](install.md).
+
+Setting this up with an AI assistant? Give it [marl-battlegrounds.com/llms.txt](https://marl-battlegrounds.com/llms.txt).
 
 | Your Machine | What Works |
 | --- | --- |
@@ -21,7 +23,7 @@ route (uv, Docker, Windows, Colab, clusters), see [install.md](install.md).
 | Linux without a GPU | Everything, on the CPU, only slower. |
 | Mac with Apple Silicon | Everything, on the CPU. Every release is install-tested on macOS. |
 | Intel Mac | Through Docker only, not tested yet (JAX has no native Intel Mac build). |
-| Windows | Through WSL2, which runs Ubuntu inside Windows. Not tested yet; it should work. |
+| Windows | Through WSL2, which runs Ubuntu inside Windows. Tested on Windows 11 with an NVIDIA GPU. |
 
 **Watch Out:** canonical tournaments and adding games to a saved tournament need
 Python 3.14. Extending a saved training run needs the exact Python it recorded.
@@ -147,6 +149,6 @@ agent ([your_method.md](your_method.md) explains the limits).
 
 - [game_rules.md](game_rules.md): how a match works, class by class.
 - [your_method.md](your_method.md): plug in your own model and compile the loop.
-- [training.md](training.md): train one of the six built-in learners.
-- [released_models.md](released_models.md): play, train against or start from the six
-  trained Season 0 models on Hugging Face.
+- [training.md](training.md): train one of the nine built-in learners.
+- [released_models.md](released_models.md): play, train against or start from the
+  trained models on Hugging Face.

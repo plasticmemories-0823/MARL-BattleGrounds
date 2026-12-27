@@ -3,9 +3,12 @@
 Host-only helpers match explicit asset identity or registered metadata against
 the current catalog, retained map history and approved aliases. They also own
 each map's readable name, which the clients show; the technical name stays the
-stored identity. Geometry alone
-never grants an old recording a map ID or split. Custom layouts remain unnamed
-unless the record provides truthful descriptive text. No JAX runtime is imported here.
+stored identity. New map evidence (registered_map_metadata) and the readers
+of saved records (recorded_map) both use the record's own mode's catalog: Team
+Deathmatch's, with its history and aliases, or Capture the Flag's own maps.
+Geometry alone never grants an old recording a map ID or split. Custom layouts
+remain unnamed unless the record provides truthful descriptive text. No JAX
+runtime is imported here.
 """
 
 from __future__ import annotations
@@ -14,24 +17,32 @@ import re
 from array import array
 from collections.abc import Mapping
 from functools import lru_cache
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import Field
 
-from marl_battlegrounds._tdm_assets import (
+from marl_battlegrounds._task_settings import (
+    SPAWN_EXCHANGE_FIELDS,
+    TASK_MODES,
+    TaskName,
+    task_for_mode,
+)
+from marl_battlegrounds.evaluation.models import (
+    AggregationKeyV1,
+    EvaluationEpisodeContext,
+    EvaluationModel,
+    ResolvedEnvConfigCaptureTheFlagV3,
+    ResolvedEnvConfigV1,
+    ResolvedEnvConfigV2,
+)
+from marl_battlegrounds.modes.capture_the_flag import _assets as ctf_assets
+from marl_battlegrounds.modes.team_deathmatch._assets import (
     MapGeometry,
     TDMMapInfo,
     asset_manifest,
     map_geometry,
     map_history,
     map_id_aliases,
-)
-from marl_battlegrounds.evaluation.models import (
-    AggregationKeyV1,
-    EvaluationEpisodeContext,
-    EvaluationModel,
-    ResolvedEnvConfigV1,
-    ResolvedEnvConfigV2,
 )
 
 
@@ -122,12 +133,13 @@ def _map_identity(
 ) -> RecordedMap:
     """Build a readable label from a verified ID, technical name and split.
 
-    The label is the technical name without its "tdm-map-id-N-" prefix and
-    split suffix, in title case ("Teutoburg Forest"), unless _DISPLAY_NAMES
+    The label is the technical name without its "tdm-map-id-N-" or
+    "ctf_map_id_N_" prefix and split suffix, in title case ("Teutoburg
+    Forest"), unless _DISPLAY_NAMES
     gives that map another name ("Jamyla's Grove"). The technical name is
     returned unchanged.
     """
-    prefix = r"^tdm[-_]map[-_]id[-_]\d+[-_]"
+    prefix = r"^(?:tdm|ctf)[-_]map[-_]id[-_]\d+[-_]"
     name = re.sub(prefix, "", technical_name)
     name = re.sub(rf"[-_]{split}$", "", name)
     words = re.sub(r"[-_]+", "-", name)
@@ -140,26 +152,43 @@ def _map_identity(
     )
 
 
-@lru_cache(maxsize=52)
-def _registered_map(map_id: int) -> RecordedMap:
-    """Look up a current map ID and reject IDs outside the approved catalog."""
-    entries = asset_manifest().maps
+@lru_cache(maxsize=104)
+def _registered_map(map_id: int, task: TaskName) -> RecordedMap:
+    """Look up a current map ID in one task's catalog; reject IDs outside it.
+
+    task "tdm" reads Team Deathmatch's manifest and "ctf" Capture the Flag's
+    own. An invalid ID raises ValueError ("recorded map_id must identify an
+    approved TDM map", or "... CTF map").
+    """
+    entries = (asset_manifest() if task == "tdm" else ctf_assets.asset_manifest()).maps
     if type(map_id) is not int or not 0 <= map_id < len(entries):
-        raise ValueError("recorded map_id must identify an approved TDM map")
+        raise ValueError(
+            f"recorded map_id must identify an approved {task.upper()} map"
+        )
     info = entries[map_id]
     return _map_identity(map_id, info.name, info.split)
 
 
 @lru_cache(maxsize=104)
-def _registered_map_by_name(name: str) -> tuple[RecordedMap, int]:
+def _registered_map_by_name(
+    name: str, task: TaskName = "tdm"
+) -> tuple[RecordedMap, int]:
     """Resolve an exact current or approved historical technical name.
 
-    Return the recorded identity and its catalog-family ID separately. Historical
-    map numbers and labels remain unchanged; unknown names raise ValueError.
+    Return the recorded identity and its catalog-family ID separately. task
+    picks the catalog: "tdm" (the default) also accepts Team Deathmatch's
+    approved historical names and aliases, unchanged; "ctf" accepts only
+    Capture the Flag's current names, since that catalog has no history yet.
+    Unknown names raise ValueError.
     """
+    if task == "ctf":
+        for info in ctf_assets.asset_manifest().maps:
+            if info.name == name:
+                return _registered_map(info.map_id, "ctf"), info.map_id
+        raise ValueError("recorded map name conflicts with the approved catalogue")
     for info in asset_manifest().maps:
         if info.name == name:
-            return _registered_map(info.map_id), info.map_id
+            return _registered_map(info.map_id, "tdm"), info.map_id
     for row in map_history():
         if row.info.name == name:
             info = row.info
@@ -175,15 +204,31 @@ def _registered_map_by_name(name: str) -> tuple[RecordedMap, int]:
 
 @lru_cache(maxsize=156)
 def _authored_map(
-    asset_id: str, revision: int, digest: str
+    asset_id: str, revision: int, digest: str, task: TaskName = "tdm"
 ) -> tuple[RecordedMap, MapGeometry] | None:
     """Match an explicit asset name, revision and digest to current or approved old
     sources. Return its recorded name and that exact revision's geometry, or None.
-    Check the current catalog first; load history only when it does not match.
+    task picks the catalog: Team Deathmatch checks its current catalog first and
+    loads history only when it does not match; Capture the Flag has only its
+    current catalog, with no history yet.
     """
+    if task == "ctf":
+        for info in ctf_assets.asset_manifest().maps:
+            source = info.source
+            if (
+                source.asset_id == asset_id
+                and source.revision == revision
+                and source.semantic_digest == digest
+            ):
+                return _registered_map(info.map_id, "ctf"), ctf_assets.map_geometry(
+                    info
+                )
+        return None
     map_id = approved_map_id(asset_id, digest)
     if map_id is not None and revision == asset_manifest().maps[map_id].source.revision:
-        return _registered_map(map_id), map_geometry(asset_manifest().maps[map_id])
+        return _registered_map(map_id, "tdm"), map_geometry(
+            asset_manifest().maps[map_id]
+        )
     for row in map_history():
         source = row.info.source
         if (
@@ -207,55 +252,110 @@ def _authored_map(
     return None
 
 
-def _geometry_matches(
-    config: ResolvedEnvConfigV1 | ResolvedEnvConfigV2, geometry: MapGeometry
-) -> bool:
-    """Compare a recorded config with one exact packaged geometry on the host.
+class MapLayout(NamedTuple):
+    """A map's mode and geometry, for checking a config that has no resolved record.
 
-    Check TDM mode, dimensions, every ordered float32 obstacle row and both
-    ordered spawn banks. Roster and other rules do not change map identity.
-    Neither immutable input is changed; this does not simulate or read files.
+    Attributes
+    ----------
+    task_mode : int
+        The config's EnvConfig.task_mode, which picks the map registry (Team
+        Deathmatch's or Capture the Flag's), as a resolved record's does.
+    map_width, map_height : float
+        World-space map dimensions.
+    obstacles : tuple[tuple[float, ...], ...]
+        Ordered obstacle rows: type, x, y, radius, width, height, angle in
+        radians and activity, each as its float32 value.
+    team_spawn_pad_positions : tuple[tuple[tuple[float, ...], ...], ...]
+        Team A then Team B's ordered (x, y) spawn banks, as float32 values.
+
+    Notes
+    -----
+    It holds no rules: a map's identity is its mode's registry entry and its
+    geometry. Flag homes are not map geometry. evaluation_conditions builds it
+    from an EnvConfig. Immutable and hashable, so registered_map_metadata can
+    cache it; two modes' layouts of one map differ in task_mode, so they never
+    share a cached answer.
     """
-    actual_obstacles = tuple(
-        (
-            float(row.obstacle_type_id),
-            row.x,
-            row.y,
-            row.radius,
-            row.width,
-            row.height,
-            row.theta,
-            float(row.is_active),
+
+    task_mode: int
+    map_width: float
+    map_height: float
+    obstacles: tuple[tuple[float, ...], ...]
+    team_spawn_pad_positions: tuple[tuple[tuple[float, ...], ...], ...]
+
+
+def _geometry_matches(
+    config: ResolvedEnvConfigV1
+    | ResolvedEnvConfigV2
+    | ResolvedEnvConfigCaptureTheFlagV3
+    | MapLayout,
+    geometry: MapGeometry,
+    *,
+    mode: int,
+) -> bool:
+    """Compare a recorded config or a layout with one registry's packaged geometry.
+
+    mode is the registry's Core mode (TASK_MODES: 1 for Team Deathmatch, 3 for
+    Capture the Flag). The record's or layout's task_mode must equal it, so a
+    Team Deathmatch-only path refuses a Capture the Flag layout. Then check
+    dimensions, every ordered float32 obstacle row and both ordered spawn banks.
+    Roster and other rules do not change map identity. Neither immutable input
+    is changed; this does not simulate or read files.
+    """
+    if config.task_mode != mode:
+        return False
+    if not isinstance(config, MapLayout):
+        config = MapLayout(
+            config.task_mode,
+            config.map_width,
+            config.map_height,
+            tuple(
+                (
+                    float(row.obstacle_type_id),
+                    row.x,
+                    row.y,
+                    row.radius,
+                    row.width,
+                    row.height,
+                    row.theta,
+                    float(row.is_active),
+                )
+                for row in config.obstacle_slots
+            ),
+            config.team_spawn_pad_positions,
         )
-        for row in config.obstacle_slots
-    )
-    expected_obstacles = tuple(_float32(row) for row in geometry.obstacles)
-    expected_pads = tuple(
-        tuple(_float32(point) for point in team)
-        for team in geometry.team_spawn_pad_positions
-    )
-    return (
-        config.task_mode == 1
-        and config.map_width == geometry.map_width
-        and config.map_height == geometry.map_height
-        and actual_obstacles == expected_obstacles
-        and config.team_spawn_pad_positions == expected_pads
+    return config == MapLayout(
+        mode,
+        geometry.map_width,
+        geometry.map_height,
+        tuple(_float32(row) for row in geometry.obstacles),
+        tuple(
+            tuple(_float32(point) for point in team)
+            for team in geometry.team_spawn_pad_positions
+        ),
     )
 
 
 @lru_cache(maxsize=128)
 def registered_map_metadata(
-    map_id: int, config: ResolvedEnvConfigV1 | ResolvedEnvConfigV2
+    map_id: int,
+    config: ResolvedEnvConfigV1
+    | ResolvedEnvConfigV2
+    | ResolvedEnvConfigCaptureTheFlagV3
+    | MapLayout,
 ) -> tuple[AggregationKeyV1, ...]:
     """Verify a declared map's geometry and return stable recording keys.
 
     Parameters
     ----------
     map_id : int
-        Current approved integer map ID.
-    config : ResolvedEnvConfigV1 | ResolvedEnvConfigV2
+        Current approved integer map ID in the record's own mode's catalog
+        (Team Deathmatch's or Capture the Flag's).
+    config : ResolvedEnvConfigV1 | ResolvedEnvConfigV2 |
+    ResolvedEnvConfigCaptureTheFlagV3 | MapLayout
         Frozen resolved config for the actual episode (V2 records the Red Zone
-        depth, which does not affect map geometry).
+        depth, which does not affect map geometry; V3 is Capture the Flag's), or
+        the episode's MapLayout, which evaluation uses for configs of any mode.
 
     Returns
     -------
@@ -266,8 +366,9 @@ def registered_map_metadata(
     Raises
     ------
     ValueError
-        The map ID is invalid, the task is not TDM, or dimensions,
-        ordered obstacle slots or ordered spawn banks differ from the asset.
+        The map ID is invalid, the record's mode has no map registry (only Team
+        Deathmatch and Capture the Flag have one), or dimensions, ordered
+        obstacle slots or ordered spawn banks differ from the mode's asset.
 
     Notes
     -----
@@ -275,9 +376,16 @@ def registered_map_metadata(
         order; it does not accept an exchanged bank by guessing a source relation.
         Roster and other non-geometry rules do not establish or change map identity.
     """
-    identity = _registered_map(map_id)
-    geometry = map_geometry(asset_manifest().maps[map_id])
-    if not _geometry_matches(config, geometry):
+    # The record's own mode picks the registry. A mode with none (neutral, King
+    # of the Hills) is checked against Team Deathmatch's, whose mode it fails.
+    task = task_for_mode(config.task_mode) or "tdm"
+    identity = _registered_map(map_id, task)
+    geometry = (
+        map_geometry(asset_manifest().maps[map_id])
+        if task == "tdm"
+        else ctf_assets.map_geometry(ctf_assets.asset_manifest().maps[map_id])
+    )
+    if not _geometry_matches(config, geometry, mode=TASK_MODES[task]):
         raise ValueError("recorded map_id does not match the episode geometry")
     return (
         AggregationKeyV1(name="map_id", value=str(map_id)),
@@ -289,13 +397,17 @@ def registered_map_metadata(
 
 def _snapshot_map_metadata(  # pyright: ignore[reportUnusedFunction]
     map_id: int,
-    config: ResolvedEnvConfigV1 | ResolvedEnvConfigV2,
+    config: ResolvedEnvConfigV1
+    | ResolvedEnvConfigV2
+    | ResolvedEnvConfigCaptureTheFlagV3
+    | MapLayout,
     declared: Mapping[str, Any],
 ) -> tuple[AggregationKeyV1, ...]:
     """Verify one pinned map revision without replacing it with today's catalog.
 
     The private tournament bridge supplies serialized TDMMapInfo and the actual
-    source configuration, before any spawn exchange. Require an approved current
+    source configuration (a resolved record or a MapLayout), before any spawn
+    exchange. Require an approved current
     or historical source, exact name/ID/split and exact geometry. Return the same
     recording keys as registered_map_metadata. Invalid evidence raises ValueError;
     no files, model calls or simulator work occur here.
@@ -310,7 +422,7 @@ def _snapshot_map_metadata(  # pyright: ignore[reportUnusedFunction]
         or approved[0].map_id != map_id
         or approved[0].technical_name != info.name
         or approved[0].split != info.split
-        or not _geometry_matches(config, approved[1])
+        or not _geometry_matches(config, approved[1], mode=TASK_MODES["tdm"])
     ):
         raise ValueError("snapshot map identity does not match its approved geometry")
     return (
@@ -322,12 +434,15 @@ def _snapshot_map_metadata(  # pyright: ignore[reportUnusedFunction]
 
 
 @lru_cache(maxsize=128)
-def _recorded_map(bindings: tuple[tuple[str, str], ...], layout: str) -> RecordedMap:
+def _recorded_map(
+    bindings: tuple[tuple[str, str], ...], layout: str, task: TaskName
+) -> RecordedMap:
     """Interpret immutable recorded keys without inventing historical identity.
 
-    Explicit registered keys must contain a coherent ID, name and split. Custom
-    keys cannot also claim registered metadata. Older free-form names remain
-    descriptive only. Invalid explicit claims raise ValueError.
+    Explicit registered keys must contain a coherent ID, name and split, read
+    in task's catalog (the record's own mode). Custom keys cannot also claim
+    registered metadata. Older free-form names remain descriptive only.
+    Invalid explicit claims raise ValueError.
     """
     metadata = dict(bindings)
     origin = metadata.get("map_origin")
@@ -347,7 +462,7 @@ def _recorded_map(bindings: tuple[tuple[str, str], ...], layout: str) -> Recorde
             map_id = int(metadata["map_id"])
         except ValueError as error:
             raise ValueError("recorded map_id must be an integer") from error
-        result, _ = _registered_map_by_name(metadata["map_name"])
+        result, _ = _registered_map_by_name(metadata["map_name"], task)
         if map_id != result.map_id or metadata["map_split"] != result.split:
             raise ValueError("recorded map name or split conflicts with its map_id")
         return result
@@ -366,14 +481,16 @@ def _recorded_map(bindings: tuple[tuple[str, str], ...], layout: str) -> Recorde
 
 def _declared_source_geometry(
     context: EvaluationEpisodeContext,
-) -> ResolvedEnvConfigV1 | ResolvedEnvConfigV2:
+) -> ResolvedEnvConfigV1 | ResolvedEnvConfigV2 | ResolvedEnvConfigCaptureTheFlagV3:
     """Return source-order geometry only for an explicit verified spawn marker.
 
     Older records without the namespaced marker keep their exact bank order.
-    New markers require a source-content ID and choice 0 or 1. Choice 1 exchanges
-    both complete banks for identity checking only; the replay's actual config
-    stays unchanged. This checks a declared map relationship, not an unspecified
-    geometry match. Writer creation separately verifies full source content.
+    New markers require a source-content ID and choice 0 or 1. Choice 1 reverses
+    the team axis of every recorded SPAWN_EXCHANGE_FIELDS field (both complete
+    banks, and the flag homes where the record has them) for identity checking
+    only; the replay's actual config stays unchanged. This checks a declared map
+    relationship, not an unspecified geometry match. Writer creation separately
+    verifies full source content.
     """
     names = {"marl_bgs.spawn_locations", "marl_bgs.source_config_id"}
     rows = tuple(row for row in context.aggregation_keys if row.name in names)
@@ -394,9 +511,9 @@ def _declared_source_geometry(
         return resolved
     return resolved.model_copy(
         update={
-            "team_spawn_pad_positions": tuple(
-                reversed(resolved.team_spawn_pad_positions)
-            )
+            name: tuple(reversed(getattr(resolved, name)))
+            for name in SPAWN_EXCHANGE_FIELDS
+            if name in type(resolved).model_fields
         }
     )
 
@@ -439,7 +556,9 @@ def recorded_map(context: EvaluationEpisodeContext) -> RecordedMap:
         if row.name in {"map_id", "map_name", "map_split", "map_origin"}
     )
     layout = context.identity.layout
-    result = _recorded_map(bindings, layout.identifier)
+    # The record's own mode picks the catalog, as on the writing side.
+    task = task_for_mode(context.resolved_env_config.task_mode) or "tdm"
+    result = _recorded_map(bindings, layout.identifier, task)
     if not bindings:
         # Older authored recordings already name and fingerprint their source
         # layout. Recognize that explicit identity, never geometry alone.
@@ -448,7 +567,7 @@ def recorded_map(context: EvaluationEpisodeContext) -> RecordedMap:
         )
         if authored is not None:
             result, geometry = authored
-            if not _geometry_matches(source_geometry, geometry):
+            if not _geometry_matches(source_geometry, geometry, mode=TASK_MODES["tdm"]):
                 raise ValueError("recorded source does not match the episode geometry")
         return result
     if result.map_id is None:
@@ -457,20 +576,27 @@ def recorded_map(context: EvaluationEpisodeContext) -> RecordedMap:
         # An explicit source selects one version. A conflicting source cannot
         # borrow another version merely because its geometry would match.
         authored = _authored_map(
-            layout.identifier, layout.version, layout.canonical_digest
+            layout.identifier, layout.version, layout.canonical_digest, task
         )
         if authored is None or authored[0] != result:
             raise ValueError("recorded source identity conflicts with its map metadata")
-        if not _geometry_matches(source_geometry, authored[1]):
+        if not _geometry_matches(source_geometry, authored[1], mode=TASK_MODES[task]):
             raise ValueError("recorded source does not match the episode geometry")
         return result
-    _, map_id = _registered_map_by_name(result.technical_name)
+    _, map_id = _registered_map_by_name(result.technical_name, task)
+    if task == "ctf":
+        ctf_map = ctf_assets.asset_manifest().maps[map_id]
+        if _geometry_matches(
+            source_geometry, ctf_assets.map_geometry(ctf_map), mode=TASK_MODES["ctf"]
+        ):
+            return result
+        raise ValueError("recorded map_id does not match the episode geometry")
     current = asset_manifest().maps[map_id]
     if result.technical_name == current.name and _geometry_matches(
-        source_geometry, map_geometry(current)
+        source_geometry, map_geometry(current), mode=TASK_MODES["tdm"]
     ):
         return result
     historical = map_history()[map_id]
-    if _geometry_matches(source_geometry, historical.geometry):
+    if _geometry_matches(source_geometry, historical.geometry, mode=TASK_MODES["tdm"]):
         return result
     raise ValueError("recorded map_id does not match the episode geometry")

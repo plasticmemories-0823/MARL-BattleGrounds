@@ -32,6 +32,7 @@ from marl_battlegrounds.evaluation._replays.pov import (
     ActorPovAxisMappingV1,
     ActorPovAxisMappingV2,
     ActorPovAxisMappingV3,
+    ActorPovAxisMappingV4,
     ActorPovPreviousTimestepActionsV1,
     ActorPovSpawnLifecycleV1,
 )
@@ -63,6 +64,28 @@ from marl_battlegrounds.evaluation.models import (
     AgentRespawnedEventV1 as EvaluationAgentRespawnedEventV1,
 )
 from marl_battlegrounds.evaluation.models import (
+    CaptureTheFlagAgentEventBaseV1,
+    CaptureTheFlagCompletedEventV1,
+    EvaluationEpisodeContext,
+    EvaluationEpisodeContextV5,
+    EvaluationEventCaptureTheFlagV1,
+    EvaluationEventV1,
+    EvaluationFrame,
+    EvaluationFrameV1,
+    EvaluationFrameV2,
+    EvaluationFrameV3,
+    EvaluationFrameV4,
+    EvaluationTransition,
+    EvaluationTransitionV1,
+    EvaluationTransitionV2,
+    FlagAutomaticallyReturnedEventV1,
+    FlagCapturedEventV1,
+    FlagDroppedEventV1,
+    FlagPickedUpEventV1,
+    FlagReturnedEventV1,
+    evaluation_context_type,
+)
+from marl_battlegrounds.evaluation.models import (
     ChargePhaseDisplacementEventV1 as EvaluationChargePhaseDisplacementEventV1,
 )
 from marl_battlegrounds.evaluation.models import (
@@ -73,16 +96,6 @@ from marl_battlegrounds.evaluation.models import (
 )
 from marl_battlegrounds.evaluation.models import (
     CooldownStartedEventV1 as EvaluationCooldownStartedEventV1,
-)
-from marl_battlegrounds.evaluation.models import (
-    EvaluationEpisodeContext,
-    EvaluationEventV1,
-    EvaluationFrame,
-    EvaluationFrameV1,
-    EvaluationFrameV2,
-    EvaluationFrameV3,
-    EvaluationTransitionV1,
-    evaluation_context_type,
 )
 from marl_battlegrounds.evaluation.models import (
     HealthRegeneratedEventV1 as EvaluationHealthRegeneratedEventV1,
@@ -180,6 +193,9 @@ from marl_battlegrounds.rendering.scene import (
     AuraFieldSceneV2,
     AuraRecipientModifierSceneV2,
     BattlefieldSceneV2,
+    CaptureTheFlagCompletedEventV2,
+    CaptureTheFlagFlagSceneV1,
+    CaptureTheFlagSceneV1,
     ChargePhaseDisplacementEventV2,
     ClassAuraMechanicSceneV2,
     ClassMechanicsSceneV2,
@@ -187,6 +203,11 @@ from marl_battlegrounds.rendering.scene import (
     CombatCountdownResetEventV2,
     CooldownReadyEventV2,
     CooldownStartedEventV2,
+    FlagAutomaticallyReturnedEventV2,
+    FlagCapturedEventV2,
+    FlagDroppedEventV2,
+    FlagPickedUpEventV2,
+    FlagReturnedEventV2,
     HealthRegeneratedEventV2,
     LethalDamageContributionEventV2,
     MapSceneV1,
@@ -221,7 +242,9 @@ from marl_battlegrounds.rendering.scene import (
     VisualAgentPhaseTrajectoryV2,
     VisualEventBatchV2,
     VisualEventV2,
+    VisualFlagTrajectoryV1,
     VisualTeamAnchorV2,
+    capture_the_flag_flag_state,
 )
 from marl_battlegrounds.rendering.vocabulary import (
     status_sort_key,
@@ -999,6 +1022,10 @@ class _SharedObsSourceMaterialProjection:
             ActorPovAxisMappingV1,
             ActorPovAxisMappingV2,
             ActorPovAxisMappingV3,
+            ActorPovAxisMappingV4,
+        ) or (
+            type(self.axis_mapping) is ActorPovAxisMappingV4
+            and type(self) is not SharedObsSourceMaterialProjectionV3
         ):
             raise ValueError("axis_mapping must be the exact actor POV mapping root.")
         reconstructed_axis = type(self.axis_mapping).model_validate(
@@ -1046,9 +1073,15 @@ class _SharedObsSourceMaterialProjection:
             != self.base_sensor_frame.public_agent_id
         ):
             raise ValueError("SharedObs base-sensor frame and scene do not join.")
+        # A Capture the Flag source pairs projection V3 with axis mapping V4.
+        expected_axis_version = (
+            4
+            if type(self.axis_mapping) is ActorPovAxisMappingV4
+            else self.schema_version
+        )
         if (
             self.base_sensor_frame.schema_version != self.schema_version
-            or self.axis_mapping.schema_version != self.schema_version
+            or self.axis_mapping.schema_version != expected_axis_version
         ):
             raise ValueError(
                 "SharedObs projection, frame and axes must use the same schema"
@@ -1218,7 +1251,8 @@ class SharedObsSourceMaterialProjectionV3(_SharedObsSourceMaterialProjection):
     Attributes
     ----------
     axis_mapping : ActorPovAxisMappingV3
-        Exact ActorPovAxisMappingV3 for this schema.
+        Exact ActorPovAxisMappingV3 for this schema, or ActorPovAxisMappingV4
+        for a Capture the Flag source.
     base_sensor_frame : SharedObsBaseSensorFrameV3
         Exact SharedObsBaseSensorFrameV3 for the selected recipient.
 
@@ -1229,8 +1263,10 @@ class SharedObsSourceMaterialProjectionV3(_SharedObsSourceMaterialProjection):
 
     Notes
     -----
-    Built from frame V3 of a context V4 recording (SharedObs projection V3). A
-    sibling of V1 and V2. All other fields follow
+    Built from frame V3 of a context V4 recording (SharedObs projection V3), or
+    from a Capture the Flag frame V4 of a context V5 recording, whose axis
+    mapping is then ActorPovAxisMappingV4 (the observation shapes are the
+    same). A sibling of V1 and V2. All other fields follow
     _SharedObsSourceMaterialProjection. This record does not claim to contain
     the composed actor input.
     """
@@ -1263,7 +1299,12 @@ def _validate_projection_inputs(
     for broken structural, temporal or episode joins.
     """
     evaluation_context_type(context)
-    if type(frame) not in (EvaluationFrameV1, EvaluationFrameV2, EvaluationFrameV3):
+    if type(frame) not in (
+        EvaluationFrameV1,
+        EvaluationFrameV2,
+        EvaluationFrameV3,
+        EvaluationFrameV4,
+    ):
         raise TypeError("frame must be the exact EvaluationFrameV1 root.")
     if frame.episode_id != context.identity.episode_id:
         raise ValueError("selected frame must join the context episode.")
@@ -1334,8 +1375,9 @@ def _base_sensor_axis_mapping(
     """Copy recorded public action/observation mappings for one recipient.
 
     context owns the catalog and roster; selected_global_slot is a validated
-    slot in 0..9. Return V3 axes for context schema 4, V2 axes for context
-    schema 3, otherwise historical V1.
+    slot in 0..9. Return V4 axes for context schema 5 (Capture the Flag), V3
+    axes for context schema 4, V2 axes for context schema 3, otherwise
+    historical V1.
     The mapping includes self and unused slots, and leaves world movement
     directions unchanged. No policy input is materialized.
     """
@@ -1359,7 +1401,9 @@ def _base_sensor_axis_mapping(
         selected_global_slot
     ]
     axis_type = (
-        ActorPovAxisMappingV3
+        ActorPovAxisMappingV4
+        if context.schema_version == 5
+        else ActorPovAxisMappingV3
         if context.schema_version == 4
         else ActorPovAxisMappingV2
         if context.schema_version == 3
@@ -1400,8 +1444,9 @@ def _base_sensor_frame(
     frame supplies the selected epoch; selected_global_slot in 0..9 chooses
     the actor, and public_agent_id supplies its already-joined identity. Return
     a version-matched SharedObsBaseSensorFrame (frame V1, V2 or V3 gives base
-    sensor frame V1, V2 or V3), including history/lifecycle records and the V2/V3
-    self index. Do not combine other sources or grant access.
+    sensor frame V1, V2 or V3; a Capture the Flag frame V4, whose observation
+    shapes are frame V3's, gives V3), including history/lifecycle records and
+    the V2/V3 self index. Do not combine other sources or grant access.
     """
     observation = frame.base_observation
     previous = observation.previous_timestep_actions
@@ -1409,13 +1454,17 @@ def _base_sensor_frame(
     mask = frame.action_mask
     frame_type = (
         SharedObsBaseSensorFrameV3
-        if type(frame) is EvaluationFrameV3
+        if type(frame) in (EvaluationFrameV3, EvaluationFrameV4)
         else SharedObsBaseSensorFrameV2
         if type(frame) is EvaluationFrameV2
         else SharedObsBaseSensorFrameV1
     )
     fields: dict[str, int] = {}
-    if type(frame) is EvaluationFrameV2 or type(frame) is EvaluationFrameV3:
+    if (
+        type(frame) is EvaluationFrameV2
+        or type(frame) is EvaluationFrameV3
+        or type(frame) is EvaluationFrameV4
+    ):
         fields = {
             "self_ally_index": frame.base_observation.self_ally_index[
                 selected_global_slot
@@ -1423,7 +1472,7 @@ def _base_sensor_frame(
         }
     return frame_type(
         **fields,
-        schema_version=frame.schema_version,
+        schema_version=3 if type(frame) is EvaluationFrameV4 else frame.schema_version,
         observation_materialization="source_material_only",
         episode_id=frame.episode_id,
         public_agent_id=public_agent_id,
@@ -2120,7 +2169,7 @@ def advance_status_source_evidence_v2(
 def build_status_source_evidence_index_v2(
     context: EvaluationEpisodeContext,
     frames: tuple[EvaluationFrame, ...],
-    transitions: tuple[EvaluationTransitionV1, ...],
+    transitions: tuple[EvaluationTransition, ...],
 ) -> StatusSourceEvidenceIndexV2:
     """Build reusable source-evidence states for a complete recorded trajectory.
 
@@ -2128,10 +2177,11 @@ def build_status_source_evidence_index_v2(
     ----------
     context : EvaluationEpisodeContext
         Exact supported context for the trajectory.
-    frames : tuple of EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frames : tuple of EvaluationFrameV1 to EvaluationFrameV4
         Nonempty exact Python tuple of T+1 coherent frames starting at frame zero.
-    transitions : tuple of EvaluationTransitionV1
-        Exact Python tuple of T transitions joining consecutive frame pairs.
+    transitions : tuple of EvaluationTransitionV1 or EvaluationTransitionV2
+        Exact Python tuple of T transitions joining consecutive frame pairs; V2
+        is a Capture the Flag transition.
 
     Returns
     -------
@@ -2159,8 +2209,8 @@ def build_status_source_evidence_index_v2(
     state = initialize_status_source_evidence_v2(context, frames[0])
     states = [state]
     for transition_index, transition in enumerate(transitions):
-        if type(transition) is not EvaluationTransitionV1:
-            raise TypeError("transitions must contain exact EvaluationTransitionV1.")
+        if type(transition) not in (EvaluationTransitionV1, EvaluationTransitionV2):
+            raise TypeError("transitions must contain exact evaluation transitions.")
         view = EvaluationTransitionViewV1(
             context=context,
             start_frame=frames[transition_index],
@@ -2427,6 +2477,53 @@ def _respawn_waves(
             countdown_steps=frame.snapshot.team_respawn_wave_countdowns[team_index],
         )
         for team_index in range(2)
+    )
+
+
+def _capture_the_flag_scene(
+    context: EvaluationEpisodeContext,
+    frame: EvaluationFrame,
+) -> CaptureTheFlagSceneV1 | None:
+    """Copy both flags and the Capture the Flag settings into a researcher scene.
+
+    Return None for every frame but a Capture the Flag frame V4 (context V5);
+    otherwise copy the snapshot's flag positions, carriers and countdowns and
+    the config record's homes, distances and return ticks, with each state
+    decided by capture_the_flag_flag_state. Nothing is recomputed.
+    """
+    if not isinstance(frame, EvaluationFrameV4) or not isinstance(
+        context, EvaluationEpisodeContextV5
+    ):
+        return None
+    config = context.resolved_env_config
+    snapshot = frame.snapshot
+    flags = tuple(
+        CaptureTheFlagFlagSceneV1(
+            team_index=team_index,
+            team_id=team_index + 1,
+            state=capture_the_flag_flag_state(
+                carried=snapshot.capture_the_flag_flag_carrier_slots[team_index]
+                is not None,
+                countdown_steps=snapshot.capture_the_flag_dropped_flag_countdowns[
+                    team_index
+                ],
+            ),
+            position=snapshot.capture_the_flag_flag_positions[team_index],
+            home_position=config.capture_the_flag_flag_home_positions[team_index],
+            carrier_global_slot=snapshot.capture_the_flag_flag_carrier_slots[
+                team_index
+            ],
+            countdown_steps=snapshot.capture_the_flag_dropped_flag_countdowns[
+                team_index
+            ],
+        )
+        for team_index in range(2)
+    )
+    return CaptureTheFlagSceneV1(
+        flags=(flags[0], flags[1]),
+        capture_distance=config.capture_the_flag_flag_capture_distance,
+        interaction_distance=config.capture_the_flag_flag_interaction_distance,
+        return_steps=config.capture_the_flag_dropped_flag_auto_return_steps,
     )
 
 
@@ -2791,6 +2888,7 @@ def build_evaluation_battlefield_scene_v2(
         selection=selection,
         next_decision_selected_legality=legality,
         observer_visibility=_observer_visibility_projection(context, frame, state),
+        capture_the_flag=_capture_the_flag_scene(context, frame),
     )
 
 
@@ -2888,13 +2986,13 @@ def _build_shared_obs_source_material_projection_v1(
         )
     projection_type = (
         SharedObsSourceMaterialProjectionV3
-        if type(frame) is EvaluationFrameV3
+        if type(frame) in (EvaluationFrameV3, EvaluationFrameV4)
         else SharedObsSourceMaterialProjectionV2
         if type(frame) is EvaluationFrameV2
         else SharedObsSourceMaterialProjectionV1
     )
     projection = cast(type[_SharedObsSourceMaterialProjection], projection_type)(
-        schema_version=frame.schema_version,
+        schema_version=base_sensor_frame.schema_version,
         disclosure_label=_SHARED_OBS_SOURCE_MATERIAL_DISCLOSURE,
         observation_materialization="source_material_only",
         exact_actor_input_export_available=False,
@@ -2923,7 +3021,7 @@ def build_shared_obs_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -2934,7 +3032,8 @@ def build_shared_obs_source_material_projection_v1(
     Returns
     -------
     SharedObsSourceMaterialProjection
-        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3.
+        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3;
+        a Capture the Flag frame V4 gives projection V3 with axis mapping V4.
         Includes the recipient's base sensor frame/scene and ten availability
         cells. Exact composed actor-input export is False.
 
@@ -2968,7 +3067,7 @@ def build_shared_obs_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -2979,7 +3078,8 @@ def build_shared_obs_source_material_projection_v1(
     Returns
     -------
     SharedObsSourceMaterialProjection
-        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3.
+        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3;
+        a Capture the Flag frame V4 gives projection V3 with axis mapping V4.
         Includes the recipient's base sensor frame/scene and ten availability
         cells. Exact composed actor-input export is False.
 
@@ -3013,7 +3113,7 @@ def build_shared_obs_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3024,7 +3124,8 @@ def build_shared_obs_source_material_projection_v1(
     Returns
     -------
     SharedObsSourceMaterialProjection
-        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3.
+        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3;
+        a Capture the Flag frame V4 gives projection V3 with axis mapping V4.
         Includes the recipient's base sensor frame/scene and ten availability
         cells. Exact composed actor-input export is False.
 
@@ -3058,7 +3159,7 @@ def build_shared_obs_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3069,7 +3170,8 @@ def build_shared_obs_source_material_projection_v1(
     Returns
     -------
     SharedObsSourceMaterialProjection
-        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3.
+        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3;
+        a Capture the Flag frame V4 gives projection V3 with axis mapping V4.
         Includes the recipient's base sensor frame/scene and ten availability
         cells. Exact composed actor-input export is False.
 
@@ -3102,7 +3204,7 @@ def build_shared_obs_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3113,7 +3215,8 @@ def build_shared_obs_source_material_projection_v1(
     Returns
     -------
     SharedObsSourceMaterialProjection
-        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3.
+        Version follows frame: frame V1, V2 or V3 gives projection V1, V2 or V3;
+        a Capture the Flag frame V4 gives projection V3 with axis mapping V4.
         Includes the recipient's base sensor frame/scene and ten availability
         cells. Exact composed actor-input export is False.
 
@@ -3201,7 +3304,7 @@ def build_shared_obs_authority_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3243,7 +3346,7 @@ def build_shared_obs_authority_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3285,7 +3388,7 @@ def build_shared_obs_authority_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3327,7 +3430,7 @@ def build_shared_obs_authority_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3368,7 +3471,7 @@ def build_shared_obs_authority_source_material_projection_v1(
     ----------
     context : EvaluationEpisodeContext
         Exact recorded context with execution_information_mode='shared_obs'.
-    frame : EvaluationFrameV1, EvaluationFrameV2 or EvaluationFrameV3
+    frame : EvaluationFrameV1 to EvaluationFrameV4
         Matching exact frame with recorded source-availability values.
     selected_global_slot : int
         Exact Python configured-active recipient slot in 0..9.
@@ -3461,6 +3564,31 @@ def _visual_phase_trajectories_v2(
     return tuple(rows)
 
 
+def _visual_flag_trajectories_v1(
+    view: EvaluationTransitionViewV1,
+) -> tuple[VisualFlagTrajectoryV1, VisualFlagTrajectoryV1] | None:
+    """Pair each flag's start and successor records, or return None outside CTF.
+
+    view supplies both frames; _capture_the_flag_scene copies each one's flags
+    from its snapshot and the config record, so the two ends are recorded
+    facts, never a simulated path. Return Team A's flag, then Team B's.
+    """
+    start = _capture_the_flag_scene(view.context, view.start_frame)
+    successor = _capture_the_flag_scene(view.context, view.successor_frame)
+    if start is None or successor is None:
+        return None
+    team_a, team_b = (
+        VisualFlagTrajectoryV1(
+            team_index=team_index,
+            team_id=team_index + 1,
+            transition_start=start.flags[team_index],
+            successor=successor.flags[team_index],
+        )
+        for team_index in range(2)
+    )
+    return (team_a, team_b)
+
+
 class _VisualEventIdentityV2(TypedDict):
     """Type the three identity fields copied unchanged into every visual event.
 
@@ -3477,8 +3605,26 @@ class _VisualEventIdentityV2(TypedDict):
     """Nonnegative event ordinal copied unchanged within its transition."""
 
 
+class _FlagAgentEventFieldsV2(_VisualEventIdentityV2):
+    """Type the fields shared by the four agent-anchored visual flag events.
+
+    This TypedDict describes a plain dictionary; it performs no runtime
+    validation. The flag team and agent slot are copied unchanged; agent_anchor
+    is the agent's successor anchor.
+    """
+
+    flag_team_index: int
+    """Whose flag: 0 Team A's, 1 Team B's, copied unchanged."""
+    flag_team_id: int
+    """flag_team_index + 1, copied unchanged."""
+    agent_global_slot: int
+    """The acting agent's global slot, copied unchanged."""
+    agent_anchor: VisualAgentAnchorV2
+    """The acting agent's successor anchor."""
+
+
 def _project_visual_event_v2(
-    event: EvaluationEventV1,
+    event: EvaluationEventV1 | EvaluationEventCaptureTheFlagV1,
     *,
     trajectory_by_slot: dict[int, VisualAgentPhaseTrajectoryV2],
     public_agent_id_by_global_slot: tuple[str, ...],
@@ -3748,6 +3894,40 @@ def _project_visual_event_v2(
             outcome=event.outcome,
             completion_basis=event.completion_basis,
         )
+    if isinstance(event, CaptureTheFlagAgentEventBaseV1):
+        flag_agent: _FlagAgentEventFieldsV2 = {
+            **identity,
+            "flag_team_index": event.flag_team_index,
+            "flag_team_id": event.flag_team_id,
+            "agent_global_slot": event.agent_global_slot,
+            "agent_anchor": anchor(event.agent_global_slot, "successor"),
+        }
+        if type(event) is FlagReturnedEventV1:
+            return FlagReturnedEventV2(**flag_agent)
+        if type(event) is FlagPickedUpEventV1:
+            return FlagPickedUpEventV2(
+                **flag_agent, picked_up_from=event.picked_up_from
+            )
+        if type(event) is FlagCapturedEventV1:
+            return FlagCapturedEventV2(
+                **flag_agent,
+                previous_score=event.previous_score,
+                successor_score=event.successor_score,
+            )
+        if type(event) is FlagDroppedEventV1:
+            return FlagDroppedEventV2(**flag_agent)
+    if type(event) is FlagAutomaticallyReturnedEventV1:
+        return FlagAutomaticallyReturnedEventV2(
+            **identity,
+            flag_team_index=event.flag_team_index,
+            flag_team_id=event.flag_team_id,
+        )
+    if type(event) is CaptureTheFlagCompletedEventV1:
+        return CaptureTheFlagCompletedEventV2(
+            **identity,
+            outcome=event.outcome,
+            completion_basis=event.completion_basis,
+        )
     raise TypeError(f"unsupported canonical event type: {type(event).__name__}.")
 
 
@@ -3765,7 +3945,8 @@ def build_visual_event_batch_v2(
     -------
     VisualEventBatchV2
         Every canonical event once, in unchanged order, plus phase trajectories
-        for configured agents. Unused actor rejections remain non-spatial cues.
+        for configured agents and, in Capture the Flag, both flags' start and
+        successor records. Unused actor rejections remain non-spatial cues.
 
     Raises
     ------
@@ -3813,6 +3994,7 @@ def build_visual_event_batch_v2(
             )
             for event in view.transition.events
         ),
+        flag_trajectories=_visual_flag_trajectories_v1(view),
     )
 
 

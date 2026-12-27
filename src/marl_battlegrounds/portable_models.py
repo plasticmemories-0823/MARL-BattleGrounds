@@ -85,6 +85,19 @@ if TYPE_CHECKING:
 PORTABLE_MODEL_FORMAT = "marl-bgs-portable-model"
 PORTABLE_MODEL_FORMAT_VERSION = 1
 PLATFORMS = ("cpu", "cuda", "rocm", "tpu")
+TARMAC_REFUSAL = (
+    "TarMAC actors exchange messages, so they cannot be saved as a portable "
+    "model file yet; share or load the actor folder (load_system, opponent "
+    "pools, tournaments)"
+)
+"""Why export_model refuses a TarMAC actor: format 1 runs each actor alone."""
+
+HAPPO_REFUSAL = (
+    "HAPPO trains one actor per class or slot, and format 1 holds one set of "
+    "weights; share or load the actor folder (load_system, opponent pools, "
+    "tournaments)"
+)
+"""Why export_model refuses a HAPPO actor: format 1 holds one set of weights."""
 
 _PARTS = (
     "model.json",
@@ -104,6 +117,7 @@ _TEACHER_KINDS = {
     "ff_ippo": "log_probabilities",
     "qmix": "action_values",
     "pqn_vdn": "action_values",
+    "pqn_iql": "action_values",
 }
 
 
@@ -119,8 +133,10 @@ class PortableModel:
         Lowercase hex SHA-256 of the whole file.
     model : dict[str, Any]
         Parsed ``model.json``. Keys include ``format``, ``format_version``,
-        ``game_mode``, ``method``, ``display_name``, ``training_step`` (int, or
-        None for a file made from a Policy), ``checkpoint_id``,
+        ``game_mode`` (the mode the model was trained in, ``"tdm"`` or
+        ``"ctf"``; always ``"tdm"`` for a file made from a Policy), ``method``,
+        ``display_name``, ``training_step`` (int, or None for a file made from a
+        Policy), ``checkpoint_id``,
         ``inference_digest``, ``actor_digest``, ``inputs``, ``memory``,
         ``weights``, ``outputs``, ``platforms`` and ``parts`` (part name to
         SHA-256).
@@ -660,7 +676,7 @@ def _portable_sampling(  # pyright: ignore[reportUnusedFunction] - Read by sampl
     {"deterministic", "stochastic"} or None
         "stochastic" for the PPO families (mappo, ippo, ff_mappo, ff_ippo),
         whose programs sample from their log-probabilities with the agent's
-        key; "deterministic" for qmix and pqn_vdn, whose programs choose
+        key; "deterministic" for qmix, pqn_vdn and pqn_iql, whose programs choose
         greedily and ignore the key (see ``_builtin_decide``). None for a file
         made from a Policy, a wrapped or copied hook, and any other method.
 
@@ -828,7 +844,7 @@ def _finish(
 
 
 class _PQNRow:
-    """Build PQN-VDN's per-agent network: PQNNetwork's shared path, any slot count."""
+    """Build PQN-VDN and PQN-IQL's shared per-agent network for any slot count."""
 
     @staticmethod
     @functools.cache
@@ -878,12 +894,16 @@ class _PQNRow:
                         epsilon=_BATCH_NORM_EPSILON,
                     )(value, mask=None)
 
-                x = normalize(x)
+                x = (
+                    nn.LayerNorm(epsilon=_LAYER_NORM_EPSILON)(x)
+                    if normalization == "all_layer_norm"
+                    else normalize(x)
+                )
                 for _ in range(2):
                     hidden = nn.Dense(PQN_HIDDEN_SIZE)(x)
                     x = nn.relu(
                         nn.LayerNorm(epsilon=_LAYER_NORM_EPSILON)(hidden)
-                        if normalization == "layer_norm"
+                        if normalization in ("layer_norm", "all_layer_norm")
                         else normalize(hidden)
                     )
 
@@ -1001,7 +1021,7 @@ def _builtin_decide(method: str, settings: Mapping[str, Any]) -> _Decide:
 
         return qmix
 
-    if method == "pqn_vdn":
+    if method in ("pqn_vdn", "pqn_iql"):
         from marl_battlegrounds.baselines.qmix import greedy_actions
         from marl_battlegrounds.core.types import AGENT_FEATURE_CLASS_ID
 
@@ -1014,7 +1034,7 @@ def _builtin_decide(method: str, settings: Mapping[str, Any]) -> _Decide:
             mask: ActionMask,
             key: Array,
         ) -> tuple[ActorAction, tuple[Array, ...], Array]:
-            """Choose one greedy PQN-VDN action; an unused slot gets zero memory."""
+            """Choose one greedy PQN-VDN or PQN-IQL action; unused slots stay zero."""
             del key
             # A roster member (alive or dead) has a class; an unused slot's view is
             # all zero.
@@ -1126,7 +1146,7 @@ def _export_program(
         variables = jax.tree.unflatten(weight_def, list(flat_weights))
         actors = jax.tree.unflatten(actor_def, list(actor_leaves))
         masks = jax.tree.unflatten(mask_def, list(mask_leaves))
-        keys = cast(Array, jax.random.wrap_key_data(key_data, impl="threefry2x32"))
+        keys = jax.random.wrap_key_data(key_data, impl="threefry2x32")
 
         def agent(
             carry: tuple[Array, ...],
@@ -1211,13 +1231,18 @@ def _write(path: Path, model: dict[str, Any], parts: dict[str, bytes]) -> Path:
     return path
 
 
-def _base_model(display_name: str) -> dict[str, Any]:
-    """Return the model.json fields every portable file shares."""
+def _base_model(display_name: str, game_mode: str = "tdm") -> dict[str, Any]:
+    """Return the model.json fields every portable file shares.
+
+    game_mode names the mode the model was trained in ("tdm" or "ctf"). It is a
+    label: every mode shares one input layout, so the program does not depend on
+    it. A file made from a Policy keeps "tdm", because a Policy names no mode.
+    """
     actor_rows, mask_rows, _, _ = _input_rows()
     return {
         "format": PORTABLE_MODEL_FORMAT,
         "format_version": PORTABLE_MODEL_FORMAT_VERSION,
-        "game_mode": "tdm",
+        "game_mode": game_mode,
         "display_name": display_name,
         "jax_version": jax.__version__,
         "threefry_partitionable": bool(
@@ -1302,6 +1327,7 @@ def _shareable_description(raw: bytes) -> bytes:
 def _export_builtin(folder: Path, path: Path) -> Path:
     """Export a saved built-in actor folder (see export_model)."""
     from marl_battlegrounds.training._checkpoint_metadata import (
+        _actor_greedy,  # pyright: ignore[reportPrivateUsage]
         _actor_input_scale,  # pyright: ignore[reportPrivateUsage]
         _actor_normalization,  # pyright: ignore[reportPrivateUsage]
         _actor_parameter_sharing,  # pyright: ignore[reportPrivateUsage]
@@ -1320,11 +1346,32 @@ def _export_builtin(folder: Path, path: Path) -> Path:
     if details.get("kind") != "actor":
         raise ValueError(f"{folder} is not a saved actor folder")
     method = _schema_method(details["schemas"])
+    if method == "tarmac":
+        raise ValueError(f"{folder}: {TARMAC_REFUSAL}")
+    if method == "happo":
+        raise ValueError(f"{folder}: {HAPPO_REFUSAL}")
     sharing = _actor_parameter_sharing(details)
     if sharing != "all":
         raise ValueError(
             f"{folder} was trained with parameter_sharing={sharing!r}; format 1 "
             "exports only actors whose agents share one set of weights"
+        )
+    if _actor_greedy(details):
+        raise ValueError(
+            f"{folder} plays its most likely action; format 1 PPO models always "
+            "sample, so share or load the actor folder instead"
+        )
+    if details.get("agent_model") is not None:
+        raise ValueError(
+            f"{folder} was trained with an agent model (PPOConfig.agent_model); "
+            "format 1 exports do not carry agent-model encoders, so share or load "
+            "the actor folder instead"
+        )
+    if details.get("hypermarl") is not None:
+        raise ValueError(
+            f"{folder} was trained with HyperMARL (PPOConfig.hypermarl); format 1 "
+            "exports do not carry hypernetwork heads, so share or load the actor "
+            "folder instead"
         )
     settings = {
         "input_scale": _actor_input_scale(details),
@@ -1340,7 +1387,13 @@ def _export_builtin(folder: Path, path: Path) -> Path:
     actor = _restore_arrays(folder / "actor", template, None)
     if tree_digest(actor) != details["actor_digest"]:
         raise ValueError(f"{folder}: restored weights do not match the actor digest")
-    hidden = {"mappo": 128, "ippo": 128, "qmix": 256, "pqn_vdn": 512}.get(method)
+    hidden = {
+        "mappo": 128,
+        "ippo": 128,
+        "qmix": 256,
+        "pqn_vdn": 512,
+        "pqn_iql": 512,
+    }.get(method)
     memory = {"memory": np.zeros((hidden,), np.float32)} if hidden else {}
     # The program depends only on the family, its settings and the weight
     # layout, so every save of one model shares it; export it once.
@@ -1352,10 +1405,14 @@ def _export_builtin(folder: Path, path: Path) -> Path:
         exported = _export_program(decide, actor, memory, _NUM_ACTIONS)
         _BUILTIN_PROGRAMS[program_key] = bytes(exported.serialize())
     metadata = details.get("metadata", {})
+    # Only actors of other modes name their task. A PPO or QMIX actor saved
+    # before they did still shows its mode by its training-state version.
+    other_mode = details["schemas"].get("training_state", 2) > 2
+    game_mode = metadata.get("task", "ctf" if other_mode else "tdm")
     display = metadata.get("display_name") or method
     raw = _shareable_description((folder / "actor_details.json").read_bytes())
     model = {
-        **_base_model(_public(str(display))),
+        **_base_model(_public(str(display)), game_mode),
         "method": method,
         "training_step": metadata.get("env_steps"),
         "checkpoint_id": json.loads(raw)["checkpoint_id"],
@@ -1452,7 +1509,8 @@ def export_model(source: Policy | str | Path, path: str | Path) -> Path:
     ----------
     source : Policy, str or Path
         Either a saved built-in actor folder (recurrent or feedforward MAPPO
-        or IPPO, QMIX or PQN-VDN) or a JAX ``Policy``: a per-agent function
+        or IPPO, QMIX, PQN-VDN or PQN-IQL) or a JAX ``Policy``: a per-agent
+        function
         ``apply(variables, carry, actor_input, action_mask, key)`` with fixed
         memory shapes. A Policy's ``variables`` and ``initial_carry`` become
         the file's weights and starting memory.
@@ -1470,8 +1528,15 @@ def export_model(source: Policy | str | Path, path: str | Path) -> Path:
     ValueError
         The folder is not a saved actor, its weights or digest do not match,
         it was trained with ``parameter_sharing`` other than ``"all"`` (format
-        1 has no per-slot or per-class weights), or the Policy runs on the
-        host (for example a language-model team).
+        1 has no per-slot or per-class weights), it is a TarMAC actor
+        (TARMAC_REFUSAL: "TarMAC actors exchange messages, so they cannot be
+        saved as a portable model file yet; share or load the actor folder
+        (load_system, opponent pools, tournaments)"), it is a HAPPO actor
+        (HAPPO_REFUSAL: it holds one set of weights per class or slot), it is
+        a greedy PPO actor (format 1 PPO models always sample), it was trained
+        with ``PPOConfig.agent_model`` or ``PPOConfig.hypermarl`` (format 1
+        exports do not carry agent-model encoders or hypernetwork heads), or
+        the Policy runs on the host (for example a language-model team).
     TypeError
         source is neither a Policy nor a folder path.
     OSError
@@ -1513,5 +1578,5 @@ def export_model(source: Policy | str | Path, path: str | Path) -> Path:
     if isinstance(source, Policy):
         return _export_policy(source, target)
     if isinstance(cast(object, source), (str, Path)):
-        return _export_builtin(Path(source), target)
+        return _export_builtin(Path(source).expanduser().absolute(), target)
     raise TypeError("export_model needs a Policy or a saved actor folder")

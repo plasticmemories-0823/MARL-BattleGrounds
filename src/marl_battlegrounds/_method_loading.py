@@ -262,15 +262,57 @@ def _reference_key(reference: str) -> str:
     return str(_directory(path).resolve())
 
 
+def load_saved_actor(path: str | Path) -> System:
+    """Load one saved actor from a portable model file or an actor folder.
+
+    Parameters
+    ----------
+    path : str or Path
+        A portable model file, or an actor export or complete learner
+        checkpoint folder.
+
+    Returns
+    -------
+    System
+        The frozen team, from ``load_portable_model`` for a portable model
+        file and from ``load_system`` for anything else.
+
+    Raises
+    ------
+    ValueError, OSError
+        The chosen loader cannot read ``path``; its own message is kept.
+
+    Notes
+    -----
+    Host-only, and the one owner of this choice. Both loaders check the saved
+    digests before they return.
+    """
+    from marl_battlegrounds.portable_models import (
+        is_portable_model_file,
+        load_portable_model,
+    )
+
+    if is_portable_model_file(path):
+        return load_portable_model(path)
+    from marl_battlegrounds.training.checkpoints import load_system
+
+    return load_system(path)
+
+
 def load_method(reference: str) -> Policy | System:
     """Turn one method reference string into a Policy or System, unfrozen.
 
     Parameters
     ----------
     reference : str
-        Checked in this order. A built-in Policy name ("random", "tdm-alpha",
-        "tdm-beta" or "tdm-gamma", as ``policy`` defines them) gives that
-        Policy. A bare module:function invokes that factory, even beside a folder
+        Checked in this order. A built-in Policy name (recommended for new
+        work: ``"random"``, ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``,
+        ``"tdm-gamma-v2"`` or ``"tdm-delta"``, which find their way around
+        obstacles better; deprecated for new work and kept only to reproduce
+        earlier experiments and the packaged scenarios: ``"tdm-alpha"``,
+        ``"tdm-beta"`` and ``"tdm-gamma"``, which emit one ``FutureWarning``
+        per process as ``policy`` defines them) gives that Policy. A bare
+        module:function invokes that factory, even beside a folder
         with the same name. A released model comes next: a local folder in the
         released layout (``steps.csv`` and ``config.json``, for example after
         ``hf download --local-dir``), optionally with an ``@`` step; then, when
@@ -362,19 +404,12 @@ def load_method(reference: str) -> Policy | System:
         value = load_factory(reference)
     elif kind in ("artifact", "released"):
         path = Path(reference).expanduser() if model_file is None else model_file
-        portable = model_file is not None
-        if not portable and path.is_file():
-            from marl_battlegrounds.portable_models import is_portable_model_file
-
-            portable = is_portable_model_file(path)
-        if portable:
+        if model_file is None:
+            value = load_saved_actor(path)
+        else:
             from marl_battlegrounds.portable_models import load_portable_model
 
             value = load_portable_model(path)
-        else:
-            from marl_battlegrounds.training.checkpoints import load_system
-
-            value = load_system(path)
     else:
         from marl_battlegrounds.released_models import (
             _full_name_hint,  # pyright: ignore[reportPrivateUsage]
@@ -458,11 +493,12 @@ def _read_reference_identity(reference: str) -> dict[str, Any]:
 
     if kind == "builtin":
         from marl_battlegrounds.evaluation.policy_execution import (
+            Policy,
+            builtin_controller_apply,
             controller_identity,
-            policy,
         )
 
-        chosen = policy(reference)
+        chosen = Policy(reference, builtin_controller_apply(reference))
         return {
             "kind": "builtin",
             "name": reference,

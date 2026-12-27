@@ -12,10 +12,10 @@ authors:
     family-names: "Altmann"
   - given-names: "Ignacio"
     family-names: "Carlucho"
-version: "1.0.4"
-date-released: "2026-11-08"
+version: "1.1.0"
+date-released: "2026-12-24"
 license: "Apache-2.0"
-repository-code: "https://github.com/arm-2-lab/MARL-BattleGrounds"
+repository-code: "https://github.com/Ulixes-8/MARL-BattleGrounds"
 url: "https://marl-battlegrounds.com"
 abstract: "The JAX-native Benchmark for Heterogeneous and Competitive Multi-agent Reinforcement Learning: built from scratch by researchers, for researchers."
 keywords:

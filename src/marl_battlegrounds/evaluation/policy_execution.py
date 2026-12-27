@@ -16,8 +16,10 @@ their JAX opponents remain batched. Privileged training state stays separate.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from numbers import Integral
@@ -33,6 +35,29 @@ from jax.core import Tracer
 from marl_battlegrounds.core.types import AGENT_FEATURE_CLASS_ID, Action, ActionMask
 from marl_battlegrounds.evaluation.host_evidence import team_scope
 from marl_battlegrounds.evaluation.models import canonical_digest_sha256
+from marl_battlegrounds.modes.team_deathmatch.bots.alpha import (
+    reactive_tdm_alpha_controller_descriptor,
+    reactive_tdm_alpha_policy,
+)
+from marl_battlegrounds.modes.team_deathmatch.bots.beta import (
+    reactive_tdm_beta_controller_descriptor,
+    reactive_tdm_beta_policy,
+)
+from marl_battlegrounds.modes.team_deathmatch.bots.fast_bots import (
+    FAST_TDM_BOT_NAMES,
+    fast_tdm_alpha_controller_descriptor,
+    fast_tdm_alpha_policy,
+    fast_tdm_beta_controller_descriptor,
+    fast_tdm_beta_policy,
+    fast_tdm_delta_controller_descriptor,
+    fast_tdm_delta_policy,
+    fast_tdm_gamma_controller_descriptor,
+    fast_tdm_gamma_policy,
+)
+from marl_battlegrounds.modes.team_deathmatch.bots.gamma import (
+    reactive_tdm_gamma_controller_descriptor,
+    reactive_tdm_gamma_policy,
+)
 
 # Private System adapter fields are shared only by their owning module's helpers.
 # pyright: reportPrivateUsage=false
@@ -43,24 +68,16 @@ from marl_battlegrounds.policies.actor import (
     ActorAction,
     build_joint_action_from_actor_actions,
 )
+from marl_battlegrounds.policies.fast_navigation import (
+    FastNavigationTables,
+    load_installed_tdm_navigation_tables,
+)
 from marl_battlegrounds.policies.input import (
     ActorInput,
     Observations,
     build_team_actor_input,
 )
 from marl_battlegrounds.policies.random_valid import random_policy
-from marl_battlegrounds.policies.reactive_tdm_alpha import (
-    reactive_tdm_alpha_controller_descriptor,
-    reactive_tdm_alpha_policy,
-)
-from marl_battlegrounds.policies.reactive_tdm_beta import (
-    reactive_tdm_beta_controller_descriptor,
-    reactive_tdm_beta_policy,
-)
-from marl_battlegrounds.policies.reactive_tdm_gamma import (
-    reactive_tdm_gamma_controller_descriptor,
-    reactive_tdm_gamma_policy,
-)
 from marl_battlegrounds.policies.shared_obs import SharedObsPolicy
 
 if TYPE_CHECKING:
@@ -191,6 +208,45 @@ def _shared_apply(function: SharedObsPolicy) -> PolicyApply:
     return apply
 
 
+def _fast_shared_apply(
+    function: Callable[
+        [
+            FastNavigationTables,
+            Any,
+            ActionMask,
+            Array,
+            Any,
+            Array,
+        ],
+        ActorAction,
+    ],
+) -> PolicyApply:
+    """Adapt a table-backed shared-observation bot to the Policy call signature."""
+
+    def apply(
+        variables: PolicyTree,
+        carry: PolicyTree,
+        actor: ActorInput,
+        mask: ActionMask,
+        key: Array,
+    ) -> tuple[ActorAction, PolicyTree]:
+        """Pass the dynamic navigation tables and actor view to the controller."""
+        if not isinstance(variables, FastNavigationTables):
+            raise TypeError(
+                "fast TDM policies require FastNavigationTables in Policy.variables"
+            )
+        return function(
+            variables,
+            actor.observation,
+            mask,
+            key,
+            actor.source_bank,
+            actor.source_availability,
+        ), carry
+
+    return apply
+
+
 _CONTROLLERS: dict[str, PolicyApply] = dict(
     zip(
         BUILTIN_POLICY_NAMES,
@@ -199,36 +255,196 @@ _CONTROLLERS: dict[str, PolicyApply] = dict(
             _shared_apply(reactive_tdm_alpha_policy),
             _shared_apply(reactive_tdm_beta_policy),
             _shared_apply(reactive_tdm_gamma_policy),
+            _fast_shared_apply(fast_tdm_alpha_policy),
+            _fast_shared_apply(fast_tdm_beta_policy),
+            _fast_shared_apply(fast_tdm_gamma_policy),
+            _fast_shared_apply(fast_tdm_delta_policy),
         ),
         strict=True,
     )
 )
 
 
-def policy(name: str) -> Policy:
-    """Return a stateless adapter for one built-in controller.
+def builtin_controller_apply(name: str) -> PolicyApply:
+    """Return the registered ``PolicyApply`` callable for a built-in policy name.
 
     Parameters
     ----------
     name : str
-        Exactly "random", "tdm-alpha", "tdm-beta" or "tdm-gamma".
+        Registered built-in policy name from ``BUILTIN_POLICY_NAMES``.
 
     Returns
     -------
-    Policy
-        A Policy with the supplied name, empty variables/memory and JAX execution.
-        The adapter keeps the controller's existing observation and action rules.
+    PolicyApply
+        The exact registered callable without loading navigation tables from
+        disk.
 
     Raises
     ------
     ValueError
-        name does not identify a registered controller.
-
-    This host lookup does not run an environment or load a checkpoint.
+        ``name`` does not identify a registered built-in controller.
     """
     if name not in _CONTROLLERS:
         raise ValueError(f"unknown policy {name!r}; choose {', '.join(_CONTROLLERS)}")
-    return Policy(name=name, apply=_CONTROLLERS[name])
+    return _CONTROLLERS[name]
+
+
+_DEPRECATED_POLICY_REPLACEMENTS: dict[str, str] = {
+    "tdm-alpha": "tdm-alpha-v2",
+    "tdm-beta": "tdm-beta-v2",
+    "tdm-gamma": "tdm-gamma-v2",
+}
+_WARNED_DEPRECATED_POLICIES: set[str] = set()
+_SUPPRESS_DEPRECATED_POLICY_WARNINGS: ContextVar[bool] = ContextVar(
+    "_SUPPRESS_DEPRECATED_POLICY_WARNINGS",
+    default=False,
+)
+
+
+@contextmanager
+def without_deprecated_policy_warnings() -> Generator[None]:
+    """Suppress deprecated built-in policy warnings within a dynamic scope.
+
+    Yields
+    ------
+    None
+        Inside this context, resolving ``"tdm-alpha"``, ``"tdm-beta"`` or
+        ``"tdm-gamma"`` through ``policy()`` or ``load_method()`` emits no
+        ``FutureWarning`` and does not mark the name as already warned.
+
+    Notes
+    -----
+    Intended for internal callers that legitimately load deprecated built-in
+    controllers on behalf of the benchmark, such as resuming saved historical
+    runs or playing the packaged scenarios whose verified winning lines run
+    against ``"tdm-alpha"`` and ``"tdm-beta"``. Nested scopes restore the prior
+    suppression state on normal or exceptional exit.
+    """
+    token = _SUPPRESS_DEPRECATED_POLICY_WARNINGS.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_DEPRECATED_POLICY_WARNINGS.reset(token)
+
+
+def _deprecated_policy_warning_message(name: str, replacement: str) -> str:
+    """Build the deprecation warning text for one legacy scripted policy."""
+    return (
+        f"Built-in policy {name!r} is deprecated and kept only to reproduce "
+        "earlier experiments and the packaged scenarios (whose verified winning "
+        f"lines play against 'tdm-alpha' and 'tdm-beta'). Do not choose "
+        f"{name!r} for new work; use {replacement!r} instead (or one of the "
+        "other newer scripted controllers: 'tdm-alpha-v2', 'tdm-beta-v2', "
+        "'tdm-gamma-v2', 'tdm-delta'), which find their way around obstacles "
+        "better."
+    )
+
+
+def _warn_deprecated_policy(name: str, *, stacklevel: int) -> None:
+    """Emit one FutureWarning per process for a deprecated built-in policy."""
+    replacement = _DEPRECATED_POLICY_REPLACEMENTS.get(name)
+    if (
+        replacement is None
+        or _SUPPRESS_DEPRECATED_POLICY_WARNINGS.get()
+        or name in _WARNED_DEPRECATED_POLICIES
+    ):
+        return
+    _WARNED_DEPRECATED_POLICIES.add(name)
+    warnings.warn(
+        _deprecated_policy_warning_message(name, replacement),
+        FutureWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _policy(name: str, *, warn: bool = True, stacklevel: int = 2) -> Policy:
+    """Return a built-in controller adapter with optional deprecation warning.
+
+    Parameters
+    ----------
+    name : str
+        Registered built-in policy name from ``BUILTIN_POLICY_NAMES``.
+    warn : bool, default=True
+        When True, emit a one-time ``FutureWarning`` for deprecated built-in
+        names unless suppressed by ``without_deprecated_policy_warnings()``.
+        Internal resume and scenario loaders pass ``warn=False`` so they stay
+        silent without marking the name as warned for later user calls.
+    stacklevel : int, default=2
+        Warning stack depth relative to this function.
+
+    Returns
+    -------
+    Policy
+        The built-in ``Policy`` adapter for ``name``.
+
+    Raises
+    ------
+    ValueError
+        ``name`` does not identify a registered controller.
+    """
+    apply = builtin_controller_apply(name)
+    if warn:
+        _warn_deprecated_policy(name, stacklevel=stacklevel + 1)
+    if name in FAST_TDM_BOT_NAMES:
+        return Policy(
+            name=name,
+            apply=apply,
+            variables=load_installed_tdm_navigation_tables(),
+        )
+    return Policy(name=name, apply=apply)
+
+
+def policy(name: str) -> Policy:
+    """Return an adapter for one built-in controller.
+
+    Parameters
+    ----------
+    name : str
+        Recommended built-in controllers for new Team Deathmatch work:
+        ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``, ``"tdm-gamma-v2"``,
+        ``"tdm-delta"`` (and ``"random"`` for uniform legal actions). The four
+        newer scripted controllers find their way around obstacles better than
+        the earlier trio.
+
+        Deprecated built-in names: ``"tdm-alpha"`` (use ``"tdm-alpha-v2"``),
+        ``"tdm-beta"`` (use ``"tdm-beta-v2"``) and ``"tdm-gamma"`` (use
+        ``"tdm-gamma-v2"``). Do not choose these three for new work; they
+        remain only to reproduce earlier experiments and the eight packaged
+        scenarios (whose verified winning lines play against ``"tdm-alpha"``
+        and ``"tdm-beta"``).
+
+    Returns
+    -------
+    Policy
+        A JAX ``Policy`` with the supplied name and empty episode memory.
+        ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``, ``"tdm-gamma-v2"`` and
+        ``"tdm-delta"`` carry shared ``FastNavigationTables`` for the 52
+        installed Team Deathmatch maps loaded from a content-hashed disk cache;
+        ``"random"`` and the deprecated ``"tdm-alpha"``, ``"tdm-beta"`` and
+        ``"tdm-gamma"`` carry empty variables ``()``.
+
+    Raises
+    ------
+    ValueError
+        ``name`` does not identify a registered controller.
+
+    Warns
+    -----
+    FutureWarning
+        Emitted once per process the first time ``"tdm-alpha"``, ``"tdm-beta"``
+        or ``"tdm-gamma"`` is requested.
+
+    Notes
+    -----
+    This host lookup does not run an environment or load a learned checkpoint.
+    The very first call on a machine for any v2 or DELTA bot builds the 52-map
+    navigation tables on the host (up to a few minutes, announced by one line on
+    standard error; ~18 MiB saved to the user cache directory); later calls and
+    processes load the verified ``.npz`` archive in milliseconds and share it in
+    memory. For custom map sets, use ``make_fast_tdm_policy`` from
+    ``marl_battlegrounds.modes.team_deathmatch.bots.fast_bots``.
+    """
+    return _policy(name, warn=True, stacklevel=3)
 
 
 def controller_identity(team: Policy) -> dict[str, object] | None:
@@ -242,10 +458,12 @@ def controller_identity(team: Policy) -> dict[str, object] | None:
     Returns
     -------
     dict[str, object] | None
-        A fresh dict with identifier, version and canonical_digest for the exact
-        registered ALPHA, BETA or GAMMA callable; otherwise None. A matching
-        policy name alone does not establish identity. GAMMA's identity is its
-        own descriptor; its recorded BETA ancestry is not an execution identity.
+        A fresh dict with identifier, version and canonical_digest for any
+        exact registered scripted controller (``tdm-alpha``, ``tdm-beta``,
+        ``tdm-gamma``, ``tdm-alpha-v2``, ``tdm-beta-v2``, ``tdm-gamma-v2`` or
+        ``tdm-delta``); otherwise None. A matching policy name alone does not
+        establish identity. Each controller's identity is its own descriptor;
+        recorded ancestry is not an execution identity.
 
     This host metadata lookup does not execute the policy or hash its variables.
     """
@@ -253,6 +471,10 @@ def controller_identity(team: Policy) -> dict[str, object] | None:
         ("tdm-alpha", reactive_tdm_alpha_controller_descriptor),
         ("tdm-beta", reactive_tdm_beta_controller_descriptor),
         ("tdm-gamma", reactive_tdm_gamma_controller_descriptor),
+        ("tdm-alpha-v2", fast_tdm_alpha_controller_descriptor),
+        ("tdm-beta-v2", fast_tdm_beta_controller_descriptor),
+        ("tdm-gamma-v2", fast_tdm_gamma_controller_descriptor),
+        ("tdm-delta", fast_tdm_delta_controller_descriptor),
     ):
         if team.apply is _CONTROLLERS[name]:
             descriptor = describe()
@@ -981,12 +1203,15 @@ class _CompositionVariables(NamedTuple):
     """Keep member parameters, pool shares, selectors and templates dynamic.
 
     members and templates retain one separate tree per member. weights is a
-    normalized float32 vector for a pool, or empty for a team. slots is a Boolean
-    (members,10) table: five physical positions followed by five class selectors.
-    Replace members or weights with same-shaped values to reuse compiled work.
-    choices is an optional int32 (B,) game-start assignment supplied by training.
-    None keeps ordinary pool sampling. Concrete choices are checked here; a
-    compiled caller must supply valid member indices for every valid fresh game.
+    normalized float32 vector of a pool's member shares or a team's layout
+    shares, or empty for a team with one layout. slots is a Boolean
+    (members,10) table: five physical positions followed by five class
+    selectors; a team with several layouts holds one such table per layout,
+    (layouts,members,10). Replace members or weights with same-shaped values
+    to reuse compiled work. choices is an optional int32 (B,) game-start
+    assignment of pool members or team layouts, supplied by training. None
+    keeps ordinary sampling. Concrete choices are checked at initialization; a
+    compiled caller must supply valid indices for every valid fresh game.
     """
 
     members: tuple[PolicyTree, ...]
@@ -997,7 +1222,7 @@ class _CompositionVariables(NamedTuple):
 
 
 class _CompositionMemory(NamedTuple):
-    """Retain a pool's per-game choice and every member's untouched memory layout."""
+    """Retain each game's pool member or team layout and every member's memory."""
 
     choice: Array
     members: tuple[PolicyTree, ...]
@@ -1019,6 +1244,10 @@ def _composition(execution: _SystemExecution) -> _Composition | None:
     return owner if isinstance(owner, _Composition) else None
 
 
+# ASCII "MEMB": fixed PRNG domain folded into non-zero pool member indices.
+_MEMBER_KEY_DOMAIN = 0x4D454D42
+
+
 def _member_keys(keys: Array, index: int) -> Array:
     """Keep member zero's keys; fold the MEMB domain and index for later members."""
     if index == 0:
@@ -1026,7 +1255,7 @@ def _member_keys(keys: Array, index: int) -> Array:
 
     def tagged(key: Array) -> Array:
         """Keep one fixed domain for the additional generic member streams."""
-        return jax.random.fold_in(jax.random.fold_in(key, 0x4D454D42), index)
+        return jax.random.fold_in(jax.random.fold_in(key, _MEMBER_KEY_DOMAIN), index)
 
     return jax.vmap(tagged)(keys)
 
@@ -1050,12 +1279,18 @@ class _Composition:
     Only callables and component offsets are static. Numerical parameters,
     selectors, shares, templates, choices and memories remain explicit values.
     A host composition transfers only each host child's permitted inputs; JAX
-    children keep a compiled batched path. In a pool, a JAX member that acts
-    game by game (a Policy adapter or a built-in actor declared
-    lane-independent) runs only on its own games: _compact_jax_apply gathers
-    their rows, applies the member and writes the rows back into the member's
-    unchanged memory layout. Other members get the full batch with their
-    games marked valid. Member memory is never repacked between calls.
+    children keep a compiled batched path. In a pool that has whole teams
+    with learner outputs dropped, or at least _TEAM_POOL_MIN_MEMBERS members,
+    a JAX member that acts game by game (a Policy adapter or a built-in actor
+    declared lane-independent) runs only on its own games: _partition_pool_games
+    partitions the batch once, homogeneous groups of row-safe members with
+    matching static structure and array specs run through one compiled
+    _compact_jax_pool_group call (skipping idle members and optionally batching
+    waves of active tiles with jax.vmap), and singleton row-safe members run
+    through _compact_jax_pool_member. Actions, policy IDs and memory rows
+    scatter directly into the shared outputs and unchanged memory layout. Other
+    members get the full batch with their games marked valid. Member memory is
+    never repacked between calls.
     """
 
     members: tuple[_SystemExecution, ...]
@@ -1068,9 +1303,11 @@ class _Composition:
     ) -> tuple[Array, ...]:
         """Resolve class names against each current roster and check team coverage.
 
-        Coverage concerns incoming owned active slots in valid lanes only.
-        Concrete invalid layouts fail before action selection. Compiled callers
-        retain this precondition when changing selector or roster values.
+        choice holds each game's pool member or, for a team with several
+        layouts, its layout index. Coverage concerns incoming owned active
+        slots in valid lanes only. Concrete invalid layouts fail before action
+        selection. Compiled callers retain this precondition when changing
+        selector or roster values.
         """
         owned = _controlled(inputs)
         if self.pooled:
@@ -1080,16 +1317,22 @@ class _Composition:
         classes = inputs.actors.observation.self_features[
             ..., AGENT_FEATURE_CLASS_ID
         ].astype(jnp.int32)
+        # A row is one member's (10,) selector, or (B, 10) with layouts.
+        rows = (
+            tuple(variables.slots[choice, index] for index in range(len(self.members)))
+            if variables.slots.ndim == 3
+            else variables.slots
+        )
         selections = tuple(
             owned
             & (
-                row[:5][None, :]
+                row[..., :5]
                 | jnp.any(
-                    row[5:][None, None, :] & (classes[..., None] == jnp.arange(1, 6)),
+                    row[..., None, 5:] & (classes[..., None] == jnp.arange(1, 6)),
                     axis=-1,
                 )
             )
-            for row in variables.slots
+            for row in rows
         )
         coverage = jnp.sum(jnp.stack(selections), axis=0)
         if not isinstance(coverage, Tracer):
@@ -1103,23 +1346,30 @@ class _Composition:
     def init(
         self, variables: _CompositionVariables, inputs: SystemInput, keys: Array
     ) -> _CompositionMemory:
-        """Choose pool members for fresh games and initialize full member batches."""
-        if self.pooled and variables.choices is not None:
+        """Choose pool members or team layouts for fresh games, then init members."""
+        layouts = not self.pooled and variables.slots.ndim == 3
+        count = len(self.members) if self.pooled else variables.slots.shape[0]
+        if (self.pooled or layouts) and variables.choices is not None:
             choice = variables.choices
             if choice.shape != inputs.valid.shape or choice.dtype != jnp.int32:
-                raise ValueError("Pool game-start choices must be int32 (B,)")
+                raise ValueError("Game-start choices must be int32 (B,)")
             if not isinstance(choice, Tracer) and not isinstance(inputs.valid, Tracer):
                 selected = np.asarray(choice)[np.asarray(inputs.valid)]
-                if np.any((selected < 0) | (selected >= len(self.members))):
-                    raise ValueError("Pool game-start choice is outside its members")
-        elif self.pooled and len(self.members) > 1:
+                if np.any((selected < 0) | (selected >= count)):
+                    raise ValueError(
+                        "Game-start choice is outside its "
+                        + ("members" if self.pooled else "layouts")
+                    )
+        elif (self.pooled and count > 1) or layouts:
             if not isinstance(variables.weights, Tracer):
                 _check_weights(variables.weights)
+            # Pools draw in the POOL domain, team layouts in the SLOT domain.
+            domain = 0x504F4F4C if self.pooled else 0x534C4F54
 
             def choose(key: Array) -> Array:
-                """Choose from shares in a separate pool-selection key domain."""
+                """Choose from shares in the composition's own key domain."""
                 return jax.random.categorical(
-                    jax.random.fold_in(key, 0x504F4F4C), jnp.log(variables.weights)
+                    jax.random.fold_in(key, domain), jnp.log(variables.weights)
                 )
 
             choice = jax.vmap(choose)(keys).astype(jnp.int32)
@@ -1200,14 +1450,27 @@ class _Composition:
         """Reuse child execution and combine only each child's owned actions.
 
         Each member takes one of three routes. A host member goes through
-        _host_apply. A JAX member of a pool goes through _compact_jax_apply
-        when three static facts hold: _row_safe accepts it, learner outputs
-        are dropped (keep_learning_outputs False) and the caller gives this
-        pool whole teams (owns_whole_team True). That route runs the member
-        on its own games only. Every other JAX member gets the full batch
-        through _composed_jax_apply, which skips unowned Policy columns.
-        Each member keeps its own keys, memory layout and output shapes, and
-        only its owned slots in valid games are merged into the team result.
+        _host_apply. A JAX member of a pool goes through _partition_pool_games
+        and the own-games route when _row_safe accepts it and the pool either
+        has whole teams with learner outputs dropped (owns_whole_team True,
+        keep_learning_outputs False) or has at least _TEAM_POOL_MIN_MEMBERS
+        members, such as a large pool of fixed partners inside a team. That
+        route partitions valid games once by member choice, groups homogeneous
+        row-safe members that share the same static execution and array
+        parameter/template/memory specs into one compiled
+        _compact_jax_pool_group call (while singletons use
+        _compact_jax_pool_member), skips idle members without folding keys or
+        merging buffers, runs each active member on its own games only, and
+        scatters results directly into the shared action and policy-ID
+        accumulators. When learner outputs are kept, it writes each member's
+        outputs into full-batch zeros on that member's own games, so other
+        games read zero; a member whose learner outputs do not all lead with
+        the game axis B keeps the full batch. Every other JAX member gets the
+        full batch through _composed_jax_apply, which skips unowned Policy
+        columns. Each member keeps its own keys, memory layout and output
+        shapes, and only its owned slots in valid games are merged into the
+        team result. Only a pool takes the own-games route, because the route
+        reads memory.choice as a member index.
 
         owns_whole_team is a static speed hint, never a correctness rule: True
         says each game's incoming controlled slots are the whole active team,
@@ -1222,11 +1485,224 @@ class _Composition:
             *(jnp.zeros(inputs.active_mask.shape, jnp.int32) for _ in range(3))
         )
         ids = jnp.full(inputs.active_mask.shape, -1, jnp.int32)
-        memories: list[PolicyTree] = []
-        learning: list[PolicyTree] = []
-        for index, (execution, owned) in enumerate(
-            zip(self.members, self.masks(variables, inputs, memory.choice), strict=True)
+        memories: list[PolicyTree] = [()] * len(self.members)
+        learning: list[PolicyTree] = [()] * len(self.members)
+        whole_teams = self.pooled and owns_whole_team
+        size = inputs.valid.shape[0]
+        own_games = self.pooled and (
+            (owns_whole_team and not keep_learning_outputs)
+            or len(self.members) >= _TEAM_POOL_MIN_MEMBERS
+        )
+        row_safe_flags = (
+            tuple(
+                _row_safe(execution, member_memory, size)
+                for execution, member_memory in zip(
+                    self.members, memory.members, strict=True
+                )
+            )
+            if own_games
+            else (False,) * len(self.members)
+        )
+        use_partition = any(row_safe_flags)
+        owned_team: Array | None = None
+        padded_games: Array | None = None
+        starts: Array | None = None
+        counts: Array | None = None
+        member_masks: tuple[Array, ...] | None = None
+        if use_partition:
+            owned_team = _controlled(inputs)
+            padded_games, starts, counts = _partition_pool_games(
+                inputs.valid, owned_team, memory.choice, len(self.members)
+            )
+        else:
+            member_masks = self.masks(variables, inputs, memory.choice)
+        concrete_valid = not isinstance(inputs.valid, Tracer)
+        handled = [False] * len(self.members)
+        fallback_full = [False] * len(self.members)
+        if use_partition:
+            assert (
+                owned_team is not None
+                and padded_games is not None
+                and starts is not None
+                and counts is not None
+            )
+            groups: dict[tuple[Any, ...], list[int]] = {}
+            for index, (execution, is_row_safe) in enumerate(
+                zip(self.members, row_safe_flags, strict=True)
+            ):
+                if not is_row_safe:
+                    continue
+                key = _pool_group_key(
+                    execution,
+                    variables.members[index],
+                    variables.templates[index],
+                    memory.members[index],
+                )
+                if key is not None:
+                    groups.setdefault(key, []).append(index)
+            tile_cap = _pool_chunk_capacity(size)
+            for idxs in groups.values():
+                if len(idxs) < 2:
+                    continue
+                first = idxs[0]
+                execution = self.members[first]
+                group_learning: PolicyTree | None = None
+                if keep_learning_outputs:
+                    proto = _game_axis_learning_zeros(
+                        execution,
+                        variables.members[first],
+                        variables.templates[first],
+                        memory.members[first],
+                        inputs,
+                        _member_keys(keys, first),
+                        actor_keys,
+                    )
+                    if proto is None:
+                        for pool_index in idxs:
+                            fallback_full[pool_index] = True
+                        continue
+
+                    def _group_zeros(
+                        leaf: Array, group_count: int = len(idxs)
+                    ) -> Array:
+                        """Allocate stacked full-batch zero learner outputs."""
+                        return jnp.zeros((group_count, *leaf.shape), leaf.dtype)
+
+                    group_learning = jax.tree.map(_group_zeros, proto)
+                if concrete_valid:
+                    for pool_index in idxs:
+                        owned = owned_team & (memory.choice == pool_index)[:, None]
+                        _validate_adapter_roster(
+                            execution,
+                            inputs.active_mask,
+                            controlled=owned,
+                            valid=inputs.valid & jnp.any(owned, axis=1),
+                        )
+
+                def _stack_group(*leaves: Array) -> Array:
+                    """Stack one parameter, template or memory leaf along axis 0."""
+                    return jnp.stack(leaves, axis=0)
+
+                group_vars = jax.tree.map(
+                    _stack_group,
+                    *(variables.members[pool_index] for pool_index in idxs),
+                )
+                group_templates = jax.tree.map(
+                    _stack_group,
+                    *(variables.templates[pool_index] for pool_index in idxs),
+                )
+                group_memory = jax.tree.map(
+                    _stack_group,
+                    *(memory.members[pool_index] for pool_index in idxs),
+                )
+                group_indices = jnp.asarray(idxs, jnp.int32)
+                group_offsets = jnp.asarray(
+                    [self.offsets[pool_index] for pool_index in idxs], jnp.int32
+                )
+                group_fallbacks = jnp.asarray(
+                    [self.fallback_ids[pool_index] for pool_index in idxs], jnp.int32
+                )
+                actions, ids, group_learning, next_group_memory = cast(
+                    tuple[ActorAction, Array, PolicyTree | None, PolicyTree],
+                    _compact_jax_pool_group(
+                        execution,
+                        group_vars,
+                        group_templates,
+                        group_memory,
+                        inputs,
+                        owned_team,
+                        keys,
+                        actor_keys,
+                        padded_games,
+                        starts[group_indices],
+                        counts[group_indices],
+                        group_indices,
+                        group_offsets,
+                        group_fallbacks,
+                        actions,
+                        ids,
+                        group_learning,
+                        _POOL_GROUP_WAVE_WIDTH,
+                        tile_cap,
+                    ),
+                )
+                for local_index, pool_index in enumerate(idxs):
+
+                    def _unstack_row(leaf: Array, row: int = local_index) -> Array:
+                        """Extract one member's leading slice from a group tree."""
+                        return leaf[row]
+
+                    memories[pool_index] = jax.tree.map(_unstack_row, next_group_memory)
+                    learning[pool_index] = (
+                        None
+                        if group_learning is None
+                        else jax.tree.map(_unstack_row, group_learning)
+                    )
+                    handled[pool_index] = True
+        for index, (execution, is_row_safe) in enumerate(
+            zip(self.members, row_safe_flags, strict=True)
         ):
+            if handled[index]:
+                continue
+            if fallback_full[index]:
+                is_row_safe = False
+            kept: PolicyTree | None = None
+            if is_row_safe and keep_learning_outputs:
+                kept = _game_axis_learning_zeros(
+                    execution,
+                    variables.members[index],
+                    variables.templates[index],
+                    memory.members[index],
+                    inputs,
+                    _member_keys(keys, index),
+                    actor_keys,
+                )
+                is_row_safe = kept is not None
+            if is_row_safe:
+                assert (
+                    owned_team is not None
+                    and padded_games is not None
+                    and starts is not None
+                    and counts is not None
+                )
+                if concrete_valid:
+                    owned = owned_team & (memory.choice == index)[:, None]
+                    _validate_adapter_roster(
+                        execution,
+                        inputs.active_mask,
+                        controlled=owned,
+                        valid=inputs.valid & jnp.any(owned, axis=1),
+                    )
+                actions, ids, kept, next_memory = cast(
+                    tuple[ActorAction, Array, PolicyTree | None, PolicyTree],
+                    _compact_jax_pool_member(
+                        execution,
+                        variables.members[index],
+                        variables.templates[index],
+                        memory.members[index],
+                        inputs,
+                        owned_team,
+                        keys,
+                        actor_keys,
+                        padded_games,
+                        starts[index],
+                        counts[index],
+                        actions,
+                        ids,
+                        kept,
+                        index,
+                        self.offsets[index],
+                        self.fallback_ids[index],
+                    ),
+                )
+                memories[index] = next_memory
+                learning[index] = kept
+                continue
+            owned = (
+                owned_team & (memory.choice == index)[:, None]
+                if owned_team is not None
+                else cast(tuple[Array, ...], member_masks)[index]
+            )
             child = inputs._replace(
                 controlled_mask=owned, valid=inputs.valid & jnp.any(owned, axis=1)
             )
@@ -1234,25 +1710,7 @@ class _Composition:
                 execution, child.active_mask, controlled=owned, valid=child.valid
             )
             child_keys = _member_keys(keys, index)
-            whole_teams = self.pooled and owns_whole_team
-            if (
-                whole_teams
-                and not keep_learning_outputs
-                and _row_safe(execution, memory.members[index], inputs.valid.shape[0])
-            ):
-                output = cast(
-                    SystemOutput,
-                    _compact_jax_apply(
-                        execution,
-                        variables.members[index],
-                        variables.templates[index],
-                        memory.members[index],
-                        child,
-                        child_keys,
-                        actor_keys,
-                    ),
-                )
-            elif execution.execution == "host":
+            if execution.execution == "host":
                 output = _host_apply(
                     execution,
                     variables.members[index],
@@ -1295,8 +1753,8 @@ class _Composition:
                 self.fallback_ids[index],
             )
             ids = jnp.where(retained, child_ids, ids)
-            memories.append(output.next_memory)
-            learning.append(output.learning_outputs)
+            memories[index] = output.next_memory
+            learning[index] = output.learning_outputs
         return SystemOutput(
             actions,
             _CompositionMemory(memory.choice, tuple(memories)),
@@ -1332,16 +1790,29 @@ def _declare_lane_independent[Apply: SystemApply](  # pyright: ignore[reportUnus
     Notes
     -----
     Host-only and idempotent. Only built-in learner actor factories use it.
-    The marker stores the hook itself, and _row_safe accepts it only on that
-    same object. A wrapper made with functools.wraps or jax.jit copies the
-    attribute but is a different object, so it keeps the full batch. Pools
-    may then run a marked member on its own games alone (see
-    _compact_jax_apply); its learner outputs are never kept on that route.
-    An unmarked generic System keeps the full batch, because the System
-    contract lets a method look across games.
+    The marker stores the hook itself, and _is_lane_independent accepts it
+    only on that same object. A wrapper made with functools.wraps or jax.jit
+    copies the attribute but is a different object, so it keeps the full
+    batch; a wrapper that keeps the contract must declare itself. Two places
+    read the marker through _is_lane_independent: pools may run a marked
+    member on its own games alone (_row_safe, _compact_jax_pool_member), its
+    learner outputs never kept on that route; and a training opponent bank
+    may apply a marked actor to every past copy's games at once
+    (training/opponents.py). An unmarked generic System keeps the full batch,
+    because the System contract lets a method look across games.
     """
     setattr(apply, _LANE_INDEPENDENT, apply)
     return apply
+
+
+def _is_lane_independent(apply: object) -> bool:
+    """Say whether this very apply hook was declared lane-independent.
+
+    True only when _declare_lane_independent marked this same object; a copy
+    of the attribute on a wrapper does not count. Host-only; reads one
+    attribute.
+    """
+    return getattr(apply, _LANE_INDEPENDENT, None) is apply
 
 
 def _row_safe(execution: _SystemExecution, memory: PolicyTree, size: int) -> bool:
@@ -1369,10 +1840,7 @@ def _row_safe(execution: _SystemExecution, memory: PolicyTree, size: int) -> boo
         return False
     if execution.policies:
         return True
-    if (
-        execution.reset is not None
-        or getattr(execution.apply, _LANE_INDEPENDENT, None) is not execution.apply
-    ):
+    if execution.reset is not None or not _is_lane_independent(execution.apply):
         return False
     return all(
         tuple(getattr(leaf, "shape", ()))[:1] == (size,)
@@ -1453,8 +1921,518 @@ def _pool_chunk_capacity(size: int) -> int:
     return max(1, -(-size // 16))
 
 
-@partial(jax.jit, static_argnums=0)
-def _compact_jax_apply(
+# The fewest members for which a pool takes the own-games route even inside a
+# team or with learner outputs kept. Below it, one full-batch call per member
+# is cheaper than partitioning and gathering the games. Measured on an RTX 5090
+# at 512 games, median per step: 4 members 1.1 ms own-games against 0.95 ms
+# full batch; 8 members 1.6 against 2.2 ms; 40 members 4.4 against 12.3 ms.
+_TEAM_POOL_MIN_MEMBERS = 8
+
+# Maximum active tiles batched per wave inside _compact_jax_pool_group.
+# Measured on an RTX 5090 at 512 games on 40 partners + 260 opponents:
+# V=20 cuts steady step time from 0.691 s (V=1) to 0.615 s/update while
+# keeping cold compile at 195 s and host peak memory at 14.9 GB.
+_POOL_GROUP_WAVE_WIDTH = 20
+
+
+def _tree_array_spec(
+    tree: PolicyTree,
+) -> tuple[Any, tuple[tuple[tuple[int, ...], Any], ...]] | None:
+    """Return a hashable structure and ``(shape, dtype)`` spec for array trees.
+
+    Parameters
+    ----------
+    tree : PolicyTree
+        Arbitrary JAX PyTree of array leaves (or an empty container such as
+        ``()``).
+
+    Returns
+    -------
+    tuple[Any, tuple[tuple[tuple[int, ...], Any], ...]] or None
+        ``(treedef, leaf_specs)`` when every leaf exposes array ``shape`` and
+        ``dtype`` attributes, or None when any leaf is a non-array Python
+        object so the caller can keep the member on the singleton route.
+    """
+    leaves = jax.tree.leaves(tree)
+    treedef = cast(Any, jax.tree.structure(tree))
+    specs: list[tuple[tuple[int, ...], Any]] = []
+    for leaf in leaves:
+        shape = getattr(leaf, "shape", None)
+        dtype = getattr(leaf, "dtype", None)
+        if not isinstance(shape, tuple) or dtype is None:
+            return None
+        specs.append((cast(tuple[int, ...], shape), dtype))
+    return treedef, tuple(specs)
+
+
+def _pool_group_key(
+    execution: _SystemExecution,
+    variables: PolicyTree,
+    template: PolicyTree,
+    memory: PolicyTree,
+) -> tuple[Any, ...] | None:
+    """Build a static compatibility key for grouping homogeneous pool members.
+
+    Parameters
+    ----------
+    execution : _SystemExecution
+        Static call structure of a row-safe JAX pool member.
+    variables, template, memory : PolicyTree
+        Member parameter, adapter-template and ``(B, ...)`` memory trees.
+
+    Returns
+    -------
+    tuple[Any, ...] or None
+        Hashable grouping key when ``variables``, ``template`` and ``memory``
+        all have array-only leaves, or None when any leaf cannot be stacked.
+    """
+    v_spec = _tree_array_spec(variables)
+    t_spec = _tree_array_spec(template)
+    m_spec = _tree_array_spec(memory)
+    if v_spec is None or t_spec is None or m_spec is None:
+        return None
+    return (execution, v_spec, t_spec, m_spec)
+
+
+def _dynamic_member_keys(keys: Array, member_index: Array) -> Array:
+    """Fold the MEMB domain and a traced member index, preserving member zero.
+
+    Parameters
+    ----------
+    keys : Array
+        ``(C,)`` typed PRNG keys or ``(C, 2)`` legacy uint32 keys.
+    member_index : Array
+        Int32 scalar pool member index.
+
+    Returns
+    -------
+    Array
+        Keys matching ``_member_keys(keys, int(member_index))`` bit-for-bit:
+        unchanged when ``member_index == 0``, otherwise folded with the fixed
+        ``MEMB`` domain and ``member_index``. Pure JAX.
+    """
+
+    def tagged(key: Array) -> Array:
+        """Fold the fixed member domain and traced member index into one key."""
+        return jax.random.fold_in(
+            jax.random.fold_in(key, _MEMBER_KEY_DOMAIN), member_index
+        )
+
+    return jnp.where(member_index == 0, keys, jax.vmap(tagged)(keys))
+
+
+def _partition_pool_games(
+    valid: Array, owned_team: Array, choice: Array, num_members: int
+) -> tuple[Array, Array, Array]:
+    """Partition valid pool games by member index once in ascending game order.
+
+    Parameters
+    ----------
+    valid : Array
+        Boolean ``(B,)`` incoming valid-game flags for the pool.
+    owned_team : Array
+        Boolean ``(B, 5)`` active controlled team slots for the pool.
+    choice : Array
+        Int32 ``(B,)`` pool member index assigned to each game.
+    num_members : int
+        Static number of members ``M`` in the pool.
+
+    Returns
+    -------
+    tuple[Array, Array, Array]
+        ``(padded_games, starts, counts)`` where ``padded_games`` is int32
+        ``(B + capacity,)`` holding games stably sorted by ``choice`` (padded
+        with sentinel ``B``), ``starts`` is int32 ``(M,)`` starting offsets in
+        ``padded_games``, and ``counts`` is int32 ``(M,)`` valid game counts
+        per member.
+
+    Notes
+    -----
+    Replaces per-member ``jnp.nonzero`` and ``jnp.sum`` scans with one stable
+    sort and one ``bincount`` over the whole pool, preserving the exact ascending
+    game order of each member's rows. Pure JAX; inputs are unchanged.
+    """
+    size = valid.shape[0]
+    capacity = _pool_chunk_capacity(size)
+    team_valid = valid & jnp.any(owned_team, axis=1)
+    valid_member = team_valid & (choice >= 0) & (choice < num_members)
+    active_choice = jnp.where(valid_member, choice, num_members)
+    sorted_games = jnp.argsort(active_choice, stable=True).astype(jnp.int32)
+    padded_games = jnp.concatenate(
+        [sorted_games, jnp.full((capacity,), size, jnp.int32)]
+    )
+    counts = jnp.bincount(active_choice, length=num_members + 1)[:num_members].astype(
+        jnp.int32
+    )
+    starts = (jnp.cumsum(counts) - counts).astype(jnp.int32)
+    return padded_games, starts, counts
+
+
+@partial(jax.jit, static_argnums=(0, 14, 15, 16))
+def _compact_jax_pool_member(
+    execution: _SystemExecution,
+    variables: PolicyTree,
+    template: PolicyTree,
+    memory: PolicyTree,
+    inputs: SystemInput,
+    owned_team: Array,
+    keys: Array,
+    actor_keys: Array,
+    padded_games: Array,
+    start: Array,
+    count: Array,
+    actions: ActorAction,
+    ids: Array,
+    learning: PolicyTree | None,
+    member_index: int,
+    offset: int,
+    fallback_id: int,
+) -> tuple[ActorAction, Array, PolicyTree | None, PolicyTree]:
+    """Run one row-safe pool member on its games directly into shared outputs.
+
+    Parameters
+    ----------
+    execution : _SystemExecution
+        Static call structure; ``_row_safe`` must be True.
+    variables, template, memory : PolicyTree
+        Member parameters, adapter template and full ``(B, ...)`` memory.
+    inputs : SystemInput
+        Full-batch pool inputs.
+    owned_team : Array
+        Boolean ``(B, 5)`` pool-owned active slots.
+    keys : Array
+        ``(B,)`` pool-level game keys before per-member domain folding.
+    actor_keys : Array
+        ``(B, 5)`` physical-slot keys shared by members.
+    padded_games : Array
+        Int32 ``(B + capacity,)`` stably sorted game indices from
+        ``_partition_pool_games``, padded with sentinel ``B``.
+    start, count : Array
+        Int32 scalars giving this member's slice start and game count in
+        ``padded_games``.
+    actions : ActorAction
+        Shared full-batch ``(B, 5)`` int32 action accumulator updated in place
+        at this member's game indices.
+    ids : Array
+        Shared full-batch ``(B, 5)`` int32 policy-ID accumulator updated at
+        this member's game indices.
+    learning : PolicyTree or None
+        None drops the member's learner outputs inside the compiled call.
+        Otherwise the member's full-batch learner outputs as zeros, every leaf
+        leading with B (``_game_axis_learning_zeros``); each group's outputs
+        are written into this member's game rows, and other rows stay zero.
+    member_index, offset, fallback_id : int
+        Static member index (for ``_member_keys`` folding), policy-ID offset
+        and fallback ID.
+
+    Returns
+    -------
+    tuple[ActorAction, Array, PolicyTree or None, PolicyTree]
+        Updated ``(actions, ids, learning, next_memory)``. When
+        ``count == 0``, the group loop runs zero iterations and returns all
+        four unchanged without folding keys, allocating zero buffers, or
+        merging full-batch arrays.
+
+    Notes
+    -----
+    Folds ``_member_keys`` only on the gathered ``(capacity,)`` rows and
+    scatters masked actions and offset policy IDs directly into the shared
+    accumulators, eliminating per-member zero buffers and full-batch merges.
+    Pure JAX; inputs are unchanged.
+    """
+    size = inputs.valid.shape[0]
+    capacity = _pool_chunk_capacity(size)
+    no_reset = jnp.zeros((capacity,), jnp.bool_)
+    offsets = jnp.arange(capacity, dtype=jnp.int32)
+
+    def group(
+        number: Array, carry: tuple[ActorAction, Array, PolicyTree | None, PolicyTree]
+    ) -> tuple[ActorAction, Array, PolicyTree | None, PolicyTree]:
+        """Run one member group and scatter directly into shared buffers."""
+        acc_actions, acc_ids, acc_learning, acc_memory = carry
+        group_offset = number * capacity
+        raw_index = jax.lax.dynamic_slice_in_dim(
+            padded_games, start + group_offset, capacity
+        )
+        in_member = (group_offset + offsets) < count
+        index = jnp.where(in_member, raw_index, size)
+        row_owned = jnp.where(
+            in_member[:, None], _gather_rows(owned_team, index, size), False
+        )
+        rows = cast(SystemInput, _gather_rows(inputs, index, size))
+        rows = rows._replace(controlled_mask=row_owned, valid=in_member)
+        row_keys = _member_keys(_gather_rows(keys, index, size), member_index)
+        output = _jax_apply(
+            execution,
+            variables,
+            template,
+            _gather_rows(acc_memory, index, size),
+            rows,
+            row_keys,
+            row_keys,
+            no_reset,
+            actor_keys=_gather_rows(actor_keys, index, size),
+            keep_learning_outputs=acc_learning is not None,
+        )
+        reported = (
+            jnp.full((capacity, 5), -1, jnp.int32)
+            if output.policy_ids is None
+            else jnp.asarray(output.policy_ids, jnp.int32)
+        )
+        child_ids = jnp.where(reported >= 0, reported + offset, fallback_id)
+        masked_actions = ActorAction(
+            *(
+                jnp.where(row_owned, jnp.asarray(new, jnp.int32), 0)
+                for new in output.actions
+            )
+        )
+        masked_ids = jnp.where(row_owned, child_ids, -1)
+        return (
+            ActorAction(
+                *(
+                    _scatter_rows(old, new, index)
+                    for old, new in zip(acc_actions, masked_actions, strict=True)
+                )
+            ),
+            _scatter_rows(acc_ids, masked_ids, index),
+            None
+            if acc_learning is None
+            else _scatter_rows(acc_learning, output.learning_outputs, index),
+            _scatter_rows(acc_memory, output.next_memory, index),
+        )
+
+    return cast(
+        tuple[ActorAction, Array, PolicyTree | None, PolicyTree],
+        jax.lax.fori_loop(
+            0, -(-count // capacity), group, (actions, ids, learning, memory)
+        ),
+    )
+
+
+@partial(jax.jit, static_argnums=(0, 17, 18))
+def _compact_jax_pool_group(
+    execution: _SystemExecution,
+    variables: PolicyTree,
+    template: PolicyTree,
+    memory: PolicyTree,
+    inputs: SystemInput,
+    owned_team: Array,
+    keys: Array,
+    actor_keys: Array,
+    padded_games: Array,
+    group_starts: Array,
+    group_counts: Array,
+    member_indices: Array,
+    offsets: Array,
+    fallback_ids: Array,
+    actions: ActorAction,
+    ids: Array,
+    learning: PolicyTree | None,
+    wave_width: int,
+    tile_cap: int,
+) -> tuple[ActorAction, Array, PolicyTree | None, PolicyTree]:
+    """Run one homogeneous group of row-safe pool members in one compiled body.
+
+    Parameters
+    ----------
+    execution : _SystemExecution
+        Shared static call structure for every member in the group;
+        ``_row_safe`` must be True for all members.
+    variables, template, memory : PolicyTree
+        Group-stacked parameter ``(G, ...)``, adapter-template ``(G, ...)``
+        and memory ``(G, B, ...)`` PyTrees.
+    inputs : SystemInput
+        Full-batch ``(B, ...)`` pool inputs.
+    owned_team : Array
+        Boolean ``(B, 5)`` pool-owned active slots.
+    keys : Array
+        ``(B,)`` typed or ``(B, 2)`` legacy pool game keys before per-member
+        domain folding.
+    actor_keys : Array
+        ``(B, 5)`` or ``(B, 5, 2)`` physical-slot keys shared by members.
+    padded_games : Array
+        Int32 ``(B + capacity,)`` stably sorted game indices from
+        ``_partition_pool_games``, padded with sentinel ``B``.
+    group_starts, group_counts : Array
+        Int32 ``(G,)`` slice starts and active game counts in ``padded_games``
+        for each member in this group.
+    member_indices, offsets, fallback_ids : Array
+        Int32 ``(G,)`` original pool indices (for ``_dynamic_member_keys``),
+        policy-ID offsets and fallback IDs for each member in this group.
+    actions : ActorAction
+        Shared full-batch ``(B, 5)`` int32 action accumulators updated in place
+        at active games of this group.
+    ids : Array
+        Shared full-batch ``(B, 5)`` int32 policy-ID accumulator updated at
+        active games of this group.
+    learning : PolicyTree or None
+        None drops learner outputs inside the compiled call; otherwise stacked
+        ``(G, B, ...)`` full-batch zero arrays updated at each member's owned
+        games.
+    wave_width : int
+        Static maximum number of active tiles batched in parallel per
+        ``jax.vmap`` wave, positive.
+    tile_cap : int
+        Static number of games per tile, equal to ``_pool_chunk_capacity(B)``.
+
+    Returns
+    -------
+    tuple[ActorAction, Array, PolicyTree or None, PolicyTree]
+        Updated ``(actions, ids, learning, next_memory)``. When every member in
+        the group has ``count == 0``, the loop runs zero iterations and returns
+        all four accumulators unchanged.
+
+    Notes
+    -----
+    Builds a dense vectorized worklist of active ``(member, slice)`` tiles via
+    cumulative tile counts and ``jnp.searchsorted`` so idle members emit zero
+    tiles. The worklist length is bounded mathematically by
+    ``A_max + (B - A_max) // tile_cap`` with ``A_max = min(G, B)``, so no game
+    distribution can overflow. Because ``padded_games`` assigns each valid game
+    to at most one member and tile slices are disjoint, all valid scatter
+    targets inside a wave are disjoint and sentinel ``B`` padding rows are
+    safely ignored via ``mode="drop"``. Pure JAX; inputs are unchanged.
+    """
+    size = inputs.valid.shape[0]
+    group_size = group_counts.shape[0]
+    no_reset = jnp.zeros((tile_cap,), jnp.bool_)
+    tile_offsets = jnp.arange(tile_cap, dtype=jnp.int32)
+
+    a_max = min(group_size, size)
+    max_tiles = a_max + (size - a_max) // tile_cap
+    n_tiles = (group_counts + tile_cap - 1) // tile_cap
+    tile_ends = jnp.cumsum(n_tiles)
+    total_tiles = tile_ends[-1]
+    tile_starts_k = tile_ends - n_tiles
+
+    batch_tiles = max(1, min(wave_width, group_size, max_tiles))
+    work_len = max_tiles + batch_tiles
+    tile_ids = jnp.arange(work_len, dtype=jnp.int32)
+    raw_k = jnp.searchsorted(tile_ends, tile_ids, side="right").astype(jnp.int32)
+    tile_valid = tile_ids < total_tiles
+    safe_k = jnp.minimum(raw_k, group_size - 1)
+    chunk_in_k = tile_ids - tile_starts_k[safe_k]
+    tile_slice_start = jnp.where(
+        tile_valid, group_starts[safe_k] + chunk_in_k * tile_cap, size
+    )
+    tile_count = jnp.where(
+        tile_valid,
+        jnp.clip(group_counts[safe_k] - chunk_in_k * tile_cap, 0, tile_cap),
+        0,
+    )
+
+    def one_tile(
+        local_k: Array,
+        slice_start: Array,
+        count: Array,
+        member_index: Array,
+        offset: Array,
+        fallback_id: Array,
+        cur_memory: PolicyTree,
+    ) -> tuple[Array, ActorAction, Array, PolicyTree, PolicyTree]:
+        """Run one ``(member, tile)`` slice and return masked outputs."""
+        raw_index = jax.lax.dynamic_slice_in_dim(padded_games, slice_start, tile_cap)
+        in_member = tile_offsets < count
+        index = jnp.where(in_member, raw_index, size)
+        row_owned = jnp.where(
+            in_member[:, None], _gather_rows(owned_team, index, size), False
+        )
+        rows = cast(SystemInput, _gather_rows(inputs, index, size))._replace(
+            controlled_mask=row_owned, valid=in_member
+        )
+        row_keys = _dynamic_member_keys(
+            cast(Array, _gather_rows(keys, index, size)), member_index
+        )
+        safe_index = jnp.minimum(index, size - 1)
+
+        def take_member(leaf: Array) -> Array:
+            """Read one member's weights or template slice from a group tree."""
+            return leaf[local_k]
+
+        def take_memory(leaf: Array) -> Array:
+            """Read one member's gathered tile rows from a group memory tree."""
+            return leaf[local_k, safe_index]
+
+        member_vars = jax.tree.map(take_member, variables)
+        member_template = jax.tree.map(take_member, template)
+        member_memory = jax.tree.map(take_memory, cur_memory)
+        output = _jax_apply(
+            execution,
+            member_vars,
+            member_template,
+            member_memory,
+            rows,
+            row_keys,
+            row_keys,
+            no_reset,
+            actor_keys=_gather_rows(actor_keys, index, size),
+            keep_learning_outputs=learning is not None,
+        )
+        reported = (
+            jnp.full((tile_cap, 5), -1, jnp.int32)
+            if output.policy_ids is None
+            else jnp.asarray(output.policy_ids, jnp.int32)
+        )
+        child_ids = jnp.where(reported >= 0, reported + offset, fallback_id)
+        masked_actions = ActorAction(
+            *(
+                jnp.where(row_owned, jnp.asarray(new, jnp.int32), 0)
+                for new in output.actions
+            )
+        )
+        masked_ids = jnp.where(row_owned, child_ids, -1)
+        return (
+            index,
+            masked_actions,
+            masked_ids,
+            output.learning_outputs,
+            output.next_memory,
+        )
+
+    def wave_step(
+        wave: Array,
+        carry: tuple[ActorAction, Array, PolicyTree | None, PolicyTree],
+    ) -> tuple[ActorAction, Array, PolicyTree | None, PolicyTree]:
+        """Run one wave of ``batch_tiles`` active tiles via ``jax.vmap``."""
+        acc_actions, acc_ids, acc_learning, acc_memory = carry
+        base = wave * batch_tiles
+        wk = jax.lax.dynamic_slice_in_dim(safe_k, base, batch_tiles)
+        ws = jax.lax.dynamic_slice_in_dim(tile_slice_start, base, batch_tiles)
+        wc = jax.lax.dynamic_slice_in_dim(tile_count, base, batch_tiles)
+        w_index, w_actions, w_ids, w_learning, w_memory = jax.vmap(
+            one_tile, in_axes=(0, 0, 0, 0, 0, 0, None)
+        )(wk, ws, wc, member_indices[wk], offsets[wk], fallback_ids[wk], acc_memory)
+        flat_index = w_index.reshape(-1)
+        flat_k = jnp.repeat(wk, tile_cap)
+
+        def put_wave(whole: Array, rows: Array) -> Array:
+            """Scatter wave ``(V, tile_cap, ...)`` rows into ``(G, B, ...)``."""
+            return whole.at[flat_k, flat_index].set(
+                rows.reshape((-1, *whole.shape[2:])), mode="drop"
+            )
+
+        return (
+            ActorAction(
+                *(
+                    old.at[flat_index].set(new.reshape((-1, 5)), mode="drop")
+                    for old, new in zip(acc_actions, w_actions, strict=True)
+                )
+            ),
+            acc_ids.at[flat_index].set(w_ids.reshape((-1, 5)), mode="drop"),
+            None
+            if acc_learning is None
+            else jax.tree.map(put_wave, acc_learning, w_learning),
+            jax.tree.map(put_wave, acc_memory, w_memory),
+        )
+
+    n_waves = (total_tiles + batch_tiles - 1) // batch_tiles
+    return cast(
+        tuple[ActorAction, Array, PolicyTree | None, PolicyTree],
+        jax.lax.fori_loop(0, n_waves, wave_step, (actions, ids, learning, memory)),
+    )
+
+
+def _game_axis_learning_zeros(
     execution: _SystemExecution,
     variables: PolicyTree,
     template: PolicyTree,
@@ -1462,104 +2440,62 @@ def _compact_jax_apply(
     inputs: SystemInput,
     keys: Array,
     actor_keys: Array,
-) -> SystemOutput:
-    """Run a row-safe pool member only on its own games, in fixed-size groups.
+) -> PolicyTree | None:
+    """Make zero learner outputs for a pool member's full batch, if all are per game.
 
     Parameters
     ----------
     execution : _SystemExecution
-        Static call structure; _row_safe must be True for it.
+        Static call structure of a JAX pool member.
     variables, template, memory : PolicyTree
-        The member's parameters, adapter template and full (B, ...) memory.
+        Member parameters, adapter template and full ``(B, ...)`` memory.
     inputs : SystemInput
-        Full-batch inputs whose valid marks the member's own games and whose
-        controlled_mask marks its owned slots.
+        Full-batch pool inputs.
     keys : Array
-        The member's (B,) game keys, already folded for its member index.
+        ``(B,)`` member game keys, already folded by ``_member_keys``.
     actor_keys : Array
-        (B, 5) typed or (B, 5, 2) legacy physical-slot keys shared by members.
+        ``(B, 5)`` physical-slot keys shared by members.
 
     Returns
     -------
-    SystemOutput
-        Full-batch int32 actions and policy IDs: the member's results on its
-        games, zero actions and ID -1 elsewhere. Next memory equals the input
-        memory except on the member's games. Learner outputs are always ();
-        callers use this route only when learner outputs are dropped.
+    PolicyTree or None
+        Zeros shaped like the learner outputs of one full-batch member call,
+        or None when any leaf does not lead with the game axis B, so the
+        member keeps the full-batch route. A Policy member gives () untraced,
+        because Policy adapters return no learner outputs.
 
     Notes
     -----
-    The member's valid games are gathered in game order into groups of
-    _pool_chunk_capacity(B) rows; padding rows read game B - 1, are marked
-    invalid and are never written back. Each group calls the shared
-    _jax_apply with that group's inputs, memory rows, game keys and slot keys,
-    then writes its rows back. One compiled loop body serves every group, so
-    the member is compiled once; a member with no games runs no group. The
-    loop's length depends on the game count, so it does not support
-    reverse-mode gradients, which is why callers use it only with dropped
-    learner outputs. A member that owns most games runs up to 16 groups one
-    after another, a small extra cost for cheap members. Policy adapters use
-    their whole-team route, which callers guarantee by using this route only
-    for pools that control whole teams. A game's result equals its row in
-    the full-batch call up to rounding of batched arithmetic. No host
-    transfer or callback is added.
+    Shapes come from ``jax.eval_shape``: the member is traced once and does no
+    numerical work, as in ``_composed_jax_apply``'s skip branch.
     """
+    if execution.policies:
+        return ()
     size = inputs.valid.shape[0]
-    capacity = _pool_chunk_capacity(size)
-    groups = -(-size // capacity)
-    order = jnp.nonzero(inputs.valid, size=groups * capacity, fill_value=size)[0]
-    count = jnp.sum(inputs.valid, dtype=jnp.int32)
-    no_reset = jnp.zeros((capacity,), jnp.bool_)
 
-    def call(index: Array) -> SystemOutput:
-        """Apply the member to one group of gathered games."""
-        rows = cast(SystemInput, _gather_rows(inputs, index, size))
-        rows = rows._replace(valid=rows.valid & (index < size))
-        row_keys = _gather_rows(keys, index, size)
+    def outputs() -> PolicyTree:
+        """Trace the member's learner outputs on the full batch."""
         return _jax_apply(
             execution,
             variables,
             template,
-            _gather_rows(memory, index, size),
-            rows,
-            row_keys,
-            row_keys,
-            no_reset,
-            actor_keys=_gather_rows(actor_keys, index, size),
-            keep_learning_outputs=False,
-        )
+            memory,
+            inputs,
+            keys,
+            keys,
+            jnp.zeros_like(inputs.valid),
+            actor_keys=actor_keys,
+        ).learning_outputs
 
-    zero = jnp.zeros((size, 5), jnp.int32)
-    start = SystemOutput(
-        ActorAction(zero, zero, zero),
-        memory,
-        policy_ids=jnp.full((size, 5), -1, jnp.int32),
-    )
+    shapes = jax.eval_shape(outputs)
+    if any(leaf.shape[:1] != (size,) for leaf in jax.tree.leaves(shapes)):
+        return None
 
-    def group(number: Array, done: SystemOutput) -> SystemOutput:
-        """Run one group and write its rows into the full-batch result."""
-        index = jax.lax.dynamic_slice_in_dim(order, number * capacity, capacity)
-        output = call(index)
-        reported = (
-            jnp.full((capacity, 5), -1, jnp.int32)
-            if output.policy_ids is None
-            else jnp.asarray(output.policy_ids, jnp.int32)
-        )
-        return SystemOutput(
-            ActorAction(
-                *(
-                    _scatter_rows(old, jnp.asarray(new, jnp.int32), index)
-                    for old, new in zip(done.actions, output.actions, strict=True)
-                )
-            ),
-            _scatter_rows(done.next_memory, output.next_memory, index),
-            policy_ids=_scatter_rows(done.policy_ids, reported, index),
-        )
+    def zero(leaf: jax.ShapeDtypeStruct) -> Array:
+        """Allocate one zero learner-output leaf."""
+        return jnp.zeros(leaf.shape, leaf.dtype)
 
-    return cast(
-        SystemOutput,
-        jax.lax.fori_loop(0, -(-count // capacity), group, start),
-    )
+    return jax.tree.map(zero, shapes)
 
 
 @partial(
@@ -1583,9 +2519,13 @@ def _composed_jax_apply(
 
     Shape tracing happens only when compiling a new member structure and only
     when learner values are kept; with keep_learning_outputs False the skipped
-    branch returns () and no extra shape-only trace runs. It does not call
-    host providers or execute numerical action work. This same compiled
-    boundary keeps JAX members batched inside mixed host compositions.
+    branch returns () and no extra shape-only trace runs. When the member is a
+    nested partitioned pool whose own members are all row-safe, it skips idle
+    members inside its own loop without an outer ``lax.cond``, allowing XLA to
+    hoist stacked group parameters out of enclosing rollout scans while
+    preserving identical all-False padding outputs. It does not call host
+    providers or execute numerical action work. This same compiled boundary
+    keeps JAX members batched inside mixed host compositions.
     owns_whole_team is the static hint passed on to a nested composition's
     run (see _Composition.run); it does not change this member's own route.
     """
@@ -1606,6 +2546,27 @@ def _composed_jax_apply(
             sparse_policies=True,
             owns_whole_team=owns_whole_team,
         )
+
+    # A partitioned pool whose members are all row-safe already skips every
+    # idle member (zero loop iterations when valid is all False) and returns
+    # identical padding outputs, so bypassing lax.cond lets XLA hoist stacked
+    # group parameters out of an enclosing rollout scan.
+    owner = _composition(execution)
+    size = inputs.valid.shape[0]
+    if (
+        owner is not None
+        and owner.pooled
+        and (
+            (owns_whole_team and not keep_learning_outputs)
+            or len(owner.members) >= _TEAM_POOL_MIN_MEMBERS
+        )
+        and isinstance(memory, _CompositionMemory)
+        and all(
+            _row_safe(member, member_memory, size)
+            for member, member_memory in zip(owner.members, memory.members, strict=True)
+        )
+    ):
+        return apply(None)
 
     # Dropped learner values need no extra shape-only trace of the member.
     shape = jax.eval_shape(apply, None) if keep_learning_outputs else None
@@ -1645,7 +2606,7 @@ def _resolve_member(member: System | Policy | str) -> System:
 
 
 def _check_weights(weights: PolicyTree) -> np.ndarray:
-    """Require finite nonnegative pool shares with a positive finite total."""
+    """Require finite nonnegative pool or layout shares with a positive total."""
     values = np.asarray(weights, dtype=np.float64)
     if (
         values.ndim != 1
@@ -1655,9 +2616,7 @@ def _check_weights(weights: PolicyTree) -> np.ndarray:
         or not np.isfinite(values.sum())
         or values.sum() <= 0
     ):
-        raise ValueError(
-            "pool shares must be finite, nonnegative and have a positive total"
-        )
+        raise ValueError("shares must be finite, nonnegative and have a positive total")
     return values
 
 
@@ -1745,68 +2704,16 @@ def _build_composition(
     )
 
 
-def team(
-    *members: System | Policy | str,
-    slots: Sequence[Sequence[int | str] | int | str] | None = None,
-) -> System:
-    """Combine methods into one ordinary System with explicit action ownership.
+# One team member's slots: physical slots 0 to 4, class names, or a mix.
+type _SlotSelector = Sequence[int | str] | int | str
 
-    Parameters
-    ----------
-    *members : System | Policy | str
-        Methods or shared-loader references. One member defaults to every slot;
-        five default to slots 0 through 4. Other counts require slots.
-    slots : sequence[sequence[int | str] | int | str] | None
-        One selector per member. Integers name physical slots 0 through 4.
-        Class names Mage, Warrior, Hunter, Rogue and Priest select every matching
-        actor in the current roster. Mixing integers and names is supported.
-        Every incoming controlled active slot must have exactly one owner.
 
-    Returns
-    -------
-    System
-        An ordinary JAX or host System usable in raw loops, evaluation and
-        tournaments. variables.members and memory.members keep separate trees.
-        learning_outputs is a tuple in member order. All actor rows and physical
-        roster masks remain intact; controlled_mask limits retained actions.
-
-    Notes
-    -----
-    Owning a slot grants no extra information: every member receives the same
-    team inputs, which hold only what the team can see. Only controlled_mask
-    and valid differ, marking the slots and games the member acts for. Each
-    member keeps its own memory. Custom memory keeps its existing reset hook.
-    Member zero retains initialization/action keys; later generic
-    members fold the fixed MEMB domain and index. Scalar Policy adapters always
-    retain physical-slot keys, including evaluator-supplied keys.
-    Concrete coverage is checked at initialization/application; compiled callers
-    must preserve coverage when changing roster or selector values. Saved
-    evaluations record each slot's member in every game
-    (``load_results(...).table("policy_assignments")``).
-
-    Raises
-    ------
-    TypeError
-        A member or slot selector has an unsupported type.
-    ValueError
-        Members/selectors are empty, their counts differ, or a slot is invalid.
-        Overlap and missing coverage fail when the current roster is available.
-    """
-    if not members:
-        raise ValueError("team requires at least one member")
-    if slots is None:
-        if len(members) == 1:
-            slots = [list(range(5))]
-        elif len(members) == 5:
-            slots = list(range(5))
-        else:
-            raise ValueError(
-                "teams with two, three or four members need explicit slots"
-            )
-    if len(slots) != len(members):
+def _slot_table(slots: Sequence[_SlotSelector], count: int) -> np.ndarray:
+    """Return one layout as a (count, 10) table: five slots, then five classes."""
+    if len(slots) != count:
         raise ValueError("slots needs one selector per team member")
     names = {"mage": 5, "warrior": 6, "hunter": 7, "rogue": 8, "priest": 9}
-    table = np.zeros((len(members), 10), np.bool_)
+    table = np.zeros((count, 10), np.bool_)
     for index, selection in enumerate(slots):
         entries = cast(
             Sequence[int | str],
@@ -1823,11 +2730,95 @@ def team(
                 table[index, int(entry)] = True
             else:
                 raise ValueError("slots must be integers 0..4 or known class names")
+    return table
+
+
+def team[Layout: tuple[_SlotSelector, ...]](
+    *members: System | Policy | str,
+    slots: Sequence[_SlotSelector] | Mapping[Layout, float] | None = None,
+) -> System:
+    """Combine methods into one ordinary System with explicit action ownership.
+
+    Parameters
+    ----------
+    *members : System | Policy | str
+        Methods or shared-loader references. One member defaults to every slot;
+        five default to slots 0 through 4. Other counts require slots.
+    slots : sequence[sequence[int | str] | int | str] | mapping | None
+        One selector per member. Integers name physical slots 0 through 4.
+        Class names Mage, Warrior, Hunter, Rogue and Priest select every matching
+        actor in the current roster. Mixing integers and names is supported.
+        Every incoming controlled active slot must have exactly one owner.
+        A mapping from layouts (tuples of such selectors) to finite
+        nonnegative shares with a positive total draws one layout per game,
+        as pool draws one member: ``{((0,), (1, 2, 3, 4)): 1.0,
+        ((0, 1), (2, 3, 4)): 1.0}`` gives the first member slot 0 in about
+        half the games and slots 0 and 1 in the rest. Shares are normalized
+        once here. A mapping with one layout is the same team as its
+        sequence.
+
+    Returns
+    -------
+    System
+        An ordinary JAX or host System usable in raw loops, evaluation and
+        tournaments. variables.members and memory.members keep separate trees.
+        learning_outputs is a tuple in member order. All actor rows and physical
+        roster masks remain intact; controlled_mask limits retained actions.
+        With several layouts, variables.slots is a (layouts, members, 10)
+        table, variables.weights holds the normalized shares and memory.choice
+        holds each game's layout index.
+
+    Notes
+    -----
+    Owning a slot grants no extra information: every member receives the same
+    team inputs, which hold only what the team can see. Only controlled_mask
+    and valid differ, marking the slots and games the member acts for. Each
+    member keeps its own memory. Custom memory keeps its existing reset hook.
+    Member zero retains initialization/action keys; later generic
+    members fold the fixed MEMB domain and index. Scalar Policy adapters always
+    retain physical-slot keys, including evaluator-supplied keys.
+    Layouts are drawn at game start in the SLOT initialization-key domain and
+    kept until the game resets; variables.choices (int32, one per game)
+    replaces the draw, as for pool. Concrete coverage is checked at
+    initialization/application for every layout; compiled callers
+    must preserve coverage when changing roster or selector values. Saved
+    evaluations record each slot's member in every game
+    (``load_results(...).table("policy_assignments")``), so each game's layout
+    can be read from the record.
+
+    Raises
+    ------
+    TypeError
+        A member or slot selector has an unsupported type.
+    ValueError
+        Members/selectors are empty, their counts differ, a slot is invalid,
+        or layout shares are empty, negative, nonfinite or sum to zero.
+        Overlap and missing coverage fail when the current roster is available.
+    """
+    if not members:
+        raise ValueError("team requires at least one member")
+    if isinstance(slots, Mapping):
+        shares = _check_weights(list(slots.values()))
+        tables = np.stack([_slot_table(layout, len(members)) for layout in slots])
+    else:
+        if slots is None:
+            if len(members) == 1:
+                slots = [list(range(5))]
+            elif len(members) == 5:
+                slots = list(range(5))
+            else:
+                raise ValueError(
+                    "teams with two, three or four members need explicit slots"
+                )
+        shares = np.ones(1)
+        tables = _slot_table(slots, len(members))[None]
     return _build_composition(
         tuple(_resolve_member(member) for member in members),
         pooled=False,
-        weights=jnp.empty(0, jnp.float32),
-        slots=jnp.asarray(table),
+        weights=jnp.asarray(shares / shares.sum(), jnp.float32)
+        if len(tables) > 1
+        else jnp.zeros(0, jnp.float32),
+        slots=jnp.asarray(tables if len(tables) > 1 else tables[0]),
     )
 
 
@@ -1862,13 +2853,18 @@ def pool[Member: System | Policy | str](
     controls whole teams and learner outputs are dropped (training opponents
     and evaluate do both), JAX Policy members and built-in learner actors run
     on their own games only, in groups of ceil(B / 16), so a small share costs
-    about its share of the batch. Pools inside a team, such as fixed partners,
-    keep the full-batch route, which skips unowned Policy slots. A mixture
+    about its share of the batch. A pool of 8 or more members takes the same
+    route inside a team or with learner outputs kept, as a large pool of fixed
+    partners does; each member's learner outputs then read zero on games it
+    did not play. Smaller pools inside a team keep the full-batch route, which
+    skips unowned Policy slots and, below 8 members, costs no more per step
+    than splitting the games. A mixture
     evaluation does not promise paired member draws across spawn ends: evaluate
     each fixed member separately when paired per-member results are needed.
     Saved evaluations record the member drawn for every game
     (``load_results(...).table("policy_assignments")`` and the ``member``
-    column of ``system_metrics(by="game")``).
+    column of ``system_metrics(by="game")``). A pool with one member has nothing
+    to record.
 
     Raises
     ------
@@ -1884,7 +2880,7 @@ def pool[Member: System | Policy | str](
         tuple(_resolve_member(member) for member in member_weights),
         pooled=True,
         weights=jnp.asarray(weights / weights.sum(), jnp.float32),
-        slots=jnp.empty((len(weights), 10), jnp.bool_),
+        slots=jnp.zeros((len(weights), 10), jnp.bool_),
     )
 
 

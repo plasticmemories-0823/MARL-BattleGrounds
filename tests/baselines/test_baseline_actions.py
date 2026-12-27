@@ -2,8 +2,11 @@
 
 CPU cases cover every category, coupled legality, lifecycle neutral choices,
 independent keyed batches, probability/entropy gradients and public action
-acceptance. The spawn-frame mirror is checked exactly: MOVE_MIRROR negates the
-x of Core's unit directions and is an involution, mirror_action_indices is the
+acceptance. The greedy choice is the most likely legal index, ties go to the
+lowest index, and it stays legal when one head's choice restricts another's.
+The spawn-frame mirror is checked exactly: MOVE_MIRROR negates the
+x of Core's unit directions and is an involution, mirror_move returns a move
+outside 0..8 unchanged from either side, mirror_action_indices is the
 index form of the move-mask permutation over all 198 categories, and log
 probabilities and entropy are invariant under a simultaneous permutation of
 logits, mask and index. Scalar/odd batches are correctness checks, not GPU
@@ -27,6 +30,7 @@ from marl_battlegrounds.baselines.actions import (
     categorical_action_mask,
     decode_actions,
     encode_actions,
+    greedy_actions,
     mirror_action_indices,
     sample_actions,
 )
@@ -85,6 +89,30 @@ def test_joint_mask_excludes_false_pair_despite_true_marginals() -> None:
     assert np.isneginf(
         action_log_prob(jnp.zeros(198), flat, jnp.asarray(forbidden, jnp.int32))
     )
+
+
+def test_greedy_choice_is_the_most_likely_legal_index_under_coupled_masks() -> None:
+    joint = jnp.zeros((11, 2), jnp.bool_).at[0, 0].set(True).at[1, 1].set(True)
+    mask = ActionMask(
+        jnp.ones(9, jnp.bool_), jnp.any(joint, 1), jnp.any(joint, 0), joint
+    )
+    flat = categorical_action_mask(mask)
+    forbidden = int(
+        encode_actions(ActorAction(*(jnp.asarray(x, jnp.int32) for x in (0, 1, 0))))
+    )
+    # The forbidden pair has the largest logit; every legal index ties at zero.
+    chosen = greedy_actions(jnp.zeros(NUM_ACTIONS).at[forbidden].set(50.0), flat)
+    assert chosen.dtype == jnp.int32 and chosen.shape == ()
+    assert int(chosen) == int(np.flatnonzero(np.asarray(flat))[0])
+    logit_key, mask_key = jax.random.split(jax.random.key(5))
+    logits = jax.random.normal(logit_key, (64, NUM_ACTIONS))
+    masks = jax.random.bernoulli(mask_key, 0.3, (64, NUM_ACTIONS)).at[:, 7].set(True)
+    picked = np.asarray(cast(Array, jax.jit(greedy_actions)(logits, masks)))
+    legal = np.asarray(masks)
+    np.testing.assert_array_equal(
+        picked, np.where(legal, np.asarray(logits), -np.inf).argmax(-1)
+    )
+    assert legal[np.arange(64), picked].all()
 
 
 @pytest.mark.parametrize("shape", [(), (3,), (2, 3, 5)])
@@ -247,6 +275,11 @@ def test_move_mirror_negates_x_of_core_directions_and_is_an_involution() -> None
     )
     np.testing.assert_array_equal(mirror_move(moves, jnp.zeros(9, jnp.bool_)), moves)
     assert mirror_move(moves, jnp.ones(9, jnp.bool_)).dtype == jnp.int32
+    for dtype, unknown in ((jnp.int32, (-1, -9, 9, 100)), (jnp.uint8, (9, 17, 255))):
+        wrong = jnp.asarray(unknown, dtype)
+        for right_side in (False, True):
+            kept = mirror_move(wrong, jnp.full(wrong.shape, right_side))
+            np.testing.assert_array_equal(kept, wrong)
     with pytest.raises(TypeError):
         mirror_move(moves.astype(jnp.float32), jnp.ones(9, jnp.bool_))
     with pytest.raises(TypeError):

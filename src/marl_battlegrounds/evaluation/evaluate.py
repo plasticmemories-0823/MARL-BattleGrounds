@@ -5,13 +5,27 @@ JAX policies run in batches; host methods use synchronous Python calls with
 the same decision inputs. Optional metrics/replays go to memory or RunWriter.
 A saved run of a System with members (``scalar_reports.has_members``) also
 records which member played each slot of each game.
-Map defaults and saved-first conditions resolve before execution. This module
-does not train methods or use training trackers, automatic resets or collectors.
+Map defaults and saved-first conditions resolve before execution. Every pass
+plays one mode, Team Deathmatch or Capture the Flag, chosen by evaluate's task
+or by an exact schedule's configs. The outer programs the host calls (reset
+and the JAX chunks) compile under the package's outer_jit_compiler_options, as
+training's do, so validation and evaluation games compile one way. A pass with
+a host-executed team takes the host route, whose environment step compiles
+with early_launch_off_options() and whose network calls and bookkeeping
+compile under JAX's defaults: those jits also run inside traced programs (the
+JAX route's _jax_system_chunk, through _system_advance), and JAX accepts
+compiler options only on a top-level jit. The execution settings saved with
+every pass name the options its games ran under: the policy on the JAX route,
+the environment step's options on the host route (its resets compile under the
+policy on both routes).
+This module does not train methods or use training trackers, automatic resets
+or collectors.
 """
 
 # Numerical execution and recording use shared private authorities.
 # pyright: reportPrivateUsage=false
 
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
@@ -27,8 +41,19 @@ import numpy as np
 from jax import Array
 from numpy.typing import NDArray
 
+from marl_battlegrounds._compiler_options import (
+    early_launch_off_options,
+    outer_jit_compiler_options,
+)
 from marl_battlegrounds._config_checks import run_config_check
-from marl_battlegrounds._tdm_assets import current_map_id
+from marl_battlegrounds._task_settings import (
+    DEFAULT_SCORE_THRESHOLDS,
+    TASK_MODES,
+    TaskName,
+    check_mode_released,
+    check_task_name,
+    released_task_names,
+)
 from marl_battlegrounds.core import env as core
 from marl_battlegrounds.core.config import (
     validate_env_config,
@@ -42,8 +67,12 @@ from marl_battlegrounds.environment import (
     InitialSnapshot,
     MetricMode,
     make,
+    score_threshold_for_mode,
 )
 from marl_battlegrounds.evaluation._metrics.episode_metrics import MetricValues
+from marl_battlegrounds.evaluation._metrics.full_metrics import (
+    metric_columns_for_totals,
+)
 from marl_battlegrounds.evaluation._metrics.scalar_reports import has_members
 from marl_battlegrounds.evaluation._recording.collection_types import (
     CollectedAssignments,
@@ -63,6 +92,7 @@ from marl_battlegrounds.evaluation._replays.replay import RuntimeProvenanceV1
 from marl_battlegrounds.evaluation._replays.replay_capture import ReplayPackets
 from marl_battlegrounds.evaluation._replays.replay_recording import ReplayCollector
 from marl_battlegrounds.evaluation._replays.replay_v4 import ReplayArtifactV4
+from marl_battlegrounds.evaluation._replays.replay_v5 import ReplayArtifactV5
 from marl_battlegrounds.evaluation.evaluation_conditions import (
     OMITTED,
     Omitted,
@@ -81,12 +111,14 @@ from marl_battlegrounds.evaluation.evaluation_conditions import (
 )
 from marl_battlegrounds.evaluation.host_evidence import HostRun, current_run
 from marl_battlegrounds.evaluation.metric_catalog import (
-    FULL_METRIC_NAMES,
-    METRIC_SCHEMA_ID,
-    METRIC_SCHEMA_VERSION,
     PRIORITY_METRIC_NAMES,
+    metric_schema_for_task_mode,
+    saved_metric_names,
 )
-from marl_battlegrounds.evaluation.models import EvaluationEpisodeContextV4
+from marl_battlegrounds.evaluation.models import (
+    EvaluationEpisodeContextV4,
+    EvaluationEpisodeContextV5,
+)
 from marl_battlegrounds.evaluation.policy_execution import (
     Policy,
     PolicyApply,
@@ -100,6 +132,7 @@ from marl_battlegrounds.evaluation.policy_execution import (
     apply_policy_batch,
     initial_policy_carry,
     select_policy_carry,
+    without_deprecated_policy_warnings,
 )
 from marl_battlegrounds.evaluation.recording_identity import (
     normalize_system_registration,
@@ -125,13 +158,15 @@ from marl_battlegrounds.evaluation.system_evaluation import (
 )
 from marl_battlegrounds.policies.input import Observations
 from marl_battlegrounds.tasks import (
-    CANONICAL_TDM_EVALUATION_MAP_IDS,
     AgentClassName,
     TDMMapInfo,
     _roster_ids,
     _swap_spawn_banks,
     canonical_tournament_rosters,
-    make_standard_team_deathmatch_config,
+    check_config_task,
+    listed_map_id,
+    make_standard_config,
+    task_for_mode,
 )
 
 type Columns = dict[str, NDArray[np.generic]]
@@ -324,7 +359,9 @@ def _empty_completed(
         jnp.zeros((count, 2), jnp.int32),
         state.config,
         empty(len(PRIORITY_METRIC_NAMES)) if state.priority is not None else None,
-        empty(len(FULL_METRIC_NAMES)) if state.full is not None else None,
+        empty(len(metric_columns_for_totals(state.full)))
+        if state.full is not None
+        else None,
         jnp.full(count, -1, jnp.int32),
         state.lifecycle_error,
         None if members is None else _Members(*(jnp.full_like(v, -1) for v in members)),
@@ -363,7 +400,7 @@ def _retain_completion(
     return retained._replace(lifecycle_error=old.lifecycle_error | info.lifecycle_error)
 
 
-@jax.jit
+@jax.jit(compiler_options=outer_jit_compiler_options())
 def _reset(
     env: Environment,
     keys: Array,
@@ -387,21 +424,26 @@ def _reset(
 def _initial_snapshots(
     specs: Sequence[EpisodeSpec],
     keys: Array,
+    authored: dict[tuple[int, int], InitialSnapshot],
 ) -> InitialSnapshot | None:
     """Prepare authored starts only when this batch contains one.
 
     Build matching Core state/observation/masks for every lane, using ordinary
     reset for the remaining lanes. Inputs have already passed host validation.
-    Return None for an entirely ordinary batch; do not retain extra start history.
+    Return None for an entirely ordinary batch.
 
     An authored start takes no random key, so lanes that share the same authored
-    state and configuration objects share one prepared start. Building it once
-    per batch, not once per lane, removes the repeated host-side validation and
-    observation work that otherwise dominates short scenario games.
+    state and configuration objects share one prepared start. ``authored`` holds
+    the starts already prepared in this evaluate call, keyed by the two objects'
+    ``id``; the caller creates it once per call and keeps every spec alive for
+    the whole call, so an ``id`` cannot be reused for another object. Refills
+    then reuse a start instead of repeating the host-side validation and
+    observation work that otherwise dominates short scenario games. New starts
+    are added to ``authored``, which keeps every distinct prepared start (state,
+    observation and masks) on its device until the evaluate call returns.
     """
     if all(spec.initial_state is None for spec in specs):
         return None
-    authored: dict[tuple[int, int], InitialSnapshot] = {}
     rows: list[InitialSnapshot] = []
     for index, spec in enumerate(specs):
         if spec.initial_state is None:
@@ -423,7 +465,10 @@ def _initial_snapshots(
     return cast(InitialSnapshot, jax.tree.map(stack, *rows))
 
 
-@jax.jit(static_argnames=("apply_a", "apply_b", "chunk_size"))
+@jax.jit(
+    static_argnames=("apply_a", "apply_b", "chunk_size"),
+    compiler_options=outer_jit_compiler_options(),
+)
 def _jax_chunk(
     env: Environment,
     apply_a: PolicyApply,
@@ -478,15 +523,23 @@ def _jax_chunk(
     return jax.lax.scan(advance, carry, None, length=chunk_size)
 
 
-@jax.jit
-def _step_environment(
+def _advance_environment(
     env: Environment,
     key: Array,
     state: EnvironmentState,
     action: Action,
 ) -> tuple[Observations, EnvironmentState, Reward, DoneFlags, EpisodeInfo]:
-    """Reuse the wrapper's compiled step for batches driven by host policies."""
+    """Advance every game once through the wrapper's numerical step."""
     return env.step(key, state, action)
+
+
+# _system_advance runs on both routes. Inside the JAX route's traced chunks this
+# step is a nested jit, where JAX rejects compiler options; the host route calls
+# _host_step_environment instead, a top-level program with early launch off.
+_step_environment = jax.jit(_advance_environment)
+_host_step_environment = jax.jit(
+    _advance_environment, compiler_options=early_launch_off_options()
+)
 
 
 def _host_chunk(
@@ -526,7 +579,7 @@ def _host_chunk(
         )
         observations, state, _, _, info = cast(
             tuple[Observations, EnvironmentState, Reward, DoneFlags, EpisodeInfo],
-            _step_environment(
+            _host_step_environment(
                 env,
                 episode_keys(root_key, seed_ids, local_steps, 1),
                 carry.state,
@@ -686,9 +739,13 @@ def _system_advance(
     remain dynamic. A carried member record folds in this decision's reported
     policy IDs before the finished game's fields are retained. Learner outputs
     are discarded inside application, before any host transfer. Refilling is the
-    host scheduler's separate responsibility.
+    host scheduler's separate responsibility. A pass with a host-executed method
+    runs this on the host, so its step is _host_step_environment; a pass of two
+    JAX methods runs it inside _jax_system_chunk, so its step is a nested jit.
     """
     local = current.state.core_state.step_count - current.state.initial_step_count
+    host = "host" in (execution_a.execution, execution_b.execution)
+    step = _host_step_environment if host else _step_environment
     actions, memory, _ = _apply_system_pair(
         execution_a,
         execution_b,
@@ -703,9 +760,7 @@ def _system_advance(
     )
     observations, state, _, _, info = cast(
         tuple[Observations, EnvironmentState, Reward, DoneFlags, EpisodeInfo],
-        _step_environment(
-            env, episode_keys(root_key, seed_ids, local, 1), current.state, actions
-        ),
+        step(env, episode_keys(root_key, seed_ids, local, 1), current.state, actions),
     )
     members = (
         None
@@ -726,7 +781,10 @@ def _system_advance(
     )
 
 
-@jax.jit(static_argnames=("execution_a", "execution_b", "chunk_size", "capture_routes"))
+@jax.jit(
+    static_argnames=("execution_a", "execution_b", "chunk_size", "capture_routes"),
+    compiler_options=outer_jit_compiler_options(),
+)
 def _jax_system_chunk(
     env: Environment,
     execution_a: _SystemExecution,
@@ -874,14 +932,17 @@ def normalize_episode_specs(
     max_steps: int,
     *,
     red_zone_depth: float,
+    task: TaskName = "tdm",
 ) -> tuple[EpisodeSpec, ...]:
     """Resolve map choices into an exact cyclic episode schedule.
 
     Parameters
     ----------
     maps : Iterable[MapInput] | None
-        Integer IDs, TDMMapInfo or scalar EnvConfig entries. None uses the
-        canonical evaluation map IDs; an explicit sequence must not be empty.
+        Integer IDs, TDMMapInfo or scalar EnvConfig entries. A TDMMapInfo
+        must be the task's current entry (list_tdm_maps or list_ctf_maps). None
+        uses the task's test maps (47-51 in both modes today); an explicit
+        sequence must not be empty.
     num_episodes : int
         Positive total count, already validated by the caller.
     team_a_roster : Sequence[AgentClassName]
@@ -889,14 +950,20 @@ def normalize_episode_specs(
     team_b_roster : Sequence[AgentClassName]
         Ordered classes for map-built Team B configs.
     score_threshold : int
-        Score target for map-built configs.
+        Score target for map-built configs: TDM points, or CTF captures (pass
+        DEFAULT_CTF_SCORE_THRESHOLD, 3, for CTF's default).
     max_steps : int
         Horizon in ticks for map-built configs.
     red_zone_depth : float
         Required keyword: Red Zone depth in map units for map-built configs
         (a Python float; 0.0 keeps one point per death). There is no default,
         so every caller states the rule it means; pass
-        tasks.DEFAULT_TDM_RED_ZONE_DEPTH (5.0) for today's default.
+        tasks.DEFAULT_TDM_RED_ZONE_DEPTH (5.0) for today's default. Under
+        ``"ctf"`` it must be exactly 0.0, because CTF has no Red Zone.
+    task : TaskName, default="tdm"
+        The mode map-built configs play: ``"tdm"`` or ``"ctf"``, built with
+        tasks.make_standard_config. Explicit EnvConfig entries keep their own
+        mode; evaluate checks it against its task.
 
     Returns
     -------
@@ -912,8 +979,9 @@ def normalize_episode_specs(
         red_zone_depth is not a Python float (Core's check on a map-built
         config).
     ValueError
-        Choices are empty or a map-built config is invalid, including a
-        red_zone_depth that Core rejects.
+        Choices are empty, task is not a task name, or a map-built config is
+        invalid, including a red_zone_depth that Core rejects or a CTF depth
+        other than 0.0.
 
     Notes
     -----
@@ -922,7 +990,7 @@ def normalize_episode_specs(
         against them separately. No bank exchange, phase-based map selection or
         random episode sampling occurs.
     """
-    choices = tuple(CANONICAL_TDM_EVALUATION_MAP_IDS if maps is None else maps)
+    choices = tuple(default_maps("evaluation", task) if maps is None else maps)
     if not choices:
         raise ValueError("maps must contain at least one map or configuration")
     resolved: list[tuple[int | None, EnvConfig]] = []
@@ -931,14 +999,15 @@ def normalize_episode_specs(
         if isinstance(item, EnvConfig):
             resolved.append((None, item))
             continue
-        map_id = current_map_id(item) if isinstance(item, TDMMapInfo) else item
+        map_id = listed_map_id(item, task) if isinstance(item, TDMMapInfo) else item
         if isinstance(map_id, bool) or not isinstance(map_id, Integral):
             raise TypeError(
                 "maps must contain integer map IDs, TDMMapInfo or EnvConfig"
             )
         map_id = int(map_id)
         if map_id not in cache:
-            cache[map_id] = make_standard_team_deathmatch_config(
+            cache[map_id] = make_standard_config(
+                task,
                 map_id=map_id,
                 team_a_roster=team_a_roster,
                 team_b_roster=team_b_roster,
@@ -1033,6 +1102,34 @@ class _MetricTable:
         return {name: columns[name] for name in (*IDENTITY_COLUMNS, *self.names)}
 
 
+def _played_task(specs: Sequence[EpisodeSpec]) -> TaskName:
+    """Return the one task an exact schedule plays.
+
+    specs is a nonempty EpisodeSpec sequence. Every config must be in one
+    task's mode: Team Deathmatch ("tdm") or Capture the Flag ("ctf"). Raise
+    ValueError for a mode that is not released yet (check_mode_released), for a
+    neutral or King of the Hills config ("evaluation plays
+    only 'tdm' and 'ctf' configs, not task_mode 0") and for a schedule that
+    mixes the two modes. Host-only; reads each config's task_mode int.
+    """
+    modes = {int(spec.env_config.task_mode) for spec in specs}
+    for mode in sorted(modes):
+        check_mode_released(mode)
+    tasks = {task_for_mode(mode) for mode in modes}
+    if None in tasks:
+        raise ValueError(
+            f"evaluation plays only {' and '.join(map(repr, released_task_names()))} "
+            "configs, "
+            f"not task_mode {min(m for m in modes if task_for_mode(m) is None)}"
+        )
+    if len(tasks) > 1:
+        raise ValueError(
+            "every episode config must play one mode; this schedule mixes "
+            f"task_mode {sorted(modes)[0]} and {sorted(modes)[1]}"
+        )
+    return cast(TaskName, tasks.pop())
+
+
 def _run_evaluation(
     team_a: System | Policy | str,
     team_b: System | Policy | str,
@@ -1073,6 +1170,8 @@ def _run_evaluation(
         optional seed ID and an optional authored start. Banks are not
         exchanged. Configs must pass Core's host validator: rule scalars
         are Python int/float values, while array fields are JAX arrays.
+        Every config plays one mode, Team Deathmatch or Capture the Flag
+        (_played_task); the game handle plays that mode.
     seed : int
         Root uint32 integer, default 0. Episode seed IDs and local step
         counts determine streams independently of scheduling order.
@@ -1169,6 +1268,10 @@ def _run_evaluation(
     ValueError
         A setting, schedule, config, selection or output combination
         is invalid, or saved run details do not match the resumed pass.
+        This includes configs of no task's mode or of two modes, and full
+        metrics still to play whose task saves another metric schema than the
+        run records (a pass keeps its run's schema), all refused before any
+        game or file change.
     RuntimeError
         The writer is closed/failed, or execution violates an
         internal completion or requested-metric contract.
@@ -1225,9 +1328,8 @@ def _run_evaluation(
                 validated_starts.add(start_identity)
         if id(spec.env_config) not in validated:
             run_config_check(validate_env_config, spec.env_config)
-            if int(spec.env_config.task_mode) != 1:
-                raise ValueError("evaluate currently supports TDM configurations")
             validated.add(id(spec.env_config))
+    task = _played_task(specs)
     if writer is not None and (output_dir is not None or resume_from is not None):
         raise ValueError("writer cannot be combined with output_dir or resume_from")
     if output_dir is not None and run_id is not None:
@@ -1238,7 +1340,7 @@ def _run_evaluation(
     if not phase or not pass_id:
         raise ValueError("phase and pass_id must be nonempty")
     env = make(
-        "tdm",
+        task,
         num_envs=batch_size,
         metrics=metrics,
         full_metrics_episodes=full_metrics_episodes,
@@ -1257,6 +1359,9 @@ def _run_evaluation(
     execution_a, variables_a, base_carry_a = prepare_evaluation_system(team_a)
     execution_b, variables_b, base_carry_b = prepare_evaluation_system(team_b)
     native = team_a.execution == team_b.execution == "jax"
+    # The options this pass's games compile under, for its record: the policy
+    # on the JAX route; the host route's environment step options otherwise.
+    ran_under = outer_jit_compiler_options() if native else early_launch_off_options()
     device = None
     if native:
         placements = {
@@ -1293,9 +1398,32 @@ def _run_evaluation(
         or resume_from is not None
         or replay_selection
     )
+    # A run's full_metrics.csv has one column list, so a pass keeps the metric
+    # schema its run recorded (a Capture the Flag run saved before
+    # "marlbg.ctf.scalar" existed says "marlbg.tdm.scalar" 15); a new run, or
+    # results kept in memory, take the task's.
+    task_schema = metric_schema_for_task_mode(TASK_MODES[task])
+    if writer is not None:
+        run_schema = writer.metric_schema
+    elif resume_from is not None:
+        run_details = (
+            saved[0]
+            if saved is not None
+            else json.loads((Path(resume_from) / "run_details.json").read_bytes())
+        )
+        run_schema = cast(
+            tuple[str, int],
+            (
+                run_details.get("metric_schema_id"),
+                run_details.get("metric_schema_version"),
+            ),
+        )
+    else:
+        run_schema = task_schema
+    metric_schema_id, metric_schema_version = run_schema
     metadata: dict[str, object] = {
-        "metric_schema_id": METRIC_SCHEMA_ID,
-        "metric_schema_version": METRIC_SCHEMA_VERSION,
+        "metric_schema_id": metric_schema_id,
+        "metric_schema_version": metric_schema_version,
         "seed": int(seed),
         "rng_protocol": "episode-fold-in-v1",
         "phase": phase,
@@ -1346,7 +1474,11 @@ def _run_evaluation(
             # establish how earlier games used randomness.
             if "method_sampling" in previous_details:
                 metadata["method_sampling"] = previous_details["method_sampling"]
-        metadata.update(capture_recording_provenance(num_envs=batch_size))
+        metadata.update(
+            capture_recording_provenance(
+                num_envs=batch_size, compiler_options=ran_under
+            )
+        )
         if _verify_only and saved_sampling_pass is not None:
             # Old games keep their original source evidence during inspection.
             # Ordinary writer recovery still checks the current source identity.
@@ -1375,7 +1507,7 @@ def _run_evaluation(
         # them too. Sampling inspection is setup-only (at most one scalar read
         # from the device), so in-memory summaries label intervals as saved
         # runs do.
-        metadata["execution_settings"] = capture_execution_settings()
+        metadata["execution_settings"] = capture_execution_settings(ran_under)
         metadata["method_sampling"] = {
             "team_a": method_sampling_fact(team_a),
             "team_b": method_sampling_fact(team_b),
@@ -1494,6 +1626,18 @@ def _run_evaluation(
         for team in (team_a, team_b)
         if isinstance(team, System) and team.resource_scope is not None
     ]
+    # Full metrics still to play must have the run's schema. Checked before the
+    # writer opens, so a refused pass is never registered.
+    done = cast(
+        Iterable[int],
+        () if saved is None else saved[1].get("completed_episode_ids", ()),
+    )
+    if not _verify_only and run_schema != task_schema and full_ids - set(done):
+        raise ValueError(
+            f"this run saves {run_schema[0]} version {run_schema[1]} full metrics, "
+            f"and {task!r} games save {task_schema[0]} version {task_schema[1]}; "
+            "start a new run for these games"
+        )
     if _verify_only:
         if saved is None:
             raise ValueError("Read-only verification requires a saved pass")
@@ -1513,6 +1657,7 @@ def _run_evaluation(
                     phase=phase,
                     pass_id=pass_id,
                     policies=policies,
+                    task=task,
                     details=pass_details,
                     _expected_run_id=run_id if resume_from is not None else None,
                 )
@@ -1569,6 +1714,8 @@ def _run_evaluation(
                 writer.mark_pass_result(
                     "complete", schedule_digest=str(metadata["schedule_digest"])
                 )
+            if writer is not None and writer._waiting:
+                return EvaluationResult({}, {}, (), metadata, tuple(sorted(previous)))
             return EvaluationResult(
                 {},
                 {},
@@ -1590,6 +1737,9 @@ def _run_evaluation(
             if resource_scopes
             else None
         )
+        if writer is not None:
+            writer._evidence_watches = evidence is not None
+            cleanup.callback(setattr, writer, "_evidence_watches", False)
         if evidence is not None:
             cleanup.enter_context(evidence.scope())
         for scope in resource_scopes:
@@ -1623,7 +1773,7 @@ def _run_evaluation(
                 team_a, team_b
             )
         env = make(
-            "tdm",
+            task,
             num_envs=batch_size,
             metrics=metrics,
             full_metrics_episodes=full_selection,
@@ -1633,15 +1783,19 @@ def _run_evaluation(
             PRIORITY_METRIC_NAMES, priority_ids if writer is None else ()
         )
         full = _MetricTable.create(
-            FULL_METRIC_NAMES, full_ids if writer is None else ()
+            cast(tuple[str, ...], saved_metric_names(*run_schema)),
+            full_ids if writer is None else (),
         )
-        replays: list[ReplayArtifactV4] = []
+        replays: list[ReplayArtifactV4 | ReplayArtifactV5] = []
         collector = None
         if replay_selection and writer is None:
 
             def context(
                 packet: ReplayPackets,
-            ) -> tuple[EvaluationEpisodeContextV4, RuntimeProvenanceV1]:
+            ) -> tuple[
+                EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5,
+                RuntimeProvenanceV1,
+            ]:
                 """Build known context for the first packet of one selected in-memory
                 replay, naming each champion slot's controller from the live
                 team_a and team_b methods.
@@ -1671,6 +1825,8 @@ def _run_evaluation(
         initial_a, initial_b = place((initial_a, initial_b))
         root = place(jax.random.key(int(seed)))
         lanes = list(pending[:batch_size])
+        # Authored starts prepared in this call; `pending` keeps their specs alive.
+        authored_starts: dict[tuple[int, int], InitialSnapshot] = {}
         real_lane_count = len(lanes)
         # Padding IDs cannot alias any real game, including completed resume rows.
         padding_count = batch_size - real_lane_count
@@ -1703,7 +1859,7 @@ def _run_evaluation(
                 reset_keys,
                 place(_stack_configs(lanes)),
                 ids(),
-                initial=place(_initial_snapshots(lanes, reset_keys)),
+                initial=place(_initial_snapshots(lanes, reset_keys, authored_starts)),
             ),
         )
         if padding_count:
@@ -1912,7 +2068,7 @@ def _run_evaluation(
                         ids(),
                         carry.state,
                         mask,
-                        place(_initial_snapshots(lanes, reset_keys)),
+                        place(_initial_snapshots(lanes, reset_keys, authored_starts)),
                     ),
                 )
                 if isinstance(carry, _SystemCarry):
@@ -1939,7 +2095,8 @@ def _run_evaluation(
         if evidence is not None:
             evidence.flush()
         if writer is not None:
-            writer.flush()
+            if evidence is not None or contract is None:
+                writer._save()
             if evidence is not None:
                 evidence.completed(writer.completed_episode_ids)
             if contract is not None:
@@ -1949,6 +2106,16 @@ def _run_evaluation(
         if writer is not None and writer.host_evidence:
             metadata["host_evidence"] = writer.host_evidence
         metadata["completion_order"] = list(results)
+        if writer is not None and writer._waiting:
+            # A tournament reads its files once, at the end. The record on disk may
+            # still be older than this pass.
+            return EvaluationResult(
+                {},
+                {},
+                tuple(results[value] for value in sorted(results)),
+                metadata,
+                tuple(sorted(previous | results.keys())),
+            )
         return EvaluationResult(
             priority.columns(spec_by_id, identity, config_ids),
             full.columns(spec_by_id, identity, config_ids),
@@ -1966,7 +2133,7 @@ def _run_evaluation(
 
 
 def evaluate_scenarios(
-    system: str | System | Policy = "tdm-alpha",
+    system: str | System | Policy = "tdm-alpha-v2",
     scenario_ids: Sequence[int] = (1,),
     *,
     opponent: str | System | Policy | None = None,
@@ -1982,7 +2149,7 @@ def evaluate_scenarios(
 
     Parameters
     ----------
-    system : str or System or Policy, default='tdm-alpha'
+    system : str or System or Policy, default='tdm-alpha-v2'
         Team A method. Strings use load_method: a built-in policy, saved actor
         directory or trusted module:function factory. Live methods keep their
         normal information limits; caller-owned external sessions stay open.
@@ -2038,13 +2205,17 @@ def evaluate_scenarios(
     Each resolved method reference is loaded once. No method-family restriction
     or alternate evaluator is added. Paths use the caller's working folder.
     Use evaluate_episodes for custom starts, writers and other scheduling choices.
+    The scripted teams tdm-alpha-v2, tdm-beta-v2, tdm-gamma-v2 and tdm-delta carry
+    route tables for the 52 installed maps. make_fast_tdm_policy, in
+    marl_battlegrounds.modes.team_deathmatch.bots.fast_bots, builds one of them with
+    tables for other layouts, such as a scenario's.
     """
     from marl_battlegrounds._method_loading import (
         _method_loading_scope,
         _method_output_paths,
         load_method,
     )
-    from marl_battlegrounds.evaluation.tdm_scenarios import TDM_BETA_SCENARIO_IDS
+    from marl_battlegrounds.modes.team_deathmatch.scenarios import TDM_BETA_SCENARIO_IDS
     from marl_battlegrounds.tasks import load_tdm_scenario
 
     if not scenario_ids or any(
@@ -2072,16 +2243,15 @@ def evaluate_scenarios(
         challenger = load_method(system) if isinstance(system, str) else system
         opponents: list[System | Policy] = []
         for identifier in scenario_ids:
-            reference = (
-                opponent
-                if opponent is not None
-                else (
-                    "tdm-beta" if identifier in TDM_BETA_SCENARIO_IDS else "tdm-alpha"
+            if opponent is None:
+                # Each scenario keeps the opponent that its winning line was found on.
+                own = "tdm-beta" if identifier in TDM_BETA_SCENARIO_IDS else "tdm-alpha"
+                with without_deprecated_policy_warnings():
+                    opponents.append(load_method(own))
+            else:
+                opponents.append(
+                    load_method(opponent) if isinstance(opponent, str) else opponent
                 )
-            )
-            opponents.append(
-                load_method(reference) if isinstance(reference, str) else reference
-            )
     options: dict[str, Any] = {}
     if seed is not None:
         options["seed"] = seed
@@ -2159,6 +2329,10 @@ def evaluate_episodes(
         Nonempty exact scalar configurations and unique positive int32 IDs.
         No automatic bank exchange, extra game or counterpart is added. A single
         authored episode is valid. Declared comparisons need two exact conditions.
+        Every config plays one mode, Team Deathmatch or Capture the Flag; the
+        configs say which, so there is no task argument. A Capture the Flag
+        pass records options["task"] = "ctf" and cannot capture replays yet.
+        Only "tdm" can be played in this release.
     seed : int, default=0
         uint32 root for scheduled episode/decision keys. Omission on resume uses
         the saved value; explicitly passing zero checks that value instead.
@@ -2172,6 +2346,10 @@ def evaluate_episodes(
         This avoids compiling a new batch shape for a short validation pass.
     metrics : {'priority', 'full', 'none'}, default='priority'
         Default scalar collection. none still retains required game outcomes.
+        Full columns follow the task: Capture the Flag games save their own
+        list ("marlbg.ctf.scalar"), Team Deathmatch games "marlbg.tdm.scalar".
+        A saved run keeps one list, so full metrics for games whose task saves
+        another schema than the run recorded are refused before any game.
     full_metrics_episodes, replay_episodes : iterable of int, default=()
         Scheduled IDs for optional full measurements or replays. Selected full
         games retain priority values too, even under none. No selection is implicit.
@@ -2213,7 +2391,9 @@ def evaluate_episodes(
     ------
     ValueError, TypeError
         A method layout, configuration, selection, schedule, version or explicit
-        resume assertion is invalid. Rejection precedes new output or recovery.
+        resume assertion is invalid, or full metrics are asked for games whose
+        task saves another metric schema than the run ("...; start a new run for
+        these games"). Rejection precedes new output or recovery.
     RuntimeError
         Execution or a recording invariant fails. Provider errors propagate;
         no action is fabricated and external state is not rolled back.
@@ -2277,7 +2457,9 @@ def _evaluate_tournament_episodes(
     identities; None uses current catalog metadata. Supplied identities undergo
     approved-history and source-geometry checks before writer mutation. No public
     setting or alternate executor is introduced. Results are returned after
-    ordinary recording and pass completion through the shared RunWriter.
+    ordinary recording and pass completion through the shared RunWriter. A
+    schedule whose configs play Capture the Flag records options["task"] =
+    "ctf"; a Team Deathmatch schedule records no task key.
     """
     saved = read_saved_pass(resume_from, writer, phase, pass_id)
     details = None if saved is None else saved[1]["details"]
@@ -2309,6 +2491,10 @@ def _evaluate_tournament_episodes(
         "save_replays": option(save_replays, saved_options, "save_replays", 0),
     }
     specs = tuple(episodes)
+    # The configs say the mode. Only a non-TDM pass records it, so every
+    # explicit pass saved before this key still matches.
+    if specs and (task := _played_task(specs)) != "tdm":
+        options["task"] = task
     selected = capture_ids(
         [s.episode_id for s in specs],
         options["replay_episodes"],
@@ -2371,6 +2557,7 @@ def evaluate(
     score_threshold: int | Omitted = OMITTED,
     max_steps: int | Omitted = OMITTED,
     red_zone_depth: float | Omitted = OMITTED,
+    task: TaskName | Omitted = OMITTED,
     phase: str = "evaluation",
     pass_id: str = "1",
     chunk_size: int = 16,
@@ -2419,6 +2606,10 @@ def evaluate(
     metrics : {'priority', 'full', 'none'}, default='priority'
         Default measurement level. Required lengths, scores and outcomes remain
         available under none without implying that priority measurements exist.
+        Full columns follow the task: Capture the Flag games save their own
+        list ("marlbg.ctf.scalar"), Team Deathmatch games "marlbg.tdm.scalar".
+        A saved run keeps one list, so full metrics for games whose task saves
+        another schema than the run recorded are refused before any game.
     full_metrics_episodes, replay_episodes : iterable of int, default=()
         Optional scheduled IDs. Selected full records include priority values
         even under none. Replays are independent of metric mode and file output.
@@ -2435,10 +2626,11 @@ def evaluate(
     writer : RunWriter | None, default=None
         Caller-owned writer, mutually exclusive with both path options. Conditions
         are checked before pass changes. The writer is flushed but left open.
-    score_threshold, max_steps : int, default=20 / 300
-        Rules for map-built configurations. Explicit custom configurations retain
-        exact values; conflicting nondefault overrides are errors.
-    red_zone_depth : float, default=5.0 (DEFAULT_TDM_RED_ZONE_DEPTH)
+    score_threshold, max_steps : int, default=the task's winning score / 300
+        Rules for map-built configurations. The winning score counts TDM points
+        (default 20) or CTF captures (default 3). Explicit custom configurations
+        retain exact values; conflicting nondefault overrides are errors.
+    red_zone_depth : float, default=5.0 in "tdm", 0.0 in "ctf"
         Red Zone depth in map units for map-built configurations. When an
         agent dies inside its own team's Red Zone (the strip this deep at its
         own spawn edge), the enemy team gets 2 points instead of 1; it is
@@ -2456,6 +2648,16 @@ def evaluate(
         omitted: 0.0 differs from the saved pass and 5.0 conflicts with the
         source. A pass saved before the Red Zone rule cannot be resumed at
         all, whatever maps and red_zone_depth are; its results stay readable.
+        Capture the Flag has no Red Zone: under ``"ctf"`` the depth must be
+        omitted or exactly 0.0, and the pass records 0.0.
+    task : {"tdm", "ctf"}, default="tdm"
+        Only "tdm" can be played in this release.
+        The mode every game plays, the same names make takes: map IDs are
+        built in this mode and from its own map listing, and exact EnvConfig
+        entries must be in it. On resume an omitted task inherits the saved
+        pass, and a different task raises. A "ctf" pass records
+        options["task"]; a "tdm" pass records no task key, exactly as passes
+        saved before this setting, so they still resume unchanged.
     phase, pass_id : str, default='evaluation' / '1'
         Nonempty saved pass identity. Exact phase names govern new automatic map
         selection. Use distinct pass IDs for repeated validation checkpoints.
@@ -2477,8 +2679,12 @@ def evaluate(
         red_zone_depth that is not a Python float (TypeError) or that differs
         from an exact source or the saved pass (ValueError), and a resume of
         a pass saved before the Red Zone rule (ValueError "This pass was saved
-        before the Red Zone rule. ..."). Scientific validation occurs before
-        new files, writer recovery or pass changes.
+        before the Red Zone rule. ..."). Also ValueError for an unknown task,
+        an exact config in another mode ("... which task 'tdm' does not play;
+        pass task='ctf'"), a CTF depth other than 0.0, and full metrics into a
+        run of the other task's metric schema ("...; start a new run for these
+        games"). Scientific validation occurs before new files, writer recovery
+        or pass changes.
     RuntimeError, OSError
         Execution, provider or recording fails. Earlier durable chunks remain
         valid; no fake actions, retry or provider rollback is performed.
@@ -2501,7 +2707,7 @@ def evaluate(
 
     >>> import marl_battlegrounds as marl_bgs
     >>> result = marl_bgs.evaluate(
-    ...     "random", "tdm-alpha", num_episodes=2, maps=[47],
+    ...     "random", "tdm-alpha-v2", num_episodes=2, maps=[47],
     ...     num_envs=2, max_steps=16, red_zone_depth=6.0,
     ... )
     >>> result.metadata["evaluation_contract"]["options"]["red_zone_depth"]
@@ -2528,6 +2734,7 @@ def evaluate(
         score_threshold=score_threshold,
         max_steps=max_steps,
         red_zone_depth=red_zone_depth,
+        task=task,
         phase=phase,
         pass_id=pass_id,
         chunk_size=chunk_size,
@@ -2562,6 +2769,7 @@ def _generated_evaluation_request(
     score_threshold: int | Omitted = OMITTED,
     max_steps: int | Omitted = OMITTED,
     red_zone_depth: float | Omitted = OMITTED,
+    task: TaskName | Omitted = OMITTED,
     phase: str = "evaluation",
     pass_id: str = "1",
     chunk_size: int = 16,
@@ -2575,7 +2783,13 @@ def _generated_evaluation_request(
     contract. A supplied red_zone_depth (not OMITTED) is also checked against
     every exact source config: new ones from maps and, on resume, saved ones.
     A saved pass from before the Red Zone rule is refused first, before any
-    option, map or source is resolved.
+    option, map or source is resolved. The task is resolved before the other
+    options, because the winning score's and the depth's defaults are the
+    task's (DEFAULT_SCORE_THRESHOLDS, DEFAULT_RED_ZONE_DEPTHS). A missing
+    saved task reads as "tdm", and options["task"] is written only for other
+    tasks: the writer compares a resumed pass's saved details whole and the
+    training verifiers compare saved options with !=, so a key added to TDM
+    passes would refuse every pass saved before it.
     """
     count = positive_int(num_episodes, "num_episodes")
     if count > np.iinfo(np.int32).max:
@@ -2590,6 +2804,7 @@ def _generated_evaluation_request(
         if details is None
         else (old_contract["options"] if old_contract else details)
     )
+    task = check_task_name(option(task, old, "task", "tdm", missing="tdm"))
     supplied = {
         "spawn_mode": spawn_mode,
         "system_roster": system_roster,
@@ -2615,7 +2830,7 @@ def _generated_evaluation_request(
         full_metrics_episodes=(),
         replay_episodes=(),
         save_replays=0,
-        score_threshold=20,
+        score_threshold=DEFAULT_SCORE_THRESHOLDS[task],
         max_steps=300,
     )
     options = {
@@ -2625,7 +2840,9 @@ def _generated_evaluation_request(
     # The depth has its own resolver: a pass saved before the Red Zone rule
     # reads as 0.0, and below a supplied value (even the default 5.0) is also
     # checked against every exact source config.
-    options["red_zone_depth"] = red_zone_depth_option(red_zone_depth, old)
+    options["red_zone_depth"] = red_zone_depth_option(red_zone_depth, old, task=task)
+    if task != "tdm":
+        options["task"] = task
     legacy = saved is not None and old_contract is None
     mode = (
         "default"
@@ -2645,7 +2862,7 @@ def _generated_evaluation_request(
             if spec.map_id is None:
                 _check_source_red_zone_depth(spec.env_config, red_zone_depth)
     else:
-        choices = tuple(default_maps(phase) if maps is None else maps)
+        choices = tuple(default_maps(phase, task) if maps is None else maps)
         if not choices:
             raise ValueError("maps must contain at least one map or configuration")
         sources = normalize_episode_specs(
@@ -2656,9 +2873,11 @@ def _generated_evaluation_request(
             options["score_threshold"],
             options["max_steps"],
             red_zone_depth=options["red_zone_depth"],
+            task=task,
         )
         for source in sources:
             if source.map_id is None:
+                check_config_task(task, int(source.env_config.task_mode))
                 _check_source_overrides(
                     source.env_config, options, red_zone_depth=red_zone_depth
                 )
@@ -2773,7 +2992,9 @@ def _check_source_overrides(
     options : Mapping[str, object]
         Resolved evaluate options. A non-None roster must equal the config's
         class order; a score_threshold or max_steps other than its default
-        (20 or 300) must equal the config's value.
+        (the config's task's winning score, 20 or 3, and 300) must equal the
+        config's value. The winning score is read from the config's own mode
+        (score_threshold_for_mode), for example capture_the_flag_score_threshold.
     red_zone_depth : float or Omitted
         The caller's own red_zone_depth, before saved or default values are
         applied. Unlike the rules above, a supplied value is checked even
@@ -2802,12 +3023,18 @@ def _check_source_overrides(
                 raise ValueError(
                     f"{name} conflicts with the exact source configuration"
                 )
-    for option_name, field, default in (
-        ("score_threshold", "team_deathmatch_score_threshold", 20),
-        ("max_steps", "max_steps", 300),
+    mode = int(config.task_mode)
+    task = cast(TaskName, task_for_mode(mode))
+    for option_name, actual, default in (
+        (
+            "score_threshold",
+            int(score_threshold_for_mode(config, mode)),
+            DEFAULT_SCORE_THRESHOLDS[task],
+        ),
+        ("max_steps", config.max_steps, 300),
     ):
         value = options[option_name]
-        if value != default and value != getattr(config, field):
+        if value != default and value != actual:
             raise ValueError(
                 f"{option_name} conflicts with the exact source configuration"
             )

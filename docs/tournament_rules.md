@@ -3,8 +3,9 @@
 These rules cover Team Deathmatch on the Official Leaderboard. We publish a
 new leaderboard at 00:00 UK time on January 1, April 1, July 1 and October 1,
 and the entry deadline is 72 hours before each. Your entry plays the nine
-systems on the leaderboard and takes the lowest one's place if its Elo is
-higher.
+methods on the leaderboard, 200 games against each, and takes the lowest one's
+place if its Elo is higher. Each baseline stands there with all ten of
+its training runs, so you play 20 games against each run.
 
 1. **Any JAX System.** Any system that runs as pure JAX and exports to our
    [portable model file](tournaments.md#how-we-run-and-score) may enter, sent as
@@ -21,9 +22,9 @@ higher.
    second within 10 GB of GPU memory in `entry check`'s speed test on our card,
    which runs 512 games at once.
 6. **Only What Your Team Sees.** Every action uses only what your team can
-   see. Your program may act for each agent or for the whole team, and
-   teammates may send each other messages. Whole-team programs and teammate
-   messages open on December 10, 2026.
+   see. For now, an entry decides for each agent separately and sends no
+   teammate messages. Entries that act for the whole team or send messages open
+   in a later release.
 7. **Learn Only in Our Run.** Your run may bring nothing trained or recorded
    on MARL-BGs except released MARL-BGs models: training with or against them
    is free, but starting from, containing or imitating one adds its training
@@ -44,8 +45,7 @@ unclear.
 
 ## Execution and Teammate Messages
 
-The leaderboard's What Each Entry Cost table shows how each entry runs, in two
-columns.
+The leaderboard shows how each entry runs, in two columns.
 
 **Execution.** Decentralized: the program decides for each agent separately,
 using only that agent's view (which includes what its teammates see), its own

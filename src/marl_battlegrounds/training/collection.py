@@ -6,8 +6,11 @@ step. A named pinned opponent plays lanes assigned to the separate pin (-2): a J
 method inside the compiled step, a host method through a host loop in
 collect_training_rollout. An optional ActorVariablesAtStep hook, such as QMIX
 exploration, sets changing actor values from the round count before every
-decision; without one the step is unchanged. No critic, optimizer, replay,
-learning run or durable learner checkpoint lives here.
+decision; without one the step is unchanged. An optional current-action oracle
+(a reference run) wraps the learner, its copies and the fixed opponents so
+that each decision runs as ten turns through ``_oracle.oracle_apply_systems``;
+when it is "off" the step is unchanged. No critic, optimizer, replay, learning
+run or durable learner checkpoint lives here.
 """
 
 from __future__ import annotations
@@ -24,25 +27,35 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from marl_battlegrounds._compiler_options import outer_jit_compiler_options
 from marl_battlegrounds._method_loading import (
     _reference_identity,  # pyright: ignore[reportPrivateUsage]
     _reference_kind,  # pyright: ignore[reportPrivateUsage]
     load_method,
 )
+from marl_battlegrounds._task_settings import TASK_MODES, TaskName
 
 # Shared private helpers retain one owner for execution and stage accounting.
 # pyright: reportPrivateUsage=false
 from marl_battlegrounds.baselines.inputs import (
-    TRAINING_STATE_FEATURE_SIZE,
+    TRAINING_STATE_FEATURE_SIZES,
     encode_training_state,
+    training_state_schema,
 )
 from marl_battlegrounds.collection import _check_collection_writer, collect_rollout
-from marl_battlegrounds.core.types import Action, ActionMask
+from marl_battlegrounds.core.types import (
+    Action,
+    ActionMask,
+    Observation,
+    PreviousTimestepActionObservation,
+)
 from marl_battlegrounds.environment import (
     Environment,
     EnvironmentState,
     EpisodeInfo,
     make,
+    score_threshold_for_mode,
+    team_scores_for_mode,
 )
 from marl_battlegrounds.episode_tracking import (
     EpisodeTrackingState,
@@ -50,6 +63,11 @@ from marl_battlegrounds.episode_tracking import (
     init_episode_tracking,
 )
 from marl_battlegrounds.evaluation._metrics.episode_metrics import MetricValues
+from marl_battlegrounds.evaluation._recording.recording_types import (
+    TRACKING_ERROR_ACCOUNTING,
+    TRACKING_ERROR_DECLARATION,
+    TRACKING_ERROR_OVERFLOW,
+)
 from marl_battlegrounds.evaluation.models import canonical_digest_sha256
 from marl_battlegrounds.evaluation.policy_execution import (
     Policy,
@@ -62,6 +80,7 @@ from marl_battlegrounds.evaluation.policy_execution import (
     _initial_memory,
     _initialization_keys,
     _member_keys,
+    _SystemExecution,
     _validate_adapter_roster,
     init_systems,
     pool,
@@ -81,14 +100,27 @@ from marl_battlegrounds.evaluation.system_evaluation import (
 )
 from marl_battlegrounds.policies.actor import ActorAction
 from marl_battlegrounds.policies.input import Observations
-from marl_battlegrounds.training._compilation import training_compiler_options
 from marl_battlegrounds.training._content import (
     PreparedTrainingContent,
     TrainingContentBinding,
     pinned_opponent_evidence,
     prepare_training_content,
 )
-from marl_battlegrounds.training._execution import _apply_and_track, _reset_finished
+from marl_battlegrounds.training._execution import (
+    _apply_and_track,
+    _reset_finished,
+    _step_and_track,
+)
+from marl_battlegrounds.training._oracle import (
+    ORACLE_MODES,
+    OracleMemory,
+    _team_rows,
+    _zero_rows,
+    oracle_apply_systems,
+    oracle_member,
+    oracle_ranks,
+)
+from marl_battlegrounds.training.config import learner_slot_value
 from marl_battlegrounds.training.curriculum import (
     ScheduleArrays,
     TrainingProgress,
@@ -110,6 +142,7 @@ from marl_battlegrounds.training.opponents import (
     HostOpponent,
     OpponentHistory,
     OpponentSelection,
+    _history_checks,
     _history_invalid,
     _history_shapes,
     _pinned_share,
@@ -124,13 +157,17 @@ from marl_battlegrounds.training.opponents import (
     select_opponents,
 )
 from marl_battlegrounds.training.shaping import (
+    CARRY_STEPS_CONTRACT,
     RewardFunction,
     _add_reward_totals,
+    _empty_carry_steps,
     _empty_reward_totals,
     _prepare_reward,
-    _reward_config_parameter,
+    _reward_keyword,
     _reward_output,
     _RewardTotals,
+    _team_carry_steps,
+    _uses_carry_steps,
     _validate_reward_totals,
     team_potential_shaping,
     team_score_delta_shaping,
@@ -185,10 +222,12 @@ class ActorVariablesAtStep(Protocol):
 class TrainingCarry(NamedTuple):
     """Carry one complete numerical collection boundary without a learner.
 
-    env/observations/state match the true last successor, before a pending reset.
-    root_key is Threefry. memory holds separate teams; tracking owns the only
-    source bank. source_indices (B,) and source_class_ids (B,10) describe live
-    games. schedule and progress count rounds; history owns all actor variables.
+    env/observations/state match the true last successor, before a pending reset:
+    every carry a public function returns holds the observations and action
+    mask built from its own state. root_key is Threefry. memory holds separate
+    teams; tracking owns the only source bank. source_indices (B,) and
+    source_class_ids (B,10) describe live games. schedule and progress count
+    rounds; history owns all actor variables.
     discount/coefficient are validated scalar float32 values. pinned_opponent
     is () unless a named System is pinned: then (variables, memory template)
     for a JAX method, or (this step's host actions, ()) for a host method,
@@ -206,6 +245,11 @@ class TrainingCarry(NamedTuple):
     reward_totals is () for array-only/disabled feedback. Named components keep
     small per-lane sums/counts until a saved row drains the window. Recovery
     saves pending totals; no component array enters actor inputs or replay.
+    carry_steps is () unless the reward declares carry_steps; then int32 (B,2),
+    Team A then Team B, the ticks each team's current carrier has held the
+    enemy flag at the start of a tick so far (shaping._team_carry_steps). It
+    is zeroed on each game's first tick and saved with the carry, so resume is
+    exact.
     """
 
     env: Environment
@@ -228,6 +272,7 @@ class TrainingCarry(NamedTuple):
     partner_actions: tuple[ActorAction, ActorAction] | None = None
     frozen_host_values: tuple[Tree, ...] = ()
     reward_totals: _RewardTotals | tuple[()] = ()
+    carry_steps: Array | tuple[()] = ()
 
 
 class TrainingTransition(NamedTuple):
@@ -253,6 +298,10 @@ class TrainingTransition(NamedTuple):
     otherwise None. It stays separate from native rewards and built-in shaping.
     learner_active is optional bool (B,5) ownership; None means all active
     slots learn. It never replaces the physical active mask. Padding owns none.
+    handed is None unless the current-action oracle is on; then it holds the
+    float32 rows Team A's five slots were handed at their own turns (leading
+    axes (B,5)), which the learner hands its network again when it recomputes
+    the update. Padding hands zeros.
     Invalid padding has neutral-only masks, zero payloads and -1 identities.
     """
 
@@ -282,6 +331,7 @@ class TrainingTransition(NamedTuple):
     training_state: Array | None
     custom_rewards: Array | None = None
     learner_active: Array | None = None
+    handed: PreviousTimestepActionObservation | None = None
 
 
 class TrainingRollout(NamedTuple):
@@ -342,11 +392,23 @@ class TrainingCollection:
     reward_component_keys names its fixed optional parts in sorted order.
     Empty keys disable component storage and reduction.
     learner_slots is None for the unchanged full-learner path, otherwise fixed
-    physical slots 0..4. learner_actor retains the native learner callbacks;
+    physical slots 0..4 or a dict from sorted slot subsets to shares, from
+    which each team draws one subset per game (its team layout choice).
+    learner_actor retains the native learner callbacks;
     actor is the deployed team. partner records and Systems follow the opponent
     binding contract. host_partners holds separate full-batch A/B memories.
     Named opponents control their whole team; only native self/past/permanent
     actor copies use the mirrored learner slots and a separate partner draw.
+    pinned_execution describes the pinned opponent as declared, before a host adapter or
+    oracle wrapper replaces it in pinned_system; a continued run checks its team size.
+    task is the run's mode name, "tdm" by default; training_state_schema
+    follows from it and sets the encoded training-state width.
+    current_action_oracle is "off" (the default, the unchanged step) or a key
+    of ``_oracle.ORACLE_MODES``. When on, actor and opponent are built from
+    ``oracle_member`` wrappers (the learner and its copies read handed rows;
+    fixed opponents choose first and read none), each decision runs as ten
+    turns, transitions carry Team A's handed rows, and learner_actor keeps the
+    plain learner for validation.
     Reuse this descriptor across blocks to reuse compiled functions. It is not
     a PyTree or a durable checkpoint and must stay outside numerical carry.
     """
@@ -377,7 +439,7 @@ class TrainingCollection:
     reward_identity: dict[str, object] | None = None
     vectorize_opponent_lanes: bool = True
     opponent_trace_rows: tuple[int, ...] = ()
-    learner_slots: tuple[int, ...] | None = None
+    learner_slots: tuple[int, ...] | dict[tuple[int, ...], float] | None = None
     learner_actor: System | None = None
     partner_names: tuple[str, ...] = ()
     partner_records: tuple[dict[str, Any], ...] = ()
@@ -385,7 +447,15 @@ class TrainingCollection:
     host_partners: tuple[HostOpponent, HostOpponent] | None = None
     partner_trace_rows: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
     pinned_system: System | None = None
+    pinned_execution: _SystemExecution | None = None
     reward_component_keys: tuple[str, ...] = ()
+    task: TaskName = "tdm"
+    current_action_oracle: str = "off"
+
+    @property
+    def training_state_schema(self) -> int:
+        """The run's training-state schema: 2 for "tdm", 3 for other modes."""
+        return training_state_schema(self.task)
 
 
 def _frozen_host_values(
@@ -401,61 +471,104 @@ def _frozen_host_values(
 
 
 def _check_learner_slots(
-    slots: tuple[int, ...] | None, schedule: TrainingSchedule
-) -> tuple[int, ...] | None:
-    """Check fixed physical learner slots and at least one learner in every stage."""
+    slots: tuple[int, ...] | Mapping[tuple[int, ...], float] | None,
+    schedule: TrainingSchedule,
+) -> tuple[int, ...] | dict[tuple[int, ...], float] | None:
+    """Check learner slots or subset shares and a learner in every stage.
+
+    Returns None for no slots or the full team, else config.learner_slot_value's
+    fixed slots or subset shares. Every subset needs an active slot on both
+    mirrored teams in every stage.
+    """
     if slots is None:
         return None
-    if (
-        not isinstance(cast(object, slots), (tuple, list))
-        or not slots
-        or any(type(slot) is not int or not 0 <= slot < 5 for slot in slots)
-        or len(set(slots)) != len(slots)
-    ):
-        raise ValueError(
-            "learner_slots must contain distinct physical slots 0 through 4"
-        )
-    if len(slots) == 5:
+    value = learner_slot_value(slots)
+    if isinstance(value, tuple) and len(value) == 5:
         return None
-    for stage, teams in enumerate(_stage_active_masks(schedule)):
-        if not np.all(np.any(teams[:, list(slots)], axis=-1)):
-            raise ValueError(
-                f"Training stage {stage} has no active learner slot on a mirrored team"
-            )
-    return tuple(slots)
+    for learners in _learner_table(value):
+        for stage, teams in enumerate(_stage_active_masks(schedule)):
+            if not np.all(np.any(teams[:, learners], axis=-1)):
+                raise ValueError(
+                    f"Training stage {stage} has no active learner slot on a "
+                    f"mirrored team for learner slots {tuple(np.flatnonzero(learners))}"
+                )
+    return value
+
+
+def _learner_table(
+    slots: tuple[int, ...] | Mapping[tuple[int, ...], float],
+) -> np.ndarray:
+    """Mark each layout's learner slots: one (5,) row per subset, in team order."""
+    subsets = tuple(slots) if isinstance(slots, Mapping) else (slots,)
+    return np.asarray(
+        [[slot in subset for slot in range(5)] for subset in subsets], np.bool_
+    )
+
+
+def _slot_rows(
+    slots: tuple[int, ...] | Mapping[tuple[int, ...], float],
+    layout: Array,
+    *,
+    partners: bool = False,
+) -> Array:
+    """Return the learner's slots, or with partners=True their complement.
+
+    Fixed slots give one static (5,) row. A subset mapping gives (B, 5) rows,
+    read with layout, the int32 (B,) layout each game drew.
+    """
+    table = _learner_table(slots) != partners
+    return jnp.asarray(table[0]) if len(table) == 1 else jnp.asarray(table)[layout]
+
+
+def _team_layouts(memory: Tree, pinned: bool) -> tuple[Array, Array]:
+    """Read each team's drawn layout, int32 (B,), from its native team memory.
+
+    pinned is True when the run pins a named opponent System: Team B is then a
+    pool of its native team and that System, so its native team's memory is
+    pool member 0 (_training_teams builds that pool).
+    """
+    native = memory.team_b.members[0] if pinned else memory.team_b
+    return memory.team_a.choice, native.choice
+
+
+def _playing_stages(schedule: TrainingSchedule) -> range:
+    """Return the rows of the stages this schedule still plays.
+
+    A child run's tables also keep its ancestors' finished stages, before these.
+    """
+    offset = schedule.arrays.distribution_offset
+    first = 0 if offset is None else int(offset)
+    return range(first, first + int(schedule.arrays.stage_count))
 
 
 def _stage_active_masks(schedule: TrainingSchedule) -> np.ndarray:
-    """Read both declared roster masks for every preserved distribution."""
-    stages = int(
-        schedule.arrays.stage_count
-        if schedule.arrays.distribution_count is None
-        else schedule.arrays.distribution_count
-    )
+    """Read both teams' declared roster masks for every stage still to play."""
     roster = schedule.arrays.roster_class_ids
     return np.stack(
         [
             (np.asarray(roster[stage]).reshape(2, 5) != 0)
             if roster is not None and np.any(np.asarray(roster[stage]))
             else np.tile(np.arange(5) < int(schedule.arrays.team_sizes[stage]), (2, 1))
-            for stage in range(stages)
+            for stage in _playing_stages(schedule)
         ]
     )
 
 
 def _check_partner_rosters(
-    system: System, schedule: TrainingSchedule, slots: tuple[int, ...]
+    system: System,
+    schedule: TrainingSchedule,
+    slots: tuple[int, ...] | Mapping[tuple[int, ...], float],
 ) -> None:
-    """Use the shared adapter check on every controlled future-stage slot."""
-    active = jnp.asarray(_stage_active_masks(schedule).reshape(-1, 5))
-    controlled = active & jnp.asarray(
-        [slot not in slots for slot in range(5)], jnp.bool_
-    )
+    """Run the shared adapter check on controlled slots of every stage and subset."""
+    learners = _learner_table(slots)
+    stages = _stage_active_masks(schedule).reshape(-1, 5)
+    active = np.tile(stages, (len(learners), 1))
+    controlled = active & ~np.repeat(learners, len(stages), axis=0)
     _validate_adapter_roster(
         _execution(system),
-        active,
-        controlled=controlled,
-        valid=jnp.any(controlled, axis=1),
+        jnp.asarray(active),
+        controlled=jnp.asarray(controlled),
+        valid=jnp.asarray(np.any(controlled, axis=1)),
     )
 
 
@@ -510,18 +623,31 @@ def _select_partners(
 def _training_teams(
     learner: System,
     partners: System,
-    slots: tuple[int, ...],
+    slots: tuple[int, ...] | Mapping[tuple[int, ...], float],
     pinned: System | None,
     *,
     vectorize_lanes: bool,
 ) -> tuple[System, System]:
-    """Compose native learner slots, retaining whole-team external opponents."""
-    complement = tuple(slot for slot in range(5) if slot not in slots)
-    actor = team(learner, partners, slots=(slots, complement))
+    """Compose native learner slots, retaining whole-team external opponents.
+
+    Fixed slots give one layout, (slots, complement). Subset shares give one
+    weighted layout per subset, which each team's team() draws per game.
+    """
+
+    def split(subset: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Pair learner slots with the partner slots they leave."""
+        return subset, tuple(slot for slot in range(5) if slot not in subset)
+
+    layouts = (
+        {split(subset): share for subset, share in slots.items()}
+        if isinstance(slots, Mapping)
+        else split(slots)
+    )
+    actor = team(learner, partners, slots=layouts)
     native = team(
         make_opponent_system(learner, vectorize_lanes=vectorize_lanes),
         partners,
-        slots=(slots, complement),
+        slots=layouts,
     )
 
     # Templates keep selectors, not frozen weights. Carry owns the values once.
@@ -595,33 +721,45 @@ def _team_variables(
 
 
 def _learner_active(
-    collection: TrainingCollection, state: EnvironmentState
+    collection: TrainingCollection, state: EnvironmentState, memory: Tree
 ) -> Array | None:
-    """Keep physical activity separate from slots whose decisions train."""
+    """Keep physical activity separate from slots whose decisions train.
+
+    memory is the systems memory the decision used; under subset shares, Team
+    A's composition memory holds each game's drawn layout.
+    """
     if collection.learner_slots is None:
         return None
-    return state.config.agent_profile.active_mask[:, :5] & jnp.asarray(
-        [slot in collection.learner_slots for slot in range(5)], jnp.bool_
+    return state.config.agent_profile.active_mask[:, :5] & _slot_rows(
+        collection.learner_slots, memory.team_a.choice
     )
 
 
 def learner_memory(carry: TrainingCarry) -> Tree:
-    """Return only the learner's memory; fixed partners keep their own full trees."""
-    return (
+    """Return only the learner's memory; fixed partners keep their own full trees.
+
+    In a current-action oracle run, Team A's memory is an OracleMemory, and this
+    returns its inner memory, which is what the learner's network carries.
+    """
+    memory = (
         carry.memory.team_a
         if carry.partner_selection is None
         else carry.memory.team_a.members[0]
     )
+    return memory.inner if isinstance(memory, OracleMemory) else memory
 
 
 def _partner_inputs(
     observations: Observations,
     state: EnvironmentState,
-    slots: tuple[int, ...] | None,
+    slots: tuple[int, ...] | Mapping[tuple[int, ...], float] | None,
     side: int,
 ) -> Tree:
-    """Give a fixed partner full permitted inputs and only its complement slots."""
-    assert slots is not None
+    """Give a fixed partner full permitted inputs and only its complement slots.
+
+    Host partners only, which require fixed slots.
+    """
+    assert isinstance(slots, tuple)
     inputs = system_inputs(observations, state, team=side)
     owned = inputs.active_mask & jnp.asarray(
         [slot not in slots for slot in range(5)], jnp.bool_
@@ -679,6 +817,14 @@ def _failed(carry: TrainingCarry) -> Array:
     )
 
 
+# _check_carry's host test as one compiled program; run eagerly, _failed is
+# about 60 one-operation programs per check.
+_compiled_failed = cast(
+    "Callable[[TrainingCarry], Array]",
+    jax.jit(_failed, compiler_options=outer_jit_compiler_options()),
+)
+
+
 def _uncommitted(leaf: Tree) -> Tree:
     """Return a device-committed array as an uncommitted copy; keep other leaves.
 
@@ -705,12 +851,120 @@ def _uncommitted(leaf: Tree) -> Tree:
     return host if isinstance(host, jax.Array) else jnp.asarray(host)
 
 
-def _check_carry(carry: TrainingCarry) -> None:
-    """Reject a failed numerical boundary on the host before reporting success."""
-    if bool(np.asarray(_failed(carry))):
-        raise ValueError(
-            "Training collection has a lifecycle, tracking or opponent error"
+def _failure_error(carry: TrainingCarry) -> ValueError:
+    """Build the error for a carry ``_failed`` rejected, naming each check that holds.
+
+    Parameters
+    ----------
+    carry : TrainingCarry
+        The carry a compiled ``_failed`` check rejected.
+
+    Returns
+    -------
+    ValueError
+        Message "Training collection has a lifecycle, tracking or opponent
+        error: " followed by every check of ``_failed`` that holds when the
+        carry is read again: the games with a lifecycle error (count and at
+        most the first 8 indices); the games with each tracking flag
+        (declaration, accounting with the current round and the round budget,
+        since episode accounting, the budget, the failure step and the
+        curriculum all set it, and counter overflow) and any unknown flag bits
+        in hex; each failed opponent history check by name, with the history's
+        counters, captured IDs and range of lane slots; and a refresh round
+        after the current round. When none holds, the message says so: the
+        compiled check disagreed with the carry it read.
+
+    Notes
+    -----
+    Host-only and called only on the raise path, so it costs nothing while
+    every check passes. One transfer copies the lifecycle and tracking fields
+    and the history without its actor variables to the host. The history
+    checks then run again on the CPU when JAX has one, so a device that may
+    have failed computes nothing here, and otherwise on the default device;
+    their first run compiles small programs.
+    """
+    history = carry.history
+    lifecycle, flags, rounds, total, host = jax.device_get(
+        (
+            carry.state.lifecycle_error,
+            carry.tracking.error_flags,
+            carry.progress.rounds,
+            carry.schedule.total_rounds,
+            # The checks read only whether a pin exists, never actor variables.
+            history._replace(
+                current_variables=(),
+                historical_variables=(),
+                pinned_variables=None if history.pinned_variables is None else (),
+            ),
         )
+    )
+    try:
+        device = cast(Any, jax.local_devices(backend="cpu")[0])
+    except RuntimeError:
+        # JAX_PLATFORMS=cuda can disable the CPU backend entirely.
+        device = cast(Any, jax.local_devices()[0])
+    with jax.default_device(device):
+        history_checks = jax.device_get(_history_checks(jax.device_put(host)))
+    lifecycle, flags = np.ravel(lifecycle), np.ravel(flags)
+    found: list[str] = []
+    games = np.flatnonzero(lifecycle)
+    if games.size:
+        first = ", ".join(map(str, games[:8])) + (", ..." if games.size > 8 else "")
+        found.append(
+            f"lifecycle error in {games.size} of {lifecycle.size} games ({first})"
+        )
+    known = 0
+    for bit, name, note in (
+        (TRACKING_ERROR_DECLARATION, "declaration", ""),
+        (TRACKING_ERROR_ACCOUNTING, "accounting", f" at round {rounds} of {total}"),
+        (TRACKING_ERROR_OVERFLOW, "counter overflow", ""),
+    ):
+        known |= bit
+        if count := np.count_nonzero(flags & bit):
+            found.append(f"tracking {name} flag in {count} of {flags.size} games{note}")
+    # Unsigned, so a set sign bit prints as 0x80000000 rather than a negative.
+    if unknown := int(
+        np.bitwise_or.reduce(flags.astype(np.uint32) & ~np.uint32(known))
+    ):
+        found.append(f"unknown tracking flag bits {unknown:#x}")
+    if failed_checks := [name for name, value in history_checks.items() if value]:
+        found.append(
+            f"opponent history: {', '.join(failed_checks)} (count {host.count}, "
+            f"occupied slots {np.count_nonzero(host.captured_ids >= 0)}, "
+            f"eligible slots {np.count_nonzero(host.eligible)}, "
+            f"captured ids {host.captured_ids.tolist()}, "
+            f"next_capture_id {host.next_capture_id}, "
+            f"capture_capacity {host.capture_capacity}, "
+            f"current_update {host.current_update}, "
+            f"last_refresh_rounds {host.last_refresh_rounds}, "
+            f"minimum_capture_rounds {host.minimum_capture_rounds}, "
+            f"capture_interval_rounds {host.capture_interval_rounds}, "
+            f"pinned_update {host.pinned_update}, "
+            f"lane slots {host.lane_snapshot.min()} to {host.lane_snapshot.max()})"
+        )
+    if host.last_refresh_rounds > rounds:
+        found.append(
+            f"opponent refresh at round {host.last_refresh_rounds} after round {rounds}"
+        )
+    return ValueError(
+        "Training collection has a lifecycle, tracking or opponent error: "
+        + ("; ".join(found) or "no check holds when the carry is read again")
+    )
+
+
+def _check_carry(carry: TrainingCarry) -> None:
+    """Reject a failed numerical boundary on the host before reporting success.
+
+    Runs ``_failed`` as one compiled program and reads its single bool, so it
+    waits for all queued work that produces the carry. When any game has a
+    lifecycle error, the tracker has an error flag, the opponent history is
+    invalid or its refresh round is after the current round, raises
+    ``_failure_error(carry)``, a ValueError naming each check that holds when
+    the carry is read again, or saying that none does. Host-only; it changes
+    nothing.
+    """
+    if bool(np.asarray(_compiled_failed(carry))):
+        raise _failure_error(carry)
 
 
 def _retain(carry: TrainingCarry) -> TrainingCarry:
@@ -899,12 +1153,13 @@ def _validate_training_continuation(  # pyright: ignore[reportUnusedFunction]
     ) or not np.array_equal(carry.source_class_ids, carry.tracking.source_class_ids):
         raise ValueError("Continuation source declarations changed")
     indices = np.asarray(carry.source_indices)
+    mode = TASK_MODES[collection.task]
     bank_thresholds = np.asarray(
-        carry.tracking.source_configs.team_deathmatch_score_threshold
+        score_threshold_for_mode(carry.tracking.source_configs, mode)
     )
     if np.any(indices < 0) or np.any(indices >= len(bank_thresholds)):
         raise ValueError("Continuation source indices are outside the verified bank")
-    actual_thresholds = np.asarray(carry.state.config.team_deathmatch_score_threshold)
+    actual_thresholds = np.asarray(score_threshold_for_mode(carry.state.config, mode))
     episode_stages = np.asarray(carry.progress.episode_stage)
     if np.any(episode_stages < 0) or np.any(episode_stages >= distributions):
         raise ValueError("Continuation episode stages are outside the schedule")
@@ -1086,7 +1341,9 @@ def _expanded_stage_sources(
     if scores[: len(old_scores)] != old_scores:
         raise ValueError("Child source scores must preserve the original bank prefix")
     prepared = prepare_training_content(
-        score_thresholds=scores, red_zone_depth=collection.binding.red_zone_depth
+        score_thresholds=scores,
+        red_zone_depth=collection.binding.red_zone_depth,
+        task=collection.binding.task,
     )
     omitted = {"source_bank", "source_configurations", "score_thresholds"}
     old_content = {
@@ -1161,6 +1418,8 @@ def _begin_training_segment(  # pyright: ignore[reportUnusedFunction]
     ValueError
         Parent validation fails, the declaration describes another boundary,
         a history change drops a pending request, or child accounting is invalid.
+        A child stage has a team size that an independent_policies opponent or a
+        fixed partner cannot fill, or no active learner slot.
 
     Notes
     -----
@@ -1261,6 +1520,10 @@ def _begin_training_segment(  # pyright: ignore[reportUnusedFunction]
     if collection.learner_slots is not None:
         for member in collection.partner_systems:
             _check_partner_rosters(member, schedule, collection.learner_slots)
+    for system in collection.opponent_systems:
+        _check_opponent_rosters(_execution(system), schedule)
+    if collection.pinned_execution is not None:
+        _check_opponent_rosters(collection.pinned_execution, schedule)
     history = carry.history
     if not same_history:
         old_active = (
@@ -1466,10 +1729,13 @@ def _prepare_collection_reward(
 ) -> tuple[RewardFunction | None, dict[str, object] | None, tuple[str, ...]]:
     """Trace one scalar reward and bind its fixed component schema at setup.
 
-    carry and successor may contain values or shape-only leaves. Config comes
-    from the producing carry. Empty components preserve legacy identities and
-    allocate no counter state. Declared saved keys must match the traced keys;
-    a changed schema fails before training or recovery writes.
+    carry and successor may contain values or shape-only leaves. Config and
+    the learner's discount come from the producing carry. Empty components
+    preserve legacy identities and allocate no counter state. Declared saved
+    keys must match the traced keys; a changed schema fails before training or
+    recovery writes. A reward that declares carry_steps, or a restore template
+    whose saved identity records it, traces with an int32 (2,) counter, and
+    the returned identity records carry_steps_contract.
     """
     if reward is None:
         return None, None, ()
@@ -1477,7 +1743,11 @@ def _prepare_collection_reward(
     from marl_battlegrounds.training._checkpoint_metadata import _reward_component_keys
 
     saved_keys = _reward_component_keys(identity)
-    accepts_config, _ = _reward_config_parameter(reward)
+    accepts_config, _ = _reward_keyword(reward, "config")
+    accepts_discount, _ = _reward_keyword(reward, "discount")
+    uses_steps = _reward_keyword(reward, "carry_steps")[0] or _uses_carry_steps(
+        identity
+    )
     prepared = _prepare_reward(reward)
 
     def scalar(value: Array | jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
@@ -1491,6 +1761,8 @@ def _prepare_collection_reward(
         jax.tree.map(scalar, successor.core_state),
         carry.progress.rounds,
         jax.tree.map(scalar, carry.state.config),
+        carry.discount,
+        jax.ShapeDtypeStruct((2,), jnp.int32) if uses_steps else None,
     )
     keys = tuple(output.components)
     checked = dict(identity)
@@ -1498,6 +1770,10 @@ def _prepare_collection_reward(
         raise ValueError("Reward component keys differ from the saved declaration")
     if accepts_config:
         checked["call_contract"] = "producing_config_keyword_v1"
+    if accepts_discount:
+        checked["discount_contract"] = "learner_discount_keyword_v1"
+    if uses_steps:
+        checked["carry_steps_contract"] = CARRY_STEPS_CONTRACT
     if keys:
         checked.update(component_schema=1, component_keys=list(keys))
     return prepared, checked, keys
@@ -1520,8 +1796,11 @@ def change_training_reward(
     parent, then clears stored shaped experience when its objective changed.
     This helper changes only reward settings and optional facts in the static
     environment handle. Games, observations, memory, keys and progress remain
-    unchanged. Shape tracing checks callback output and refreshes padding data;
-    it executes no numerical reset or step. Unsupported callback shape/dtype or
+    unchanged, and so does a carry_steps counter both rewards use. A child
+    that starts using carry_steps gets a counter of 0, so carries in progress
+    at the boundary count from it; one that stops drops the counter. Shape
+    tracing checks callback output and refreshes padding data; it executes no
+    numerical reset or step. Unsupported callback shape/dtype or
     non-JSON identity fails before a changed collection is returned.
     """
     if type(shaping) is not bool:
@@ -1549,7 +1828,13 @@ def change_training_reward(
     if carry.root_key.committed:
         changed = jax.device_put(changed, carry.root_key.sharding)
     shape = jax.eval_shape(
-        partial(_apply, actor=collection.actor, opponent=collection.opponent), changed
+        partial(
+            _apply,
+            actor=collection.actor,
+            opponent=collection.opponent,
+            oracle=collection.current_action_oracle,
+        ),
+        changed,
     )
     reward, reward_identity, component_keys = _prepare_collection_reward(
         reward, reward_identity, changed, shape[4][4], shape[4][1]
@@ -1558,6 +1843,15 @@ def change_training_reward(
         changed = changed._replace(
             reward_totals=_empty_reward_totals(
                 changed.state.episode_id.shape[0], len(component_keys)
+            )
+        )
+    has_counter = not isinstance(changed.carry_steps, tuple)
+    if _uses_carry_steps(reward_identity) != has_counter:
+        # A child that starts using the counter starts it at 0, so a carry in
+        # progress at the boundary counts from there; one that stops drops it.
+        changed = changed._replace(
+            carry_steps=_empty_carry_steps(
+                changed.state.episode_id.shape[0], reward_identity
             )
         )
     return replace(
@@ -1573,27 +1867,24 @@ def change_training_reward(
     ), changed
 
 
-def _check_opponent_rosters(system: System, schedule: TrainingSchedule) -> None:
-    """Require independent Policy lists to cover every declared Team B roster."""
-    if system._policies and not system._shared:
-        stages = int(
-            schedule.arrays.stage_count
-            if schedule.arrays.distribution_count is None
-            else schedule.arrays.distribution_count
-        )
+def _check_opponent_rosters(
+    method: _SystemExecution, schedule: TrainingSchedule
+) -> None:
+    """Require independent Policy lists to fill Team B in every stage still to play."""
+    if method.policies and not method.shared:
         sizes: set[int] = set()
         explicit = schedule.arrays.roster_class_ids
-        for stage in range(stages):
+        for stage in _playing_stages(schedule):
             row = None if explicit is None else np.asarray(explicit[stage])
             sizes.add(
                 int(schedule.arrays.team_sizes[stage])
                 if row is None or not np.any(row)
                 else int(np.count_nonzero(row[5:]))
             )
-        if sizes != {len(system._policies)}:
+        if sizes != {len(method.policies)}:
             raise ValueError(
-                "An independent_policies pinned opponent needs every Team B "
-                f"roster size to equal its {len(system._policies)} Policies; "
+                "An independent_policies opponent needs every Team B "
+                f"roster size to equal its {len(method.policies)} Policies; "
                 f"the schedule uses {sorted(sizes)}"
             )
 
@@ -1643,7 +1934,7 @@ def _prepare_opponent_member(
     )
     system = shared_policy(method) if isinstance(method, Policy) else method
     if team_index is not None:
-        _check_opponent_rosters(system, schedule)
+        _check_opponent_rosters(_execution(system), schedule)
     registration = normalize_system_registration(
         system, phase="validation", frozen=True
     )[1]
@@ -1691,9 +1982,11 @@ def init_training_collection(
     vectorize_opponent_lanes: bool = True,
     reward: RewardFunction | None = None,
     reward_identity: dict[str, object] | None = None,
-    learner_slots: tuple[int, ...] | None = None,
+    learner_slots: tuple[int, ...] | Mapping[tuple[int, ...], float] | None = None,
     partner_population: Mapping[str, System | Policy | str] | None = None,
     partner_selection: Mapping[str, float] | Sequence[str] | None = None,
+    task: TaskName = "tdm",
+    current_action_oracle: str = "off",
 ) -> tuple[TrainingCollection, TrainingCarry]:
     """Verify and initialize one fixed-batch experiment without choosing actions.
 
@@ -1771,9 +2064,10 @@ def init_training_collection(
         interval uses only the schedule's explicit thresholds.
 
     vectorize_opponent_lanes : bool, default=True
-        Internal built-in actor execution choice. False uses lax.map for mixed
-        opponent lanes when grouped models cannot use an outer vmap. The shared
-        default and full-current batch call keep their existing compiled routes.
+        Internal actor execution choice; every built-in model uses True. False
+        maps mixed opponent lanes one game at a time with lax.map, for an actor
+        that cannot use an outer vmap. The full-current batch call is the same
+        either way.
 
     reward : callable or None, default=None
         Pure JAX callback from shaping.resolve_reward. It receives one game's
@@ -1808,9 +2102,12 @@ def init_training_collection(
         choice; unfinished games keep their chosen member. Game starts obey the
         environment's existing int32 allocation limit.
 
-    learner_slots : tuple[int, ...] or None, default=None
+    learner_slots : tuple[int, ...] or mapping or None, default=None
         Physical Team A slots whose decisions train. None or all five slots
-        keeps the full-learner route. Every stage needs an active learner slot.
+        keeps the full-learner route. A mapping from slot subsets to shares
+        (config.learner_slot_value's forms) makes each team draw one subset per
+        game; host partners need fixed slots. Every stage needs an active
+        learner slot under every subset.
         All other active slots use fixed partners; physical roster masks stay
         unchanged. Self/past/native pin opponents mirror this slot split.
     partner_population, partner_selection : mapping or sequence or None
@@ -1821,6 +2118,20 @@ def init_training_collection(
         and the same dense game index for lists. A living game keeps its member.
         Named external opponents remain whole-team replacements. Open resource
         scopes before setup and retain them through collection, as the runner does.
+    task : TaskName, default="tdm"
+        The run's mode name, as TrainConfig.task holds it. Games are made with
+        make(task), content is prepared for it when prepared is None, and a
+        given prepared binding must play it. It also sets the collection's
+        training_state_schema (2 for "tdm", 3 for other modes), so
+        collect_training_state rows have that schema's width.
+    current_action_oracle : str, default="off"
+        "off" runs today's step. A key of ``_oracle.ORACLE_MODES``
+        ("probabilities" or "sampled_actions") makes this a current-action
+        oracle run: each decision is ten turns in a random order,
+        fixed opponents first, and each agent is handed what the earlier agents
+        chose. The actor must be a built-in method whose network takes a handed
+        block. Every fixed opponent must be a built-in method or a team of the
+        scripted bots, on JAX execution; fixed partners are refused.
 
     Returns
     -------
@@ -1842,9 +2153,16 @@ def init_training_collection(
         pinned opponent without a positive share, an unresolvable reference, an
         independent roster that the schedule would break, a variables hook that
         changes the tree or has no JSON identity, or failed initialization.
+        An unknown current_action_oracle value, an oracle with fixed partners,
+        or a learner or fixed opponent the oracle has no route for.
         Errors from a factory propagate with their own type.
         Failures precede any real transition.
     """
+    if current_action_oracle != "off" and current_action_oracle not in ORACLE_MODES:
+        raise ValueError(
+            f"current_action_oracle must be 'off' or one of {sorted(ORACLE_MODES)}"
+        )
+    oracle = current_action_oracle != "off"
     if not isinstance(cast(object, actor), System):
         raise TypeError("actor must be a native JAX System")
     if not isinstance(cast(object, schedule), TrainingSchedule):
@@ -1897,7 +2215,9 @@ def init_training_collection(
     if actor_variables_at_step is not None:
         _check_variables_hook(actor_variables_at_step, actor_variables)
     if prepared is None:
-        prepared = prepare_training_content(score_thresholds=schedule.score_thresholds)
+        prepared = prepare_training_content(
+            score_thresholds=schedule.score_thresholds, task=task
+        )
     elif not isinstance(cast(object, prepared), PreparedTrainingContent):
         raise TypeError("prepared must be verified PreparedTrainingContent")
     elif (
@@ -1909,6 +2229,10 @@ def init_training_collection(
         )
     if prepared.binding.score_thresholds != schedule.score_thresholds:
         raise ValueError("Prepared score thresholds differ from the training schedule")
+    if prepared.binding.task != task:
+        raise ValueError(
+            f"Prepared content plays task {prepared.binding.task!r}, not {task!r}"
+        )
     generic = opponent_selection is not None or opponent_population is not None
     frozen_members: list[System] = []
     names: tuple[str, ...] = ()
@@ -1949,6 +2273,8 @@ def init_training_collection(
         if frozen_members:
             pinned_opponent = pool({member: 1.0 for member in frozen_members})
     slots = _check_learner_slots(learner_slots, schedule)
+    if oracle and slots is not None:
+        raise ValueError("The current-action oracle cannot train with fixed partners")
     partner_names = () if partner_population is None else tuple(partner_population)
     partner_systems: list[System] = []
     partner_records: list[dict[str, Any]] = []
@@ -1985,6 +2311,7 @@ def init_training_collection(
     host: HostOpponent | None = None
     pinned_values: Tree = ()
     pinned_system: System | None = None
+    pinned_execution: _SystemExecution | None = None
     if pinned_opponent is not None:
         if not generic and not pinned_opponent_share > 0:
             raise ValueError("A pinned opponent needs a positive pinned_opponent_share")
@@ -1996,7 +2323,8 @@ def init_training_collection(
         )
         frozen = method if generic else freeze_evaluation_method(method)
         system = shared_policy(frozen) if isinstance(frozen, Policy) else frozen
-        _check_opponent_rosters(system, schedule)
+        pinned_execution = _execution(system)
+        _check_opponent_rosters(pinned_execution, schedule)
         registration = (
             policy_description(
                 frozen, frozen.variables, frozen.initial_carry, include_digests=True
@@ -2007,6 +2335,19 @@ def init_training_collection(
             ]
         )
         export = _export_path(reference)
+        playing = system
+        if oracle:
+            # Each fixed member gets its own wrapper; a host member has no route.
+            playing = (
+                pool(
+                    {
+                        oracle_member(member, reads_rows=False): 1.0
+                        for member in frozen_members
+                    }
+                )
+                if generic
+                else oracle_member(system, reads_rows=False)
+            )
         if system.execution == "host":
             host = HostOpponent(system, schedule.num_envs, external_selection=generic)
             pinned_system = HOST_ACTIONS_SYSTEM
@@ -2015,8 +2356,12 @@ def init_training_collection(
             memory_rule = "host only, not saved" if host.stateful else "none"
             variables_digest = None
         else:
-            _, variables, template = prepare_evaluation_system(frozen)
-            pinned_system = system
+            # The record's registration names the plain method; its values
+            # are the ones in play (the oracle's wrappers keep the weights).
+            _, variables, template = prepare_evaluation_system(
+                playing if oracle else frozen
+            )
+            pinned_system = playing
             # A loaded export's weights arrive committed to one device while
             # the rest of the fresh carry is not; that mix makes the rollout
             # and the update compile twice. Give them the carry's placement.
@@ -2045,6 +2390,9 @@ def init_training_collection(
                 }
             )
         )
+    plain_actor = actor
+    if oracle:
+        actor = oracle_member(actor, reads_rows=True)
     opponent = make_opponent_system(
         actor, pinned=pinned_system, vectorize_lanes=vectorize_opponent_lanes
     )
@@ -2054,6 +2402,7 @@ def init_training_collection(
         prepared.source_configs,
         root,
         generation,
+        task=task,
         eligible_maps=schedule.arrays.eligible_maps[0],
         team_size=schedule.arrays.team_sizes[0],
         score_threshold=schedule.arrays.score_thresholds[0],
@@ -2062,7 +2411,7 @@ def init_training_collection(
         else schedule.arrays.roster_class_ids[0],
     )
     env = make(
-        "tdm",
+        task,
         env_config=sampled.config,
         num_envs=schedule.num_envs,
         metrics=cast(Any, metrics),
@@ -2112,6 +2461,8 @@ def init_training_collection(
         partner_settings = (initial_selection, initial_selection)
         partner_settings = _select_partners(history, partner_settings, root, state)
         if partner_pool.execution == "host":
+            if isinstance(slots, Mapping):
+                raise ValueError("Host partners need fixed learner_slots")
             host_partners = (
                 HostOpponent(partner_pool, schedule.num_envs, external_selection=True),
                 HostOpponent(partner_pool, schedule.num_envs, external_selection=True),
@@ -2202,12 +2553,16 @@ def init_training_collection(
         _frozen_host_values(host, host_partners),
     )
     _check_carry(carry)
-    shape = jax.eval_shape(partial(_apply, actor=actor, opponent=opponent), carry)
+    shape = jax.eval_shape(
+        partial(_apply, actor=actor, opponent=opponent, oracle=current_action_oracle),
+        carry,
+    )
     reward, reward_identity, component_keys = _prepare_collection_reward(
         reward, reward_identity, carry, shape[4][4], shape[4][1]
     )
     carry = carry._replace(
-        reward_totals=_empty_reward_totals(schedule.num_envs, len(component_keys))
+        reward_totals=_empty_reward_totals(schedule.num_envs, len(component_keys)),
+        carry_steps=_empty_carry_steps(schedule.num_envs, reward_identity),
     )
     collection = TrainingCollection(
         actor,
@@ -2237,12 +2592,19 @@ def init_training_collection(
         reward_component_keys=component_keys,
         vectorize_opponent_lanes=vectorize_opponent_lanes,
         learner_slots=slots,
-        learner_actor=None if slots is None else replace(native_actor, variables=()),
+        learner_actor=replace(plain_actor, variables=())
+        if oracle
+        else None
+        if slots is None
+        else replace(native_actor, variables=()),
         partner_names=partner_names,
         partner_records=tuple(partner_records),
         partner_systems=tuple(partner_systems),
         host_partners=host_partners,
         pinned_system=pinned_system,
+        pinned_execution=pinned_execution,
+        task=task,
+        current_action_oracle=current_action_oracle,
     )
     return _opponent_component_table(collection, carry), carry
 
@@ -2333,8 +2695,16 @@ def _check_variables_hook(hook: ActorVariablesAtStep, variables: Tree) -> None:
         )
 
 
-def _apply(carry: TrainingCarry, actor: System, opponent: System) -> Tree:
-    """Supply exact action/step keys and dynamic variables to the shared step."""
+def _apply(
+    carry: TrainingCarry, actor: System, opponent: System, oracle: str = "off"
+) -> Tree:
+    """Supply exact action/step keys and dynamic variables to the shared step.
+
+    Returns ``_apply_and_track``'s five parts, then Team A's handed rows: None
+    when oracle is "off", else the (B,5)-leading rows each Team A slot was
+    handed. With the oracle on, Team B's slots choose first on games where a
+    pinned or named fixed opponent plays (snapshot -2 beside a pinned System).
+    """
     state = carry.state
     local_step = state.core_state.step_count - state.initial_step_count
     variables_a, variables_b = _team_variables(
@@ -2346,30 +2716,70 @@ def _apply(carry: TrainingCarry, actor: System, opponent: System) -> Tree:
         carry.partner_values,
         carry.partner_actions,
     )
-    return _apply_and_track(
-        carry.env,
+    action_keys = training_keys(
+        carry.root_key,
+        state.reset_generation,
+        stream="action",
+        decision_step=local_step,
+    )
+    step_keys = training_keys(
+        carry.root_key,
+        state.reset_generation,
+        stream="step",
+        decision_step=local_step,
+    )
+    if oracle == "off":
+        return (
+            *_apply_and_track(
+                carry.env,
+                carry.observations,
+                state,
+                carry.memory,
+                carry.tracking,
+                actor=actor,
+                opponent=opponent,
+                variables_a=variables_a,
+                variables_b=variables_b,
+                action_keys=action_keys,
+                step_keys=step_keys,
+                source_indices=carry.source_indices,
+                source_class_ids=carry.source_class_ids,
+            ),
+            None,
+        )
+    fixed = (
+        carry.history.lane_snapshot == -2
+        if len(carry.pinned_opponent)
+        else jnp.zeros_like(carry.history.lane_snapshot, jnp.bool_)
+    )
+    step = oracle_apply_systems(
+        actor,
+        opponent,
+        carry.memory,
         carry.observations,
         state,
-        carry.memory,
-        carry.tracking,
-        actor=actor,
-        opponent=opponent,
+        action_keys,
         variables_a=variables_a,
         variables_b=variables_b,
-        action_keys=training_keys(
-            carry.root_key,
-            state.reset_generation,
-            stream="action",
-            decision_step=local_step,
-        ),
-        step_keys=training_keys(
-            carry.root_key,
-            state.reset_generation,
-            stream="step",
-            decision_step=local_step,
-        ),
+        ranks=oracle_ranks(action_keys, fixed),
+        hand_sampled_actions=ORACLE_MODES[oracle],
+    )
+    tracking, result = _step_and_track(
+        carry.env,
+        state,
+        step.actions,
+        carry.tracking,
+        step_keys=step_keys,
         source_indices=carry.source_indices,
         source_class_ids=carry.source_class_ids,
+    )
+    return (
+        step.actions,
+        step.memory,
+        step.learning_outputs,
+        tracking,
+        result,
+        _team_rows(step.handed, 0),
     )
 
 
@@ -2406,7 +2816,10 @@ def _padding(
         absent,
         absent,
         absent,
-        jnp.zeros((b, TRAINING_STATE_FEATURE_SIZE), jnp.float32)
+        jnp.zeros(
+            (b, TRAINING_STATE_FEATURE_SIZES[collection.training_state_schema]),
+            jnp.float32,
+        )
         if collection.collect_training_state
         else None,
         custom_rewards=jnp.zeros((b, 5), jnp.float32)
@@ -2415,6 +2828,7 @@ def _padding(
         learner_active=None
         if collection.learner_slots is None
         else jnp.zeros((b, 5), jnp.bool_),
+        handed=None if collection.current_action_oracle == "off" else _zero_rows(b),
     )
 
 
@@ -2516,7 +2930,12 @@ def _real_step(
     """Collect one already-checked decision and advance accounting afterward.
 
     A variables hook, when present, sets the shared current variables used for
-    this one decision only; the returned carry keeps the stored variables.
+    this one decision only; the returned carry keeps the stored variables. A
+    carry_steps counter, when present, is read for this tick's reward and
+    advanced from the carrier slots before and after the tick. The returned
+    carry holds the stepped state with the observations and action mask this
+    round acted on; the next _prepare_round or _observe_final_state rebuilds
+    them, so the step's own build is never used.
     """
     before = carry.state
     acting = carry
@@ -2529,10 +2948,10 @@ def _real_step(
                 )
             )
         )
-    actions, memory, learning, tracking, result = _apply(
-        acting, collection.actor, collection.opponent
+    actions, memory, learning, tracking, result, handed = _apply(
+        acting, collection.actor, collection.opponent, collection.current_action_oracle
     )
-    observations, state, rewards, _, info = result
+    _, state, rewards, _, info = result
     progress, tracking, info = _advance_training_schedule(
         carry.progress, tracking, before, state, info, schedule=carry.schedule
     )
@@ -2562,15 +2981,16 @@ def _real_step(
         assert (
             progress.partner_used is not None and collection.learner_slots is not None
         )
-        complement = jnp.asarray(
-            [slot not in collection.learner_slots for slot in range(5)], jnp.bool_
-        )
+        layouts = _team_layouts(memory, bool(len(carry.pinned_opponent)))
         used = progress.partner_used
         for side, settings in enumerate(carry.partner_selection):
             alive = before.core_state.alive_mask[:, side * 5 : (side + 1) * 5]
             active = before.config.agent_profile.active_mask[
                 :, side * 5 : (side + 1) * 5
             ]
+            complement = _slot_rows(
+                collection.learner_slots, layouts[side], partners=True
+            )
             played = valid & jnp.any(active & alive & complement, axis=1)
             if side == 1 and len(carry.pinned_opponent):
                 played &= carry.history.lane_snapshot != -2
@@ -2586,35 +3006,47 @@ def _real_step(
         shaping = jnp.zeros_like(rewards.rewards[:, 0])
     elif collection.shaping_mode == "potential":
         shaping = team_potential_shaping(
-            before.core_state.team_deathmatch_scores,
+            team_scores_for_mode(before.core_state, TASK_MODES[collection.task]),
             info,
             discount=carry.discount,
             coefficient=carry.coefficient,
         )[:, 0]
     else:
         shaping = team_score_delta_shaping(
-            before.core_state.team_deathmatch_scores,
+            team_scores_for_mode(before.core_state, TASK_MODES[collection.task]),
             info,
             coefficient=carry.coefficient,
         )[:, 0]
     custom = None
     reward_totals = carry.reward_totals
+    carry_steps = carry.carry_steps
+    steps = None
+    if not isinstance(carry_steps, tuple):
+        steps, carry_steps = _team_carry_steps(
+            carry_steps,
+            before.episode_start,
+            before.core_state.capture_the_flag_flag_carrier_slots,
+            state.core_state.capture_the_flag_flag_carrier_slots,
+            valid,
+        )
     if collection.reward is not None:
         assert info.training_facts is not None
         output = jax.vmap(
             partial(_reward_output, collection.reward),
-            in_axes=(0, 0, 0, None, 0),
+            in_axes=(0, 0, 0, None, 0, None, 0),
         )(
             before.core_state,
             info.training_facts,
             state.core_state,
             carry.progress.rounds,
             before.config,
+            carry.discount,
+            steps,
         )
         custom = output.adjustments[:, :5]
         if collection.reward_component_keys:
             assert isinstance(reward_totals, _RewardTotals)
-            owned = _learner_active(collection, before)
+            owned = _learner_active(collection, before, memory)
             if owned is None:
                 owned = before.config.agent_profile.active_mask[:, :5]
             reward_totals = _add_reward_totals(reward_totals, output, owned, valid)
@@ -2650,11 +3082,16 @@ def _real_step(
         jnp.full_like(info.episode_id, carry.history.current_update),
         opponent_update,
         opponent_snapshot,
-        encode_training_state(before.core_state, before.config)
+        encode_training_state(
+            before.core_state,
+            before.config,
+            schema=collection.training_state_schema,
+        )
         if collection.collect_training_state
         else None,
         custom_rewards=custom,
-        learner_active=_learner_active(collection, before),
+        learner_active=_learner_active(collection, before, memory),
+        handed=handed,
     )
     policy_ids = jnp.full_like(memory.policy_trace.policy_ids, -1)
     if collection.recording:
@@ -2667,14 +3104,14 @@ def _real_step(
         )
     if collection.recording and carry.partner_selection is not None:
         assert collection.learner_slots is not None
-        complement = jnp.asarray(
-            [slot not in collection.learner_slots for slot in range(5)], jnp.bool_
-        )
+        layouts = _team_layouts(memory, bool(len(carry.pinned_opponent)))
         for side, settings in enumerate(carry.partner_selection):
             active = before.config.agent_profile.active_mask[
                 :, side * 5 : (side + 1) * 5
             ]
-            owned = active & complement
+            owned = active & _slot_rows(
+                collection.learner_slots, layouts[side], partners=True
+            )
             if side == 1 and len(carry.pinned_opponent):
                 owned &= (carry.history.lane_snapshot != -2)[:, None]
             member_ids = jnp.asarray(collection.partner_trace_rows[side], jnp.int32)[
@@ -2687,12 +3124,14 @@ def _real_step(
     trace = memory.policy_trace._replace(policy_ids=policy_ids)
     memory = memory._replace(policy_trace=trace)
     return carry._replace(
-        observations=observations,
-        state=state,
+        state=state._replace(
+            observation=before.observation, action_mask=before.action_mask
+        ),
         memory=memory,
         tracking=tracking,
         progress=progress,
         reward_totals=reward_totals,
+        carry_steps=carry_steps,
     ), (row, info, trace)
 
 
@@ -2733,14 +3172,42 @@ def advance_training_step(
 def _advance_training_step(
     collection: TrainingCollection, carry: TrainingCarry
 ) -> tuple[TrainingCarry, tuple[TrainingTransition, EpisodeInfo, PolicyTrace]]:
-    """Take one real round; the shared body of every collection route.
+    """Take one real round; the body of the public step and the recorded route.
 
-    Same contract as advance_training_step, without the host refusal: the host
-    loop calls it after putting the host method's actions in the carry.
+    Same contract as advance_training_step, without the host refusal. The
+    returned carry holds the observations of its own state.
+    """
+    initial = carry
+    carry, outputs = _play_round(collection, _prepare_round(collection, carry))
+    return _observe_final_state(initial, carry), outputs
+
+
+def _prepare_round(
+    collection: TrainingCollection, carry: TrainingCarry
+) -> TrainingCarry:
+    """Mark an exhausted budget, reset finished games, then build the inputs.
+
+    Parameters
+    ----------
+    collection : TrainingCollection
+        Static settings; reset_pending reads its pinned opponent share.
+    carry : TrainingCarry
+        The carry at the start of a round. Its observations may be those of an
+        earlier state, as _real_step leaves them.
+
+    Returns
+    -------
+    TrainingCarry
+        With budget flag 2 set if no real round remains. A carry that has
+        failed, by that flag or earlier, is otherwise returned unchanged.
+        Otherwise finished games are reset and every game's observations and
+        action mask are built from the resulting state, in the carry and in
+        its state. The actors, the transition row and the host methods read
+        this build.
     """
 
-    def proceed(values: TrainingCarry) -> Tree:
-        """Reset pending lanes, then guard again before any policy work."""
+    def ready(values: TrainingCarry) -> TrainingCarry:
+        """Reset finished games, then build every game's inputs once."""
         values = cast(
             TrainingCarry,
             jax.lax.cond(
@@ -2750,15 +3217,11 @@ def _advance_training_step(
                 values,
             ),
         )
-        return cast(
-            Tree,
-            jax.lax.cond(
-                _failed(values),
-                partial(_failure_result, collection),
-                partial(_real_step, collection),
-                values,
-            ),
-        )
+        # This build replaces the reset's, which then reaches no output, so jit
+        # lowering removes it. It runs after a failed reset too, so the reset's
+        # build is dead on every path.
+        observations, state = values.env._observe(values.state)  # pyright: ignore[reportPrivateUsage]
+        return values._replace(observations=observations, state=state)
 
     budget_error = carry.progress.rounds >= carry.schedule.total_rounds
     carry = carry._replace(
@@ -2768,11 +3231,86 @@ def _advance_training_step(
             | jnp.where(budget_error, 2, 0).astype(jnp.int32),
         )
     )
+    return cast(TrainingCarry, jax.lax.cond(_failed(carry), _retain, ready, carry))
+
+
+def _play_round(
+    collection: TrainingCollection, carry: TrainingCarry
+) -> tuple[TrainingCarry, tuple[TrainingTransition, EpisodeInfo, PolicyTrace]]:
+    """Act and step on a prepared carry, or return the sticky failure result.
+
+    Parameters
+    ----------
+    collection : TrainingCollection
+        Static settings for actors, opponents and accounting.
+    carry : TrainingCarry
+        A carry from _prepare_round, with the host methods' actions added on
+        the host route.
+
+    Returns
+    -------
+    tuple
+        The successor carry and (transition, producing info, trace), as
+        advance_training_step returns them. A failed carry gives
+        _failure_result's error-only diagnostics. The successor's observations
+        are still those the round acted on; _observe_final_state or the next
+        _prepare_round rebuilds them.
+    """
     return cast(
         tuple[TrainingCarry, tuple[TrainingTransition, EpisodeInfo, PolicyTrace]],
         jax.lax.cond(
-            _failed(carry), partial(_failure_result, collection), proceed, carry
+            _failed(carry),
+            partial(_failure_result, collection),
+            partial(_real_step, collection),
+            carry,
         ),
+    )
+
+
+def _observe_final_state(initial: TrainingCarry, carry: TrainingCarry) -> TrainingCarry:
+    """Build the observations of the state a collection call returns.
+
+    Parameters
+    ----------
+    initial : TrainingCarry
+        The carry the call started from.
+    carry : TrainingCarry
+        The carry after the call's rounds.
+
+    Returns
+    -------
+    TrainingCarry
+        If initial had budget left and had not failed, carry with its
+        observations and its state's observation and action mask built from
+        its state. Otherwise carry unchanged, so an exhausted budget and a
+        frozen failure return what they were given. Callers skip this for a
+        zero-length call.
+    """
+
+    def build(state: EnvironmentState) -> tuple[Observation, ActionMask]:
+        """Build every game's observation and mask from the final state."""
+        built = carry.env._observe(state)[1]  # pyright: ignore[reportPrivateUsage]
+        return built.observation, built.action_mask
+
+    def keep(state: EnvironmentState) -> tuple[Observation, ActionMask]:
+        """Return the stored observation and mask unchanged."""
+        return state.observation, state.action_mask
+
+    # The counted rounds cannot decide this: a round whose accounting fails
+    # steps the state without being counted. The state can change exactly
+    # when the call's first round is real, so that is the test. Only the
+    # observation and mask leave the condition: a condition that returned the
+    # whole carry would copy every leaf.
+    first_round_real = (
+        initial.progress.rounds < initial.schedule.total_rounds
+    ) & ~_failed(initial)
+    observation, action_mask = cast(
+        tuple[Observation, ActionMask],
+        jax.lax.cond(first_round_real, build, keep, carry.state),
+    )
+    return carry._replace(
+        observations=carry.observations._replace(observation=observation),
+        state=carry.state._replace(observation=observation, action_mask=action_mask),
     )
 
 
@@ -2792,11 +3330,13 @@ def _package(
         state.config.agent_profile.active_mask[:, :5],
         state.core_state.alive_mask[:, :5],
         state.done.done,
-        encode_training_state(state.core_state, state.config)
+        encode_training_state(
+            state.core_state, state.config, schema=collection.training_state_schema
+        )
         if collection.collect_training_state
         else None,
         carry.progress.rounds - initial.progress.rounds,
-        final_learner_active=_learner_active(collection, state),
+        final_learner_active=_learner_active(collection, state, carry.memory),
     )
 
 
@@ -2808,8 +3348,9 @@ def scan_training_rollout(
     length is a static nonnegative Python integer. Keep collection fixed and
     carry dynamic under jit. Each real round advances all B lanes once. Padding
     advances nothing and admits only the neutral computational action. Zero
-    length returns unchanged carry and a zero-length tree. A sticky failure
-    freezes later work; inspect it on the host before using any returned data.
+    length returns unchanged carry and a zero-length tree. The returned carry
+    holds the observations of its own state. A sticky failure freezes later
+    work; inspect it on the host before using any returned data.
     There is no writer, actor replay, optimizer, hidden synchronization or I/O.
     A collection whose pinned opponent is a host method raises ValueError at
     trace time; collect_training_rollout runs it through the host route.
@@ -2825,7 +3366,7 @@ def scan_training_rollout(
 
         def real(x: TrainingCarry) -> tuple[TrainingCarry, TrainingTransition]:
             """Retain only compact learning rows from a real public decision."""
-            after, (row, _, _) = _advance_training_step(collection, x)
+            after, (row, _, _) = _play_round(collection, _prepare_round(collection, x))
             return after, row
 
         def pad(x: TrainingCarry) -> tuple[TrainingCarry, TrainingTransition]:
@@ -2844,6 +3385,8 @@ def scan_training_rollout(
         )
 
     carry, rows = jax.lax.scan(step, carry, None, length=length)
+    if length:  # A zero-length call runs nothing and returns its carry as given.
+        carry = _observe_final_state(initial, carry)
     return carry, _package(collection, initial, carry, rows)
 
 
@@ -2856,7 +3399,7 @@ def _compiled_rollout(collection: TrainingCollection, length: int) -> Tree:
     """
     return jax.jit(
         partial(scan_training_rollout, collection, length=length),
-        compiler_options=training_compiler_options(),
+        compiler_options=outer_jit_compiler_options(),
     )
 
 
@@ -2935,7 +3478,7 @@ def collect_training_rollout(
             writer=writer,
             source_configs=carry.tracking.source_configs,
             output_steps=length,
-            compiler_options=training_compiler_options(),
+            compiler_options=outer_jit_compiler_options(),
         )
         # The generic collector owns zero storage, not learner mask semantics.
         padding = _padding(collection, initial)
@@ -2954,6 +3497,62 @@ def collect_training_rollout(
         rollout = _package(collection, initial, carry, rows)
     _check_carry(carry)
     return carry, rollout
+
+
+def _dispatch_compiled_rollout(  # pyright: ignore[reportUnusedFunction]
+    collection: TrainingCollection,
+    carry: TrainingCarry,
+    *,
+    length: int = 128,
+) -> tuple[TrainingCarry, TrainingRollout, Array]:
+    """Dispatch one unrecorded pure-JAX rollout and its failure flag without syncing.
+
+    Parameters
+    ----------
+    collection : TrainingCollection
+        Compiled collection descriptor with recording disabled and no host
+        opponent or host partner callbacks.
+    carry : TrainingCarry
+        Validated training carry from setup, restore, continuation, or the
+        previous accepted block.
+    length : int, default=128
+        Nonnegative number of environment rounds to collect.
+
+    Returns
+    -------
+    tuple[TrainingCarry, TrainingRollout, Array]
+        Next carry, compact rollout and scalar boolean device flag from
+        ``_compiled_failed(next_carry)``. The caller must transfer and check
+        the boolean flag (raising ``_failure_error(next_carry)`` if True) before
+        accepting any state, counter, log row or checkpoint derived from this
+        block.
+
+    Raises
+    ------
+    ValueError
+        ``length`` is invalid, recording is enabled, or a host opponent or
+        partner requires host-driven stepping.
+
+    Notes
+    -----
+    Unlike ``collect_training_rollout``, this internal helper does not run a
+    host ``_check_carry`` before or after launching ``_compiled_rollout``.
+    Callers rely on the input carry already having passed ``_check_carry`` at
+    ``prepare_training_collection``, ``_validate_training_continuation``
+    (called by continuation and all learner restore validators), or the
+    previous block's checked ``collect_failed`` flag. This lets the runner
+    enqueue the learner update immediately behind collection and transfer the
+    collection failure flag alongside the learner's update result.
+    """
+    length = _length(length)
+    if collection.recording:
+        raise ValueError("_dispatch_compiled_rollout requires recording to be disabled")
+    if collection.host_opponent is not None or collection.host_partners is not None:
+        raise ValueError(
+            "_dispatch_compiled_rollout requires pure-JAX opponents and partners"
+        )
+    next_carry, rollout = _compiled_rollout(collection, length)(carry)
+    return next_carry, rollout, _compiled_failed(next_carry)
 
 
 def _selection_value(
@@ -3074,7 +3673,9 @@ def update_partner_selection(
     changed = carry._replace(partner_selection=settings)
     if carry.root_key.committed:
         changed = jax.device_put(changed, carry.root_key.sharding)
-    if _schema(changed) == _schema(carry):
+    # Only partner_selection differs from carry, so its schema decides (the
+    # whole-carry compare cost about 1.4 ms an update).
+    if _schema(settings) == _schema(carry.partner_selection):
         return collection, changed
     return replace(collection, carry_spec=jax.eval_shape(_retain, changed)), changed
 
@@ -3154,6 +3755,8 @@ def append_training_partners(
         ),
     )
     combined = pool({member: 1.0 for member in systems})
+    if combined.execution == "host" and isinstance(collection.learner_slots, Mapping):
+        raise ValueError("Host partners need fixed learner_slots")
     _, fresh_values, template = prepare_evaluation_system(combined)
     count = len(collection.partner_names)
     old_holders = collection.host_partners
@@ -3172,9 +3775,7 @@ def append_training_partners(
             if old_holders is None
             else old_holders[side].memory
         )
-        inputs = _partner_inputs(
-            carry.observations, carry.state, collection.learner_slots, side
-        )
+        inputs = system_inputs(carry.observations, carry.state, team=side)
         idle = inputs._replace(
             valid=jnp.zeros_like(inputs.valid),
             controlled_mask=jnp.zeros_like(inputs.active_mask),
@@ -3280,8 +3881,11 @@ def append_training_opponents(
     new members receive invalid-lane placeholder initialization. New games use
     selection, or retain the previous rule when None. A larger pool changes
     static structure and may compile a new program. No action or game reset runs.
-    Legacy permanent-pin collections cannot use this route. Invalid names or
-    member contracts raise before a new collection is returned.
+    Legacy permanent-pin collections cannot use this route. In a current-action
+    oracle run every member, old and new, plays through its own oracle wrapper,
+    while the record still names the plain members; a member with no oracle
+    route raises. Invalid names or member contracts raise before a new
+    collection is returned.
     """
     if collection.pinned_opponent_share:
         raise ValueError("Append named opponents through the generic selection API")
@@ -3302,7 +3906,13 @@ def append_training_opponents(
     names = (*collection.opponent_names, *additions)
     systems = (*collection.opponent_systems, *new_systems)
     combined = pool({member: 1.0 for member in systems})
-    _, variables, template = prepare_evaluation_system(combined)
+    # An oracle run plays wrapped members; its record still names the plain ones.
+    playing = systems
+    played = combined
+    if collection.current_action_oracle != "off":
+        playing = tuple(oracle_member(member, reads_rows=False) for member in systems)
+        played = pool(dict.fromkeys(playing, 1.0))
+    _, variables, template = prepare_evaluation_system(played)
     old_count = len(collection.opponent_names)
     old_holder = collection.host_opponent
     old_values = (
@@ -3334,7 +3944,7 @@ def append_training_opponents(
     keys = _initialization_keys(carry.memory.init_key, carry.state.episode_id, 1)
     new_memories = []
     for index in range(old_count, len(systems)):
-        execution = _execution(systems[index])
+        execution = _execution(playing[index])
         new_memories.append(
             _initial_memory(
                 execution,
@@ -3388,7 +3998,7 @@ def append_training_opponents(
     else:
         pinned_values = (variables, template)
         team_b = (network_memory, memory)
-        pinned_system = combined
+        pinned_system = played
     registration = normalize_system_registration(
         combined, phase="validation", frozen=True
     )[1]
@@ -3506,7 +4116,9 @@ def update_opponent_selection(
     changed = carry._replace(opponent_selection=settings)
     if carry.root_key.committed:
         changed = jax.device_put(changed, carry.root_key.sharding)
-    if _schema(changed) == _schema(carry):
+    # Only opponent_selection differs from carry, so its schema decides (the
+    # whole-carry compare cost about 1.4 ms an update).
+    if _schema(settings) == _schema(carry.opponent_selection):
         return collection, changed
     return replace(collection, carry_spec=jax.eval_shape(_retain, changed)), changed
 
@@ -3685,29 +4297,16 @@ def training_summary(
 
 
 def _host_decision(collection: TrainingCollection, carry: TrainingCarry) -> Tree:
-    """Reset finished games and gather Team B's decision inputs for the host.
+    """Prepare a round and gather Team B's decision inputs for the host.
 
-    Returns (carry after resets, Team B SystemInput, pinned lanes (B,) bool,
-    Team B action keys, Team B initialization keys, reset generations (B,),
-    completed rounds, failure flag). Resets happen exactly as
-    _advance_training_step would do them, so the step that follows finds no
-    pending reset. Keys are derived as evaluation derives them for Team B. Pure.
+    Returns (carry from _prepare_round, Team B SystemInput, pinned lanes (B,)
+    bool, Team B action keys, Team B initialization keys, reset generations
+    (B,), completed rounds, failure flag). The round is prepared exactly as
+    the other routes prepare it, so the host methods read the same inputs
+    Team A's actors read, and _host_step follows without a second reset or
+    build. Keys are derived as evaluation derives them for Team B. Pure.
     """
-
-    def reset(values: TrainingCarry) -> TrainingCarry:
-        """Reset lanes whose games finished, as the ordinary step does first."""
-        return cast(
-            TrainingCarry,
-            jax.lax.cond(
-                jnp.any(values.state.done.done),
-                partial(_reset_pending, collection),
-                _retain,
-                values,
-            ),
-        )
-
-    stop = _failed(carry) | (carry.progress.rounds >= carry.schedule.total_rounds)
-    carry = cast(TrainingCarry, jax.lax.cond(stop, _retain, reset, carry))
+    carry = _prepare_round(collection, carry)
     state = carry.state
     local_step = state.core_state.step_count - state.initial_step_count
     roots = training_keys(
@@ -3745,17 +4344,60 @@ def _host_decision_compiled(collection: TrainingCollection) -> Tree:
     """Cache the compiled host-route reset and input gathering per collection."""
     return jax.jit(
         partial(_host_decision, collection),
-        compiler_options=training_compiler_options(),
+        compiler_options=outer_jit_compiler_options(),
     )
+
+
+def _host_step(
+    collection: TrainingCollection, carry: TrainingCarry
+) -> tuple[TrainingCarry, tuple[TrainingTransition, EpisodeInfo, PolicyTrace]]:
+    """Play the round _host_decision prepared, with the host methods' actions.
+
+    Parameters
+    ----------
+    collection : TrainingCollection
+        Static settings, as for advance_training_step.
+    carry : TrainingCarry
+        The carry _host_decision returned, with the host methods' actions in
+        pinned_opponent or partner_actions.
+
+    Returns
+    -------
+    tuple
+        As advance_training_step returns, the carry holding the observations
+        of its own state.
+    """
+    initial = carry
+    carry, outputs = _play_round(collection, carry)
+    return _observe_final_state(initial, carry), outputs
 
 
 @lru_cache(maxsize=32)
 def _host_step_compiled(collection: TrainingCollection) -> Tree:
     """Cache the compiled single step the host route runs after each host call."""
     return jax.jit(
-        partial(_advance_training_step, collection),
-        compiler_options=training_compiler_options(),
+        partial(_host_step, collection),
+        compiler_options=outer_jit_compiler_options(),
     )
+
+
+@lru_cache(maxsize=32)
+def _host_writer_step(
+    collection: TrainingCollection,
+) -> Callable[[TrainingCarry, None], Tree]:
+    """Give the host route's recorded step one identity per collection.
+
+    The generic collector calls the returned step function once with the carry
+    _host_decision prepared and the host methods' actions; it runs _host_step,
+    so the round is not prepared a second time. Reusing the identity lets each
+    one-step chunk compile once per structure.
+    """
+
+    def step(carry: TrainingCarry, _unused: None) -> Tree:
+        """Match the generic collector's step signature."""
+        return _host_step(collection, carry)
+
+    return step
 
 
 def _first_row(leaf: Array) -> Array:
@@ -3806,9 +4448,7 @@ def _collect_host_rollout(
             if writer is not None:
                 # The recorded route reports this failure to its writer inside
                 # the recorded step; the host route reports it here.
-                error = ValueError(
-                    "Training collection has a lifecycle, tracking or opponent error"
-                )
+                error = _failure_error(carry)
                 writer.record_failure(error)
                 raise error
             break
@@ -3860,13 +4500,13 @@ def _collect_host_rollout(
             )
         else:
             carry, one = collect_rollout(
-                _recorded_step(collection),
+                _host_writer_step(collection),
                 carry,
                 num_steps=1,
                 writer=writer,
                 source_configs=carry.tracking.source_configs,
                 output_steps=1,
-                compiler_options=training_compiler_options(),
+                compiler_options=outer_jit_compiler_options(),
             )
             row = cast(TrainingTransition, jax.tree.map(_first_row, one))
         rows.append(row)

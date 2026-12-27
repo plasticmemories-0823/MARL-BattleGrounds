@@ -15,9 +15,11 @@ import json
 import math
 import os
 import re
-from collections import ChainMap
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import ExitStack
+import shutil
+import time
+from collections import ChainMap, Counter
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from functools import cache, partial
 from hashlib import sha256
@@ -28,17 +30,24 @@ from uuid import uuid4
 
 import numpy as np
 
+from marl_battlegrounds._task_settings import (
+    TASK_MODES,
+    TaskName,
+    check_mode_released,
+    check_task_name,
+)
 from marl_battlegrounds.evaluation._metrics.scalar_reports import has_members
 from marl_battlegrounds.evaluation._replays.actor_projection import (
     NO_SHARED_OBS_ACTOR_PROJECTION_V4,
     SHARED_OBS_ACTOR_PROJECTION_V3,
 )
 from marl_battlegrounds.evaluation.metric_catalog import (
-    FULL_METRIC_NAMES,
-    METRIC_SCHEMA_ID,
-    METRIC_SCHEMA_VERSION,
     PRIORITY_METRIC_NAMES,
     PRIORITY_OUTCOME_CODES,
+    WRITTEN_METRIC_SCHEMAS,
+    metric_schema_for_task_mode,
+    saved_metric_names,
+    writes_metric_schema,
 )
 
 if TYPE_CHECKING:
@@ -52,7 +61,10 @@ if TYPE_CHECKING:
     from marl_battlegrounds.evaluation._tournaments.tournament_records import (
         TournamentRecords,
     )
-    from marl_battlegrounds.evaluation.models import EvaluationEpisodeContextV4
+    from marl_battlegrounds.evaluation.models import (
+        EvaluationEpisodeContextV4,
+        EvaluationEpisodeContextV5,
+    )
     from marl_battlegrounds.evaluation.policy_execution import Policy, System
     from marl_battlegrounds.evaluation.tournament_statistics import TournamentStatistics
 
@@ -114,6 +126,9 @@ _VERIFICATION_CACHE_SIZE = 256
 _RED_ZONE_DEPTH_FIELD = "team_deathmatch_red_zone_depth"
 
 type _ConfigValidationKey = tuple[str, object, tuple[tuple[str, tuple[int, ...]], ...]]
+type _ConfigBytesKey = tuple[
+    object, tuple[tuple[np.dtype[Any], tuple[int, ...], bytes], ...]
+]
 
 
 class _PreparedReplay(NamedTuple):
@@ -125,7 +140,12 @@ class _PreparedReplay(NamedTuple):
     """
 
     packets: ReplayPackets
-    contexts: dict[int, tuple[EvaluationEpisodeContextV4, RuntimeProvenanceV1]]
+    contexts: dict[
+        int,
+        tuple[
+            EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5, RuntimeProvenanceV1
+        ],
+    ]
     config_ids: dict[int, str]
     provenance: dict[str, object] | None
 
@@ -211,20 +231,28 @@ def _json_value(value: object) -> object:
     return value
 
 
-def _recording_table_headers() -> dict[str, tuple[str, ...]]:
+def _recording_table_headers(
+    full_metric_names: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
     """Return the fixed CSV headers shared by writers and recording preflight.
 
-    Each call returns a new mapping. Summary tables get their headers only when
-    a tournament summary is written; a training checkpoint keeps them empty.
-    This reads no files and creates no writer.
+    full_metric_names is the run's full column list, saved_metric_names of the
+    metric schema its run_details.json records. Each call returns a new mapping.
+    Summary tables get their headers only when a tournament summary is written;
+    a training checkpoint keeps them empty. This reads no files and creates no
+    writer.
     """
     return {
         "episodes.csv": EPISODE_COLUMNS,
         "policy_assignments.csv": ASSIGNMENT_COLUMNS,
         "priority_metrics.csv": (*IDENTITY_COLUMNS, *PRIORITY_METRIC_NAMES),
-        "full_metrics.csv": (*IDENTITY_COLUMNS, *FULL_METRIC_NAMES),
+        "full_metrics.csv": (*IDENTITY_COLUMNS, *full_metric_names),
         "match_results.csv": MATCH_COLUMNS,
     }
+
+
+# The longest time between two writes of a tournament's record, however slow one is.
+_LONGEST_RECORD_WAIT_SECONDS = 180.0
 
 
 def _json_bytes(value: object) -> bytes:
@@ -245,6 +273,25 @@ def _atomic_json(path: Path, value: object) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
+
+
+def _durable_lines(path: Path, size: int) -> Generator[str]:
+    """Yield a table's text lines up to the length its record calls safe.
+
+    Raise ValueError when that length ends inside a line or lies past the file's end.
+    """
+    with path.open("rb") as stream:
+        while size > 0:
+            line = stream.readline()
+            size -= len(line)
+            if size < 0 or not line.endswith(b"\n"):
+                raise ValueError(f"{path} is shorter than its record says")
+            yield line.decode()
+
+
+def _pass_key(phase: str, pass_id: str) -> str:
+    """Return the name run_details.json gives one pass."""
+    return json.dumps([phase, pass_id], separators=(",", ":"))
 
 
 def _validation_key(config: EnvConfig, identifier: str) -> _ConfigValidationKey:
@@ -343,12 +390,33 @@ def _remember_verification[Key, Value](
 ) -> None:
     """Retain one successful immutable fact in a bounded insertion-order cache.
 
-    Cached facts never publish a start or certify a claim. Callers still check
-    each declaration and actual config content. Eviction merely repeats a check.
+    The key holds everything the fact was computed from, so a cached fact equals
+    what computing it again would give. Callers still check each declaration
+    against actual config content. Eviction merely repeats the work.
     """
     if key not in cache and len(cache) >= _VERIFICATION_CACHE_SIZE:
         cache.pop(next(iter(cache)))
     cache[key] = value
+
+
+def _config_bytes_key(config: EnvConfig) -> _ConfigBytesKey | None:
+    """Key one host config by its tree, dtypes, shapes and bytes.
+
+    Unlike configuration_identity it leaves nothing out, so two configs with one key
+    pass or fail any check alike. None means a leaf holds Python objects, whose bytes
+    are only addresses: such a config must not be remembered.
+    """
+    import jax
+
+    leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(config)]
+    if any(leaf.dtype.hasobject for leaf in leaves):
+        return None
+    # The dtype itself, not its string: ml_dtypes' one-byte types (float8 kinds,
+    # int4, uint4) and structured dtypes of one size share a string such as '<V1'.
+    return (
+        cast(object, jax.tree.structure(config)),
+        tuple((leaf.dtype, leaf.shape, leaf.tobytes()) for leaf in leaves),
+    )
 
 
 def configuration_identity(
@@ -361,11 +429,15 @@ def configuration_identity(
     config : EnvConfig
         One environment-normalized scalar EnvConfig tree. Callers should
         normalize scalar/array dtypes before comparing configuration identity.
+        A Team Deathmatch or neutral config leaves its Capture the Flag and
+        King of the Hills settings out of the content and the digest: Core
+        requires them neutral there, so its identity is the one it had before
+        those settings existed. A config of any other mode records every field.
     historical : bool, default=False
-        False records every EnvConfig field. True reproduces the identity a
+        False records the fields above. True reproduces the identity a
         config had before the Team Deathmatch Red Zone field existed: the
         team_deathmatch_red_zone_depth key is left out of the content and the
-        digest. Only a depth of exactly +0.0 has a historical identity.
+        digest too. Only a depth of exactly +0.0 has a historical identity.
 
     Returns
     -------
@@ -388,7 +460,13 @@ def configuration_identity(
     """
     import jax
 
+    from marl_battlegrounds.core.config import neutral_objective_fields
+    from marl_battlegrounds.core.types import TASK_MODE_NEUTRAL, TASK_MODE_TDM
+
     content = cast(dict[str, object], _json_value(jax.device_get(config)))
+    if content["task_mode"] in (TASK_MODE_NEUTRAL, TASK_MODE_TDM):
+        for name in neutral_objective_fields(type(config)):
+            del content[name]
     if historical:
         depth = content.pop(_RED_ZONE_DEPTH_FIELD)
         if (
@@ -410,8 +488,8 @@ def configuration_content_identity(content: Mapping[str, object]) -> str:
     ----------
     content : Mapping[str, object]
         JSON-compatible configuration content, for example the dictionary a
-        run_details.json or tournament snapshot recorded. It may be current
-        (13 keys) or historical (12 keys, before the Red Zone field).
+        run_details.json or tournament snapshot recorded: any content
+        configuration_identity returns, historical included.
 
     Returns
     -------
@@ -436,26 +514,44 @@ def configuration_content_identity(content: Mapping[str, object]) -> str:
 def _replay_summaries(packets: ReplayPackets) -> dict[int, tuple[int, int, int, int]]:
     """Read terminal outcome, local length and scores from authoritative packet facts.
 
-    Transfer only these small leaves when packets are still on device. This
-    performs no simulator calculation and leaves unfinished episodes absent.
+    Each episode's outcome and scores come from its own mode's record: points
+    and the Team Deathmatch result, captures and the Capture the Flag result,
+    or hill points and the King of the Hills result, as EpisodeInfo reports
+    them. Transfer only these small leaves when packets are still on device.
+    This performs no simulator calculation and leaves unfinished episodes
+    absent.
     """
     import jax
 
+    facts = packets.info.transition_facts
     valid, ended, ids, indices, outcomes, scores = jax.device_get(
         (
             packets.valid,
             packets.done.done,
             packets.episode_id,
             packets.transition_index,
-            packets.info.transition_facts.team_deathmatch_facts.outcome,
-            packets.state.team_deathmatch_scores,
+            (
+                facts.team_deathmatch_facts.outcome,
+                facts.capture_the_flag_facts.outcome,
+                facts.king_of_the_hills_facts.outcome,
+            ),
+            (
+                packets.state.team_deathmatch_scores,
+                packets.state.capture_the_flag_scores,
+                packets.state.king_of_the_hills_scores,
+            ),
         )
     )
+    # Only a terminal row's own mode writes its result: Core keeps every other
+    # mode's outcome 0 and scores zero, so each sum is that mode's value. The
+    # packet config cannot say the mode, since it is filled on first rows only.
+    outcome = np.stack([np.asarray(item).reshape(-1) for item in outcomes]).sum(0)
+    score_rows = np.stack([np.asarray(item).reshape(-1, 2) for item in scores]).sum(0)
     result: dict[int, tuple[int, int, int, int]] = {}
     for index in np.flatnonzero(np.asarray(valid) & np.asarray(ended)):
-        score = np.asarray(scores).reshape(-1, 2)[index]
+        score = score_rows[index]
         result[int(np.asarray(ids).reshape(-1)[index])] = (
-            int(np.asarray(outcomes).reshape(-1)[index]),
+            int(outcome[index]),
             int(np.asarray(indices).reshape(-1)[index]) + 1,
             int(score[0]),
             int(score[1]),
@@ -469,17 +565,36 @@ def _new_run_directory(
     """Reserve a readable new run name without replacing an existing directory.
 
     root is the caller's output parent. phase and optional Team A/B names affect
-    only the bounded display prefix. The full random token remains in run_id;
+    only the bounded display prefix: each becomes a snake_case label of at most
+    40 characters, cut at an underscore and never inside a number, such as a
+    checkpoint's step. The full random token remains in run_id;
     the displayed token starts at 12 characters and grows on a name collision.
     Exclusive mkdir is the final authority. Existing runs and their IDs remain
     unchanged. Exhausting the full token raises FileExistsError.
     """
 
-    def label(value: object, limit: int = 24) -> str:
-        """Keep a short ASCII snake_case label separate from saved identity."""
-        return (re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_") or "unknown")[
-            :limit
-        ].rstrip("_")
+    def label(value: object, limit: int = 40) -> str:
+        """Return a short ASCII snake_case label, separate from saved identity.
+
+        "unknown" when nothing is left. A label longer than limit characters
+        is cut at an underscore, and a number split by underscores (219_103_232
+        from 219,103,232) is kept whole or left out, never cut partway, so the
+        folder never shows a different number. A single word longer than
+        limit is cut at limit.
+        """
+        text = re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_") or "unknown"
+        if len(text) <= limit:
+            return text
+        words = text.split("_")
+        kept: list[str] = []
+        for word in words:
+            if len("_".join([*kept, word])) > limit:
+                break
+            kept.append(word)
+        if kept and kept[-1].isdigit() and words[len(kept)].isdigit():
+            while kept and kept[-1].isdigit():
+                kept.pop()
+        return "_".join(kept) or text[:limit]
 
     names: list[str] = []
     for team_name in ("team_a", "team_b"):
@@ -521,7 +636,9 @@ class RunWriter:
         random suffix in snake_case. Collisions lengthen the suffix; no run is
         overwritten. Read the exact run identity from run_details.json.
     resume_from : str or pathlib.Path, optional
-        Existing run directory to recover. Its metric/input schema must match.
+        Existing run directory to recover. Its input schema must match, and its
+        metric schema must be one this writer writes (WRITTEN_METRIC_SCHEMAS); the
+        run keeps the metric schema it recorded.
         Saved start/source relationships are checked before table recovery.
     phase : str, default "evaluation"
         Nonempty pass label. "tournament" writes match rows and requires registered
@@ -541,6 +658,14 @@ class RunWriter:
     checkpoint_id : str, optional
         Caller-supplied checkpoint label; unrelated to the recording recovery
         token and absent when unknown.
+    task : {"tdm", "ctf"}, default "tdm"
+        Only "tdm" can be played in this release.
+        The task a new run's games play. It picks the metric schema the run
+        records and the full_metrics.csv columns (metric_schema_for_task_mode):
+        a "ctf" run saves a Capture the Flag game's own columns. A resumed run
+        keeps its recorded schema whatever the task; evaluate refuses full
+        metrics of the other schema before any game. Every game written must have
+        its schema's full width.
     details : dict, optional
         JSON-compatible pass metadata. Source discovery is added only when capture
         needs it. Resume allows runtime_provenance, num_envs, chunk_size and
@@ -560,6 +685,8 @@ class RunWriter:
         Generated new-run identity or the identity read from the resumed directory.
     run_dir : pathlib.Path
         Directory owned and locked by this writer until close.
+    metric_schema : tuple of (str, int)
+        The metric schema name and version this run's files carry.
     completed_episode_ids : frozenset of int
         Durable completions for the current pass.
     paths : dict of str to pathlib.Path
@@ -597,6 +724,7 @@ class RunWriter:
         policies: dict[str, object] | None = None,
         checkpoint_id: str | None = None,
         buffer_size: int = 128,
+        task: TaskName = "tdm",
         details: dict[str, object] | None = None,
         _expected_run_id: str | None = None,
     ) -> None:
@@ -617,6 +745,13 @@ class RunWriter:
             raise ValueError("buffer_size must be positive")
         self._closed = False
         self._failed: BaseException | None = None
+        # When the record waits (see _saving_when_due), and what its last write took.
+        self._waiting = False
+        # Set by evaluate while something beside the writer, such as a language model's
+        # call log, is told which games are saved.
+        self._evidence_watches = False
+        self._record_written = time.monotonic()
+        self._record_seconds = 0.0
         self._buffer_size = buffer_size
         self._rows: dict[str, list[list[object]]] = {
             "episodes.csv": [],
@@ -626,16 +761,26 @@ class RunWriter:
             "match_results.csv": [],
             **{name: [] for name in _SUMMARY_TABLES},
         }
-        self._headers = _recording_table_headers()
+        # This run's full_metrics.csv metric columns, from its metric schema.
+        self._full_metric_names: tuple[str, ...] = ()
+        self._headers: dict[str, tuple[str, ...]] = {}
         self._pending: list[tuple[str, int]] = []
         self._collector: ReplayCollector | None = None
         self._replay_ids: dict[str, int] = {}
         self._replay_config_ids: dict[int, str] = {}
         self._preflight_contexts: dict[
-            int, tuple[EvaluationEpisodeContextV4, RuntimeProvenanceV1]
+            int,
+            tuple[
+                EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5,
+                RuntimeProvenanceV1,
+            ],
         ] = {}
         self._pending_replays: dict[str, dict[str, object]] = {}
         self._recording_provenance: dict[str, object] | None = None
+        # Options of the programs making this writer's games, set by a package
+        # collector (collect_rollout) for the length of its call; None means not
+        # known. A cached provenance is reused only while it names these options.
+        self._compiler_options: dict[str, object] | None = None
         # Live Team A/B methods that name replay controllers; in memory only.
         self._replay_methods: tuple[Policy | System, Policy | System] | None = None
         self._assignment_open: dict[tuple[int, int], list[object]] = {}
@@ -657,10 +802,14 @@ class RunWriter:
         self._checkpoint_pass: str | None = None
         self._canonical_records: TournamentRecords | None = None
         self._validated_start_configs: dict[_ConfigValidationKey, None] = {}
+        self._config_identities: dict[
+            _ConfigBytesKey, tuple[str, dict[str, object]]
+        ] = {}
         self._verified_source_choices: dict[
             tuple[_ConfigValidationKey, str, tuple[int, ...] | None], int
         ] = {}
         self._lock = -1
+        task_mode = TASK_MODES[check_task_name(task)]
         if resume_from is None:
             root = Path(cast(str | Path, output_dir))
             if (root / "run_details.json").exists():
@@ -669,12 +818,13 @@ class RunWriter:
                 )
             root.mkdir(parents=True, exist_ok=True)
             run_id, self.run_dir = _new_run_directory(root, phase, policies)
+            schema_id, schema_version = metric_schema_for_task_mode(task_mode)
             self._details: dict[str, Any] = {
                 "schema_version": RUN_SCHEMA_VERSION,
                 "run_id": run_id,
                 "created_at": datetime.now(UTC).isoformat(),
-                "metric_schema_id": METRIC_SCHEMA_ID,
-                "metric_schema_version": METRIC_SCHEMA_VERSION,
+                "metric_schema_id": schema_id,
+                "metric_schema_version": schema_version,
                 "actor_input_projections": _INPUT_PROJECTIONS,
                 "configurations": {},
                 "systems": {},
@@ -683,6 +833,10 @@ class RunWriter:
                 "tables": {},
                 "details": {} if details is None else _json_value(details),
             }
+            self._full_metric_names = cast(
+                tuple[str, ...], saved_metric_names(schema_id, schema_version)
+            )
+            self._headers = _recording_table_headers(self._full_metric_names)
         else:
             self.run_dir = Path(resume_from)
         restoration = None
@@ -695,19 +849,28 @@ class RunWriter:
                 self._details = json.loads(
                     (self.run_dir / "run_details.json").read_bytes()
                 )
-                if (
-                    self._details.get("schema_version") != RUN_SCHEMA_VERSION
-                    or self._details.get("metric_schema_id") != METRIC_SCHEMA_ID
-                    or self._details.get("metric_schema_version")
-                    != METRIC_SCHEMA_VERSION
-                ):
+                recorded = (
+                    self._details.get("metric_schema_id"),
+                    self._details.get("metric_schema_version"),
+                )
+                if self._details.get(
+                    "schema_version"
+                ) != RUN_SCHEMA_VERSION or not writes_metric_schema(*recorded):
+                    written = " and ".join(
+                        f"{name} {version}" for name, version in WRITTEN_METRIC_SCHEMAS
+                    )
                     raise ValueError(
                         "run schema does not match this writer "
-                        "(recorded metric version "
-                        f"{self._details.get('metric_schema_version')}, "
-                        f"required {METRIC_SCHEMA_VERSION}); start a new run. "
-                        "Existing files have not been changed."
+                        f"(recorded metric schema {recorded[0]} version "
+                        f"{recorded[1]}; this writer writes {written}); "
+                        "start a new run. Existing files have not been changed."
                     )
+                if recorded[0] == metric_schema_for_task_mode(TASK_MODES["ctf"])[0]:
+                    check_mode_released(TASK_MODES["ctf"])
+                self._full_metric_names = cast(
+                    tuple[str, ...], saved_metric_names(*recorded)
+                )
+                self._headers = _recording_table_headers(self._full_metric_names)
                 if self._details.get("actor_input_projections") != _INPUT_PROJECTIONS:
                     raise ValueError(
                         "run actor input contract differs from this writer; "
@@ -1077,13 +1240,8 @@ class RunWriter:
             )
         if self._collector is not None and self._collector.pending_episode_ids:
             raise ValueError("cannot change pass while selected replays are incomplete")
-        if (
-            self._pending
-            or self._pending_replays
-            or self._assignment_open
-            or any(self._rows.values())
-        ):
-            self.flush()
+        if self._buffered():
+            self._save()
         if self._collector is not None:
             self._collector.close()
             self._collector = None
@@ -1186,8 +1344,10 @@ class RunWriter:
         Returns
         -------
         None
-            Flushes prior data, checks exact scheduled completion and requested
-            captures when complete, then durably saves the small status marker.
+            Flushes prior data when any is buffered, checks exact scheduled
+            completion and requested captures when complete, then saves the small
+            status marker with the details in one step. While a tournament lets its
+            record wait (_saving_when_due), the marker waits with it.
 
         Raises
         ------
@@ -1207,7 +1367,11 @@ class RunWriter:
         previous = entry.get("result_state")
         if previous is not None and previous["schedule_digest"] != schedule_digest:
             raise ValueError("result schedule identity differs from the saved pass")
-        self.flush()
+        # The completion check needs the buffered games in the details. While a
+        # tournament lets its record wait, only the save below may write it, so the
+        # record never shows a finished matchup without its marker.
+        if self._buffered():
+            self._write(record=not self._waiting)
         entry = self._details["passes"][self._pass_key]
         if status == "complete":
             self._check_result_completion(entry, schedule_digest)
@@ -1217,7 +1381,7 @@ class RunWriter:
             "schedule_digest": schedule_digest,
             "reason": reason,
         }
-        self.flush()
+        self._save()
 
     def _check_result_completion(
         self, entry: Mapping[str, Any], schedule_digest: str
@@ -1509,7 +1673,7 @@ class RunWriter:
                 records[episode_id] = record
             episodes.update(records)
             self._details["systems"].update(registrations)
-        self.flush()
+        self._save()
 
     def _episode_has_records(self, episode_id: int) -> bool:
         """Check for admitted evidence whose owner later labels cannot change."""
@@ -1780,7 +1944,16 @@ class RunWriter:
                     relationship_key = (validation_key, source_id, roster)
                     choice = self._verified_source_choices.get(relationship_key)
                     if choice is None:
-                        source = configurations[source_id]
+                        from marl_battlegrounds.core.config import (
+                            neutral_objective_fields,
+                        )
+
+                        # A Team Deathmatch or neutral record leaves out the
+                        # objective settings, which are neutral there.
+                        source = {
+                            **neutral_objective_fields(type(config_tree), host=True),
+                            **cast(dict[str, object], configurations[source_id]),
+                        }
 
                         def restore(template: object, values: object) -> object:
                             """Restore source data using the actual tuple/dtype tree."""
@@ -1860,6 +2033,18 @@ class RunWriter:
                     "before later records"
                 )
         return updates
+
+    @property
+    def metric_schema(self) -> tuple[str, int]:
+        """Return the metric schema name and version this run's files carry.
+
+        A new run records its task's (metric_schema_for_task_mode); a resumed
+        run keeps the one it recorded. saved_metric_names gives its columns.
+        """
+        return (
+            str(self._details["metric_schema_id"]),
+            int(self._details["metric_schema_version"]),
+        )
 
     @property
     def has_pending_numerical_starts(self) -> bool:
@@ -1945,7 +2130,9 @@ class RunWriter:
 
     def _replay_context(
         self, packet: ReplayPackets
-    ) -> tuple[EvaluationEpisodeContextV4, RuntimeProvenanceV1]:
+    ) -> tuple[
+        EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5, RuntimeProvenanceV1
+    ]:
         """Consume one context prepared before any replay publication.
 
         This callback runs only during application. Missing preparation is an
@@ -1959,7 +2146,9 @@ class RunWriter:
     def _prepare_replay_context(
         self, packet: ReplayPackets, provenance: dict[str, object] | None
     ) -> tuple[
-        EvaluationEpisodeContextV4, RuntimeProvenanceV1, dict[str, object] | None
+        EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5,
+        RuntimeProvenanceV1,
+        dict[str, object] | None,
     ]:
         """Resolve initial replay identities without changing writer state.
 
@@ -1978,10 +2167,20 @@ class RunWriter:
         entry = self._details["passes"][self._pass_key]
         details = entry["details"]
         if "runtime_provenance" not in details:
+            cached = self._recording_provenance
+            if provenance is None and cached is not None:
+                settings = cached.get("execution_settings")
+                options = (
+                    cast(dict[str, list[object]], settings)
+                    if isinstance(settings, dict)
+                    else {}
+                ).get("compiler_options_by_attempt", [None])[0]
+                if options == self._compiler_options:
+                    provenance = cached
             if provenance is None:
-                provenance = self._recording_provenance
-            if provenance is None:
-                provenance = capture_recording_provenance()
+                provenance = capture_recording_provenance(
+                    compiler_options=self._compiler_options
+                )
             details = {**details, **provenance}
         episode_id = int(packet.episode_id)
         episode: dict[str, object] = {
@@ -2699,7 +2898,7 @@ class RunWriter:
             self._completed.add(key)
             self._pending.append(key)
             if len(self._pending) >= self._buffer_size:
-                self.flush()
+                self._save()
 
     def _preflight_replays(
         self,
@@ -2778,7 +2977,13 @@ class RunWriter:
 
         rows = jax.tree.map(flatten, host)
         entry = self._details["passes"][self._pass_key]
-        contexts: dict[int, tuple[EvaluationEpisodeContextV4, RuntimeProvenanceV1]] = {}
+        contexts: dict[
+            int,
+            tuple[
+                EvaluationEpisodeContextV4 | EvaluationEpisodeContextV5,
+                RuntimeProvenanceV1,
+            ],
+        ] = {}
         replay_configs: dict[int, str] = {}
         provenance = None
         for index in np.flatnonzero(np.asarray(rows.valid) & np.asarray(rows.initial)):
@@ -2809,18 +3014,26 @@ class RunWriter:
             replay_configs[episode_id] = config_id
         return _PreparedReplay(host, contexts, replay_configs, provenance)
 
-    @staticmethod
     def _config_evidence(
+        self,
         records: EpisodeInfo | _RecordingRows,
         index: int,
         cache: dict[int, tuple[EnvConfig, str, dict[str, object]]],
     ) -> tuple[EnvConfig, str, dict[str, object]]:
-        """Hash a supplied host row once for this write call.
+        """Return a supplied host row's config and identity, made once a write call.
 
         Start, trace and completion checks share this evidence. Each row is
-        checked against its own actual configuration; no prior call, mutable
-        object identity or assumed episode binding substitutes for its contents.
-        The caller releases the cache when the bounded input call returns.
+        checked against its own actual configuration; no mutable object identity
+        or assumed episode binding substitutes for its contents. The caller
+        releases ``cache`` when the bounded input call returns.
+
+        Across calls, configuration_identity's result is kept in the writer's
+        ``_config_identities``: at most 256 entries for the writer's life, the
+        oldest dropped first, keyed by the row's exact tree and every leaf's
+        dtype, shape and bytes. A running lane's unchanged config is therefore
+        not hashed again each chunk, and any change in those makes a new key and
+        a new hash. A row with a leaf whose dtype holds objects, whose bytes are
+        references rather than values, is always hashed.
         """
         import jax
 
@@ -2833,8 +3046,13 @@ class RunWriter:
             config = jax.tree.map(
                 partial(_host_row, index=config_index), records.config
             )
-            identifier, content = configuration_identity(config)
-            cache[index] = config, identifier, content
+            key = _config_bytes_key(config)
+            known = None if key is None else self._config_identities.get(key)
+            if known is None:
+                known = configuration_identity(config)
+                if key is not None:
+                    _remember_verification(self._config_identities, key, known)
+            cache[index] = config, *known
         return cache[index]
 
     def _prepare_record(
@@ -2957,7 +3175,7 @@ class RunWriter:
         indices = (index, index) if metric_indices is None else metric_indices
         for mode, values, names, metric_index in (
             ("priority", records.priority, PRIORITY_METRIC_NAMES, indices[0]),
-            ("full", records.full, FULL_METRIC_NAMES, indices[1]),
+            ("full", records.full, self._full_metric_names, indices[1]),
         ):
             if values is not None and metric_index >= 0:
                 cells = self._metric_cells(values, metric_index, names)
@@ -2987,7 +3205,9 @@ class RunWriter:
             },
         }
         for mode, cells in cells_by_mode.items():
-            names = PRIORITY_METRIC_NAMES if mode == "priority" else FULL_METRIC_NAMES
+            names = (
+                PRIORITY_METRIC_NAMES if mode == "priority" else self._full_metric_names
+            )
             for name, value in expected_measurements.items():
                 cell = cells[names.index(name)]
                 if cell != "" and cell != float(np.float32(value)):
@@ -3363,7 +3583,7 @@ class RunWriter:
             + additions
             > capacity
         ):
-            self.flush()
+            self._save()
         entry = self._details["passes"][self._pass_key]
         for slot_value in np.flatnonzero(active):
             slot = int(slot_value)
@@ -3493,6 +3713,142 @@ class RunWriter:
         self._details["tournament_reuse"] = resolved
         self.flush()
         return resolved
+
+    def _worker_rows(
+        self, folder: Path, filename: str, table: Mapping[str, Any]
+    ) -> Generator[tuple[str, list[object]]]:
+        """Yield each safe row of a worker's table with the key of its pass."""
+        rows = csv.reader(_durable_lines(folder / filename, table["durable_bytes"]))
+        header = tuple(next(rows, ()))
+        if not header or header != tuple(self._headers.get(filename, ())):
+            raise ValueError(f"worker folder {folder} differs in {filename}")
+        phase, identifier = header.index("phase"), header.index("pass_id")
+        for row in rows:
+            if len(row) != len(header):
+                raise ValueError(f"worker folder {folder} has a cut row in {filename}")
+            yield _pass_key(row[phase], row[identifier]), list[object](row)
+
+    def _join_run(self, folder: Path) -> set[str]:
+        """Add the finished passes of a worker's copy of this run, in one step.
+
+        Parameters
+        ----------
+        folder : Path
+            A run folder with this run's ID, made for one tournament worker. Nothing
+            writes it any more. It is only read.
+
+        Returns
+        -------
+        set of str
+            Pass IDs added. Passes this run already has, and unfinished ones, are
+            left out, so joining a folder twice adds nothing.
+
+        Raises
+        ------
+        ValueError
+            The folder belongs to another run or format, gives a shared name other
+            content, or lacks rows its own record counts. Nothing has joined then.
+
+        Notes
+        -----
+        Replays are linked first, table rows are appended next, and one replacement of
+        run_details.json publishes everything. After a stop in between, the next
+        resume cuts the unpublished rows and the folder joins again.
+        """
+        self._check_open()
+        saved = json.loads((folder / "run_details.json").read_bytes())
+        for name in (
+            "run_id",
+            "schema_version",
+            "metric_schema_id",
+            "metric_schema_version",
+            "actor_input_projections",
+        ):
+            if saved.get(name) != self._details.get(name):
+                raise ValueError(f"worker folder {folder} differs in {name}")
+        passes = {
+            key: entry
+            for key, entry in saved["passes"].items()
+            if key not in self._details["passes"]
+            and entry.get("result_state", {}).get("status") == "complete"
+        }
+        shared: dict[str, dict[str, Any]] = {}
+        for name in ("configurations", "systems", "source_banks"):
+            shared[name] = {**saved.get(name, {}), **self._details.get(name, {})}
+            for key, value in saved.get(name, {}).items():
+                if shared[name][key] != value:
+                    raise ValueError(f"worker folder {folder} differs in {name} {key}")
+        if not passes:
+            return set()
+        rows = {
+            filename: Counter(
+                key for key, _ in self._worker_rows(folder, filename, table)
+            )
+            for filename, table in saved["tables"].items()
+        }
+        for key, entry in passes.items():
+            self._check_result_completion(
+                entry, entry["result_state"]["schedule_digest"]
+            )
+            # A tournament game's priority metrics are part of its match_results row.
+            coverage = list(entry["recorded_metrics_by_episode"].values())
+            expected = {
+                "match_results.csv": len(entry["completed_episode_ids"]),
+                "full_metrics.csv": coverage.count("full"),
+            }
+            if any(
+                rows.get(filename, Counter())[key] != count
+                for filename, count in expected.items()
+            ):
+                raise ValueError(f"worker folder {folder} lacks finished games")
+            for replay in entry["replays"].values():
+                relative = Path(replay["path"])
+                source = folder / relative
+                if (
+                    len(relative.parts) != 2
+                    or relative.parts[0] != "replays"
+                    or source.parent.is_symlink()
+                    or source.is_symlink()
+                    or not source.is_file()
+                    or source.stat().st_size != replay["bytes"]
+                ):
+                    raise ValueError(f"worker folder {folder} lacks replay {relative}")
+        replays = self.run_dir / "replays"
+        for entry in passes.values():
+            for replay in entry["replays"].values():
+                replays.mkdir(exist_ok=True)
+                target = self.run_dir / replay["path"]
+                target.unlink(missing_ok=True)
+                try:
+                    os.link(folder / replay["path"], target)
+                except OSError:
+                    shutil.copyfile(folder / replay["path"], target)
+                    with target.open("rb") as stream:
+                        os.fsync(stream.fileno())
+        if replays.exists():
+            descriptor = os.open(replays, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        for filename, table in saved["tables"].items():
+            for key, row in self._worker_rows(folder, filename, table):
+                if key in passes:
+                    self._rows[filename].append(row)
+                    if len(self._rows[filename]) >= self._buffer_size:
+                        self._write(record=False)
+        self._details = {
+            **self._details,
+            **shared,
+            "passes": {**self._details["passes"], **passes},
+        }
+        self._completed.update(
+            (key, int(episode))
+            for key, entry in passes.items()
+            for episode in entry["completed_episode_ids"]
+        )
+        self._write(record=True)
+        return {entry["pass_id"] for entry in passes.values()}
 
     def _set_tournament_asset_locations(self, locations: Mapping[str, Any]) -> None:
         """Publish only changed canonical asset hints after runner preflight.
@@ -3809,6 +4165,21 @@ class RunWriter:
 
         return create_checkpoint(self)
 
+    def _buffered(self) -> bool:
+        """Say whether a flush would publish anything beyond the in-memory details.
+
+        True while table rows, open policy assignments, completed episode IDs
+        or replay references wait in memory; flush merges exactly these into
+        run_details.json and the tables. False means a flush would only write
+        the in-memory details, which the next flush writes anyway.
+        """
+        return bool(
+            self._pending
+            or self._pending_replays
+            or self._assignment_open
+            or any(self._rows.values())
+        )
+
     def flush(self) -> None:
         """Make buffered rows, replay references and completion IDs durable together.
 
@@ -3833,6 +4204,52 @@ class RunWriter:
             replacement may leave the new one. Resume removes table suffixes not
             covered by that published boundary. A failed directory fsync does not
             promise that the replacement survives a machine or power failure.
+        """
+        self._write(record=True)
+
+    @contextmanager
+    def _saving_when_due(self) -> Generator[None]:
+        """Write run_details.json only when it is worth it while matchups are played.
+
+        The record grows with every matchup, so writing it at each save would cost
+        more than the games in a large field. Inside this context the writer's own
+        saves still write and fsync the tables, but write the record only once ten
+        times its last writing time has passed, or three minutes, whichever is
+        shorter. A pass that reports its saved games elsewhere, such as in a language
+        model's call log, writes it at every save.
+
+        Notes
+        -----
+        The record is written on entry and on normal exit. After an error in play,
+        record_failure or close writes it. No last write happens after a kill, a
+        stop signal (SIGTERM), a power loss or an error in the writer itself, such as
+        a full disk. The folder then shows the last written record, which is older
+        and consistent, and a resume plays the later matchups again. A single matchup
+        longer than three minutes also waits until its next save. Direct flush calls
+        write the record as always.
+        """
+        self.flush()
+        self._waiting = True
+        try:
+            yield
+            self.flush()
+        finally:
+            self._waiting = False
+
+    def _save(self) -> None:
+        """Save tables, and the record too unless a tournament lets it wait."""
+        due = min(10 * self._record_seconds, _LONGEST_RECORD_WAIT_SECONDS)
+        self._write(
+            record=not self._waiting
+            or self._evidence_watches
+            or time.monotonic() - self._record_written >= due
+        )
+
+    def _write(self, *, record: bool) -> None:
+        """Write buffered rows, then the record when asked, as flush describes.
+
+        With record False the new table lengths and completed games stay in memory,
+        ahead of the record on disk, until a later write publishes them together.
         """
         self._check_open()
         self._rows["policy_assignments.csv"].extend(self._assignment_open.values())
@@ -3930,8 +4347,12 @@ class RunWriter:
                         "current_attempt"
                     ]
             candidate["passes"][self._pass_key]["replays"].update(self._pending_replays)
-            _atomic_json(self.run_dir / "run_details.json", candidate)
-            os.fsync(self._lock)
+            if record:
+                started = time.monotonic()
+                _atomic_json(self.run_dir / "run_details.json", candidate)
+                os.fsync(self._lock)
+                self._record_written = time.monotonic()
+                self._record_seconds = self._record_written - started
         except BaseException as error:
             self._record_failure(error)
             raise
@@ -4153,7 +4574,7 @@ def _prepare_pass_identity(
         if systems and all(v["parameter_status"] == "frozen" for v in systems.values())
         else "evolving",
     }
-    key = json.dumps((phase, pass_id), separators=(",", ":"))
+    key = _pass_key(phase, pass_id)
     previous = manifest["passes"].get(key)
     execution_fields = {
         "runtime_provenance",
@@ -4172,5 +4593,8 @@ def _prepare_pass_identity(
                     if k not in execution_fields
                 }
             if old != value:
-                raise ValueError("pass identity differs from the recorded run")
+                raise ValueError(
+                    f"pass identity differs from the recorded run ({name}): resume "
+                    "with the same methods and settings as the saved run"
+                )
     return key, identity, systems

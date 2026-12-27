@@ -36,6 +36,9 @@ import numpy as np
 from jax import Array
 
 import marl_battlegrounds as marl_bgs
+from marl_battlegrounds._compiler_options import (  # pyright: ignore[reportPrivateUsage]
+    early_launch_off_options,
+)
 from marl_battlegrounds.environment import Environment, EnvironmentState, EpisodeInfo
 from marl_battlegrounds.evaluation._metrics.episode_metrics import MetricValues
 from marl_battlegrounds.evaluation.evaluate import EpisodeSpec, evaluate_episodes
@@ -175,7 +178,7 @@ def _rows(info: EpisodeInfo, previous: _Rows) -> _Rows:
     )
 
 
-@jax.jit
+@jax.jit(compiler_options=early_launch_off_options())
 def _manual(env: Environment, configs: Tree, weights: Array) -> _Rows:
     """Run two independently reset waves through the raw public numerical API.
 
@@ -346,7 +349,10 @@ def run(args: argparse.Namespace) -> int:
     if args.sizes not in (None, [_BATCH]) or args.lengths not in (None, [_CHUNK]):
         raise ValueError("evaluation access uses only batch 32 and chunk 16")
     package = (args.package_root or Path.cwd()).resolve()
-    assets = (args.assets_root or package / "src/marl_battlegrounds/data/tdm").resolve()
+    assets = (
+        args.assets_root
+        or package / "src/marl_battlegrounds/modes/team_deathmatch/data"
+    ).resolve()
     _foundation_assets(assets)
     identity = _foundation_identity(package, assets)
     identity["evaluation_harness_sha256"] = sha256(

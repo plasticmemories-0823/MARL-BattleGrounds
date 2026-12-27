@@ -36,6 +36,7 @@ from marl_battlegrounds.training._checkpoint_metadata import (
     read_checkpoint_description,
     saved_training_config,
 )
+from marl_battlegrounds.training.config import learner_slot_value
 
 # This is part of the private checkpoint owner, not a general privacy framework.
 # pyright: reportPrivateUsage=false
@@ -53,6 +54,7 @@ _ACTOR_KEYS = set(
         "dependencies",
         "attempt_id",
         "initial_actor",
+        "task",
         "pinned_opponent",
         "opponent_members",
         "partner_members",
@@ -599,7 +601,7 @@ def _learner(details: Record) -> None:
             "Anonymous origin cannot retain an unclassified recording token"
         )
     fields = {"updates", "env_steps"}
-    if _schema_method(details["schemas"]) in ("qmix", "pqn_vdn"):
+    if _schema_method(details["schemas"]) in ("qmix", "pqn_vdn", "pqn_iql"):
         fields |= {"completed_blocks", "learning_blocks"}
     counters = _keys(details["counters"], fields, fields, "origin.counters")
     if any(type(value) is not int or value < 0 for value in counters.values()):
@@ -658,7 +660,10 @@ def _learner(details: Record) -> None:
                 "runtime",
                 "jax",
                 "declared_xla_flags",
+                "nvidia_cublas",
+                "autotune_cache_sha256",
             },
+            # Earlier saves or runs without an autotune table omit these keys.
             {
                 "schema_version",
                 "compiler_options",
@@ -680,8 +685,21 @@ def _learner(details: Record) -> None:
             raise ValueError("Anonymous execution needs schema_version=1")
         if not isinstance(execution["declared_xla_flags"], str):
             raise ValueError("Anonymous execution declared_xla_flags must be text")
+        if not isinstance(execution.get("nvidia_cublas"), (str, type(None))):
+            raise ValueError("Anonymous execution nvidia_cublas must be text or null")
+        if "autotune_cache_sha256" in execution:
+            _digest(
+                execution["autotune_cache_sha256"],
+                "Anonymous execution autotune_cache_sha256",
+            )
         for name, fields in {
-            "compiler_options": {"xla_gpu_autotune_level"},
+            "compiler_options": {
+                "xla_gpu_autotune_level",
+                "xla_gpu_enable_triton_gemm",
+                "xla_fail_on_autotune_cache_miss",
+                "xla_gpu_enable_pdl",
+                "xla_gpu_enable_pdl_launch",
+            },
             "runtime": {"backend", "device", "runtime_version", "precision"},
             "jax": set(
                 [
@@ -695,10 +713,27 @@ def _learner(details: Record) -> None:
                 ]
             ),
         }.items():
+            # Earlier saves or runs without an autotune table omit these keys.
+            required = fields - {
+                "xla_gpu_enable_triton_gemm",
+                "xla_fail_on_autotune_cache_miss",
+                "xla_gpu_enable_pdl",
+                "xla_gpu_enable_pdl_launch",
+            }
             values = _keys(
-                execution[name], fields, fields, "origin.metadata.execution." + name
+                execution[name], fields, required, "origin.metadata.execution." + name
             )
             _scalars(values, set(), "origin.metadata.execution." + name)
+            if name == "compiler_options":
+                for option in (
+                    "xla_fail_on_autotune_cache_miss",
+                    "xla_gpu_enable_pdl",
+                    "xla_gpu_enable_pdl_launch",
+                ):
+                    if option in values and type(values[option]) is not bool:
+                        raise ValueError(
+                            f"Anonymous execution {option} must be a boolean"
+                        )
     fields = set(
         [
             "content_binding",
@@ -741,9 +776,11 @@ def _learner(details: Record) -> None:
         },
         "origin.collection",
     )
-    for name in ("root_bits", "reward_settings", "learner_slots"):
+    for name in ("root_bits", "reward_settings"):
         if name in collection:
             _numeric_tree(collection[name], "origin.collection." + name)
+    if "learner_slots" in collection:
+        learner_slot_value(collection["learner_slots"])
     for name in (
         "score_threshold_curriculum",
         "shaping",
@@ -769,14 +806,22 @@ def _learner(details: Record) -> None:
         )
     hook = collection.get("actor_variables_at_step")
     if hook is not None:
-        fields = {"kind", "version", "eps_min", "eps_decay", "num_envs"}
-        hook = _keys(hook, fields, fields, "origin.collection.actor_variables_at_step")
-        _scalars(hook, set(), "origin.collection.actor_variables_at_step")
-        if hook["kind"] != "qmix_epsilon" or hook["version"] != 1:
-            raise ValueError(
-                "Anonymous export cannot classify "
-                "origin.collection.actor_variables_at_step"
-            )
+        path = "origin.collection.actor_variables_at_step"
+        # One of QMIX's two exploration rules: a continued run may set its own.
+        continued = _object(hook, path).get("kind") == "qmix_continuation_epsilon"
+        fields = {"kind", "version", "num_envs"} | (
+            {"rule"} if continued else {"eps_min", "eps_decay"}
+        )
+        hook = _keys(hook, fields, fields, path)
+        _scalars(hook, {"rule"}, path)
+        if continued:
+            fields = {"start", "value", "end", "duration"}
+            rule = _keys(hook["rule"], fields, fields, path + ".rule")
+            _numeric_tree(list(rule.values()), path + ".rule")
+        elif hook["kind"] != "qmix_epsilon":
+            raise ValueError(f"Anonymous export cannot classify {path}")
+        if hook["version"] != 1:
+            raise ValueError(f"Anonymous export cannot classify {path}")
     # schedule consists of the existing rounding owner's numeric report and one
     # fixed rule string. Unknown nested fields must not carry private metadata.
     schedule = _object(collection.get("schedule", {}), "origin.collection.schedule")

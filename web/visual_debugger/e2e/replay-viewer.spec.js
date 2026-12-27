@@ -33,7 +33,10 @@ import { basename, dirname, join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { buildMetricSearchIndex, findMeasurements } from "../src/metric-search.js";
 import { REPLAY_PNG_RECORDED_FILTER_IDS } from "../src/replay-export.js";
-import { visualFiltersForProduct } from "../src/visual-filters.js";
+import {
+  visualFilterShownInMode,
+  visualFiltersForProduct,
+} from "../src/visual-filters.js";
 import { installWaapiAutopause } from "./support/choreography.js";
 import { expectServerShutdown } from "./support/live-debugger.js";
 import {
@@ -127,7 +130,7 @@ async function selectMetricScope(page, scope, tick) {
 }
 
 /**
- * Check the shared scorebug's two scores and their "/ N" target. Owner, 3 Oct
+ * Check the shared scorebug's two scores and their "/ N" target. 3 Oct
  * 2026: the scorebug (#scorebug) is the one score display in every client;
  * the result words are the Verdict card's (completion frame only).
  *
@@ -163,6 +166,14 @@ const FIXED_EXPORT_FONT_PATHS = new Set([
 // the list; live-only switches are not shown here).
 const REPLAY_VIEWER_FILTER_IDS = Object.freeze(
   visualFiltersForProduct("replay_viewer").map(({ id }) => id),
+);
+// The switches the panel lists, and counts, in this file's replays: they are
+// Team Deathmatch and combat games (task mode 1 or 0, which list the same
+// switches), so the Capture the Flag-only Flags switch is hidden.
+const LISTED_REPLAY_VIEWER_FILTERS = Object.freeze(
+  visualFiltersForProduct("replay_viewer").filter(({ id }) =>
+    visualFilterShownInMode(id, 1),
+  ),
 );
 // High Contrast is off here so the export checks also see the Moonlit surround.
 const REPRESENTATIVE_DISABLED_FILTERS = Object.freeze([
@@ -763,7 +774,7 @@ async function installReplayView(page, view) {
 }
 
 /**
- * Open the Rune Scrubber's Export menu. Owner, 3 Oct 2026: Export PNG,
+ * Open the Rune Scrubber's Export menu. 3 Oct 2026: Export PNG,
  * Download Metrics CSV and Episode Details sit inside it, so a press on one
  * of them first opens the menu (pressing a menu button closes it again).
  * Notices such as "Exported ..." then show under the readout
@@ -948,12 +959,12 @@ function expectedReplayPngProvenance(snapshot) {
         authorized_endpoint_digest_sha256:
           presentation.source.source_authorized_endpoint_digest_sha256,
       };
-  // Provenance version 5 records only the battlefield switches
-  // (REPLAY_PNG_RECORDED_FILTER_IDS) and the camera frame; these tests keep
-  // the camera on Whole Map, which is the painted map from (0, 0).
+  // Provenance version 6 (version 5 plus the Flags switch) records only the
+  // battlefield switches (REPLAY_PNG_RECORDED_FILTER_IDS) and the camera frame;
+  // these tests keep the camera on Whole Map, which is the painted map from (0, 0).
   return {
     schema_id: "marl_battlegrounds.replay_battlefield_png_provenance",
-    schema_version: 5,
+    schema_version: 6,
     product_kind: "replay_viewer",
     presentation_kind: presentation.presentation_kind,
     authority,
@@ -1358,7 +1369,7 @@ async function enableAllReplayVisualFilters(page) {
     await enableAll.click();
   }
   // Every listed switch plus Ranges: "96 Of 96 On".
-  const controls = REPLAY_VIEWER_FILTER_IDS.length + 1;
+  const controls = LISTED_REPLAY_VIEWER_FILTERS.length + 1;
   await expect(page.locator("#visual-filter-count")).toHaveText(
     `${controls} of ${controls} On`,
   );
@@ -1402,7 +1413,7 @@ async function installRepresentativeReplayPresentationState(page, options = {}) 
     await expect(input).toBeChecked();
     await input.uncheck();
   }
-  const controls = REPLAY_VIEWER_FILTER_IDS.length + 1;
+  const controls = LISTED_REPLAY_VIEWER_FILTERS.length + 1;
   await expect(page.locator("#visual-filter-count")).toHaveText(
     `${controls - REPRESENTATIVE_DISABLED_FILTERS.length} of ${controls} On`,
   );
@@ -1500,7 +1511,7 @@ async function proveReplayLeafExports(page, options) {
   await installReplayView(page, options.view);
   await installFirstFrame(page);
   await enableAllReplayVisualFilters(page);
-  // Owner, 2 Oct 2026: the smallest supported screen is 1366 x 768.
+  // 2 Oct 2026: the smallest supported screen is 1366 x 768.
   await page.setViewportSize({ width: 1366, height: 768 });
   await waitForStablePresentation(page);
   await waitForSettledReplayArtifactActions(page);
@@ -1698,11 +1709,11 @@ test("canonical complete and partial artifacts join their frame-zero and capture
     page.locator("#replay-timeline #replay-clear-reference-button"),
   ).toHaveCount(0);
   await expect(page.locator("#battlefield-shell #replay-ranges-button")).toHaveCount(0);
-  // No client has a Visual Key button (owner, 4 Oct 2026): hover tips, the
+  // No client has a Visual Key button (4 Oct 2026): hover tips, the
   // Champion Card and Frame Explanation explain each mark where it shows.
   await expect(page.locator("#visual-key-button")).toHaveCount(0);
   await expect(page.locator("#roster-details")).toHaveAttribute("open", "");
-  // Owner, 3 Oct 2026 (B8): the long agent details card left the Replay
+  // 3 Oct 2026 (B8): the long agent details card left the Replay
   // Viewer rail; the Agent tab holds the Champion Frame and the Class Guide.
   await expect(page.locator("#replay-rail #agent-details")).toHaveCount(0);
   await expect(page.locator("#replay-rail-agent #champion-frame")).toHaveCount(1);
@@ -1759,7 +1770,7 @@ test("canonical complete and partial artifacts join their frame-zero and capture
   await expect(page.getByRole("button", { name: "Submit joint turn" })).toHaveCount(0);
 
   const frameIdentityBeforeResize = frame.frame_id;
-  // Owner, 2 Oct 2026: the smallest supported screen is 1366 x 768; below it
+  // 2 Oct 2026: the smallest supported screen is 1366 x 768; below it
   // the page may run off the screen.
   await page.setViewportSize({ width: 1366, height: 768 });
   await page.evaluate(
@@ -1821,7 +1832,7 @@ test("replay transport keeps its controls inside the minimum supported viewport"
   ]);
   expectResearcherJoin(frame, timeline, 0);
   expect(timeline.final_frame_index).toBe(5);
-  // Owner, 4 Oct 2026: the 960 x 600 screenshot baseline is dropped, because
+  // 4 Oct 2026: the 960 x 600 screenshot baseline is dropped, because
   // the smallest supported screen is 1366 x 768.
   await expectReplayTransportAtViewport(page, { width: 1366, height: 768 });
   expectNoBrowserErrors(page);
@@ -1895,7 +1906,7 @@ test("replay reconnect rejects a valid live frame without crossing the viewer bo
     "offline",
   );
   // The notice tells the person in plain words, not the raw join error
-  // (owner's plain-English rule).
+  // (the plain-English rule).
   await expect
     .poll(() => page.evaluate(() => /** @type {any} */ (window).noticeTexts))
     .toContain("Could not load the match. Press Reconnect.");
@@ -1975,7 +1986,7 @@ test("one replay transport trajectory keeps static seeks, playback, rates, and r
   };
   page.on("request", recordReplayPost);
 
-  // Owner, 2 Oct 2026: the smallest supported screen is 1366 x 768.
+  // 2 Oct 2026: the smallest supported screen is 1366 x 768.
   for (const viewport of [
     { width: 1440, height: 900 },
     { width: 1366, height: 768 },
@@ -2094,7 +2105,7 @@ test("one replay transport trajectory keeps static seeks, playback, rates, and r
   await clickReplayCommand(page, "#replay-first-button");
   await clickReplayCommand(page, "#replay-next-button");
   await expectReplayFrameIndex(page, 1);
-  // Shift + Arrow Left is Back Ten Ticks in the one command set (owner's V5
+  // Shift + Arrow Left is Back Ten Ticks in the one command set (the V5
   // decision): from tick 1 it snaps to tick 0 with one seek.
   const keyboardBackTen = await pressReplayCommand(page, "Shift+ArrowLeft");
   expect(keyboardBackTen).toMatchObject({ frame: { cursor: { frame_index: 0 } } });
@@ -2105,6 +2116,9 @@ test("one replay transport trajectory keeps static seeks, playback, rates, and r
   await expectReplayFrameIndex(page, 0);
   await clickReplayCommand(page, "#replay-next-button");
   await expectReplayFrameIndex(page, 1);
+  // The +1 step plays its tick. Play pressed before it ends finishes that tick and
+  // moves on, so wait for the paused still first.
+  await expectReplayChoreographySettled(page);
 
   // Play this step at the slowest speed, as the recipient-dwell test does: the
   // checks between Play and Pause must finish before tick 1's beat ends, and at
@@ -2380,6 +2394,12 @@ test("basic_support Agent POV playback visibly dwells for Hunter and Priest", as
   }
 });
 
+/** @param {import("@playwright/test").Page} page */
+async function pausePageClock(page) {
+  // Jump a minute ahead: pausing at a time already past is an error.
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 60_000);
+}
+
 test("SharedObs TDM metrics and numeric identities remain visible across POV changes", async ({
   page,
 }, testInfo) => {
@@ -2409,6 +2429,8 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
     await route.fulfill({ response });
   });
   try {
+    // The page's clock runs normally until the highlight checks below pause it.
+    await page.clock.install();
     await openReplay(page, viewer.url);
     // Initial analysis compiles JAX once. Wait for that response and the
     // catalog before checking the metric table.
@@ -2783,7 +2805,7 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
         ).toHaveText(effect);
       }
       await selectMetricTable(page, "ultimate_warrior");
-      // Owner, 2 Oct 2026: the smallest supported screen is 1366 x 768, so the
+      // 2 Oct 2026: the smallest supported screen is 1366 x 768, so the
       // metric help must stay inside that window.
       await page.setViewportSize({ width: 1366, height: 768 });
       const narrowMeasure = page.locator(
@@ -2972,7 +2994,7 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
       const hiddenHealing = page.locator(
         '#metric-search-results [data-measurement="agent_0_healing_done"]',
       );
-      // The tag is a label, so it reads in Title Case (owner's label rule).
+      // The tag is a label, so it reads in Title Case (the label rule).
       await expect(hiddenHealing).toContainText("Not Applicable to This Roster");
       await hiddenHealing.click();
       await expect(page.locator("#metric-search-definition")).toBeFocused();
@@ -3180,7 +3202,7 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
     await expect(
       page.locator('[data-metric="team_a_damage_to_hunter_trap_recipient"]'),
     ).toContainText("Hunter Trap");
-    // The header stays put while the card under it scrolls (owner, 4 Oct 2026).
+    // The header stays put while the card under it scrolls (4 Oct 2026).
     const controlsBefore = await page.locator("#metric-scope").boundingBox();
     const scrolled = await page.locator("#evaluation-metrics").evaluate((element) => {
       element.scrollTop = element.scrollHeight;
@@ -3353,6 +3375,7 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
           location.topic === "ultimate_rogue",
       ),
     ).toBe(true);
+    await pausePageClock(page);
     await metricSearch.press("Enter");
     await expect(page.locator("#metric-selection")).toHaveValue(
       selectedMeasurement.primary_topic,
@@ -3366,6 +3389,7 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
     await expect(page.locator(`[data-metric="${selectedName}"]`)).toHaveClass(
       /metric-search-match/u,
     );
+    await page.clock.resume();
     await page.keyboard.press("Escape");
     await metricSearch.fill("no matching measurement xyz");
     await expect(searchResults).toHaveCount(0);
@@ -3471,6 +3495,9 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
       await expect(
         page.locator("#metric-search-results button").first(),
       ).toHaveAttribute("data-measurement", name);
+      // The Viewer highlights a found row for 3 seconds. Pause the page's clock, so
+      // a slow machine cannot end the highlight before the checks read it.
+      await pausePageClock(page);
       await page.locator(`#metric-search-results [data-measurement="${name}"]`).click();
       await expect(page.locator("#metric-selection")).toHaveValue("kill_contributions");
       await expect(page.locator("#metric-view")).toHaveValue("recipients");
@@ -3499,20 +3526,23 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
       });
       if (view === "researcher") {
         // Picking the same row gives it a fresh three seconds.
-        await page.waitForTimeout(1600);
+        await page.clock.runFor(1600);
         await page.locator("#metric-search").click();
         await page
           .locator(`#metric-search-results [data-measurement="${name}"]`)
           .click();
         await page.keyboard.press("Escape");
-        await page.waitForTimeout(1600);
+        await page.clock.runFor(1600);
         await expect(destination).toHaveClass(/metric-search-match/u);
+        await page.clock.runFor(1399);
+      } else {
+        await page.clock.runFor(2999);
       }
-      // The Viewer clears this highlight after 3 seconds. This 4-second limit
-      // checks that timer, so it is part of the assertion, not a wait limit.
-      await expect(destination).not.toHaveClass(/metric-search-match/u, {
-        timeout: 4000,
-      });
+      // The highlight ends 3 seconds after the last pick, and not before.
+      await expect(destination).toHaveClass(/metric-search-match/u);
+      await page.clock.runFor(1);
+      await expect(destination).not.toHaveClass(/metric-search-match/u);
+      await page.clock.resume();
       await expect(destination.locator(".metric-measure")).toBeFocused();
       await expect(page.locator(".metric-search-match")).toHaveCount(0);
       const tableBefore = await page.locator("#metric-rows").innerText();
@@ -3592,11 +3622,11 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
     // Every listed switch at its shipped default. Default Configuration never
     // touches Ranges (filter-controls.js), so the Ranges that Enable All
     // turned on stays on: "77 Of 96 On".
-    const shippedOn = visualFiltersForProduct("replay_viewer").filter(
+    const shippedOn = LISTED_REPLAY_VIEWER_FILTERS.filter(
       ({ defaultEnabled }) => defaultEnabled,
     ).length;
     await expect(page.locator("#visual-filter-count")).toHaveText(
-      `${shippedOn + 1} of ${REPLAY_VIEWER_FILTER_IDS.length + 1} On`,
+      `${shippedOn + 1} of ${LISTED_REPLAY_VIEWER_FILTERS.length + 1} On`,
     );
     await expect(page.locator("#replay-ranges-button")).toHaveAttribute(
       "aria-pressed",
@@ -3606,7 +3636,7 @@ test("SharedObs TDM metrics and numeric identities remain visible across POV cha
     await page.locator("#metric-rows tbody").focus();
     await page.mouse.move(0, 0);
     await expect(page.locator("#visual-tooltip")).toBeHidden();
-    // Owner, 2 Oct 2026: the smallest supported screen is 1366 x 768.
+    // 2 Oct 2026: the smallest supported screen is 1366 x 768.
     for (const [width, height] of [
       [1440, 900],
       [1366, 768],
@@ -3801,7 +3831,7 @@ test("all eight scenario identities and dense authoritative deaths render in bot
     await page.locator("#replay-rail-tab-visuals").click();
     await page.locator("#visual-filter-death-announcer").check();
     const fallenRows = page.locator("#fallen-feed .fallen-feed__row");
-    // Owner, 2 Oct 2026: the smallest supported screen is 1366 x 768.
+    // 2 Oct 2026: the smallest supported screen is 1366 x 768.
     for (const viewport of [
       { width: 1440, height: 900 },
       { width: 1366, height: 768 },
@@ -4342,7 +4372,7 @@ test("a stale cross-tab command atomically installs the latest audience without 
   ]);
   await expect(page.locator("#connection-status")).toHaveText("Connected");
   await expect(page.locator("#view-select")).toHaveValue("pov");
-  // Owner, 3 Oct 2026 (B9): Replay Viewer notices show under the readout for
+  // 3 Oct 2026 (B9): Replay Viewer notices show under the readout for
   // about 4 s, in plain words; a stale tab says it was behind.
   await expect(page.locator("#rune-scrubber-notice")).toContainText(
     "This tab was behind, so it now shows the latest tick. Your press was not repeated.",

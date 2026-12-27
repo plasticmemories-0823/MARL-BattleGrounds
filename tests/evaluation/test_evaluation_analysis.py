@@ -27,7 +27,7 @@ from tests.helpers.evaluation_fixtures import (
     evaluation_context,
 )
 
-from marl_battlegrounds.core.types import ActionMask, Info, Reward
+from marl_battlegrounds.core.types import TASK_MODE_TDM, ActionMask, Info, Reward
 from marl_battlegrounds.evaluation import analysis as analysis_module
 from marl_battlegrounds.evaluation._metrics.episode_metrics import (
     initialize_priority,
@@ -108,6 +108,7 @@ def test_search_catalog_uses_recorded_rosters_without_numerical_analysis() -> No
             context,
             completion,
             METRIC_COLUMNS,
+            TASK_MODE_TDM,
             (),
             np.empty((0, len(METRIC_COLUMNS)), np.float32),
             np.empty((0, len(METRIC_COLUMNS)), np.bool_),
@@ -494,7 +495,14 @@ def test_replay_scalar_prefixes_match_direct_metrics_and_wide_csv(
         expected = full_values(
             full,
             config,
-            priority_values(config, state, initial.step_count, priority, outcome),
+            priority_values(
+                config,
+                state,
+                initial.step_count,
+                priority,
+                outcome,
+                state.team_deathmatch_scores,
+            ),
         )
         summary = analysis.summary(index)
         topics = tuple(

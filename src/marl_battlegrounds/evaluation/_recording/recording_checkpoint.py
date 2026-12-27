@@ -17,6 +17,7 @@ import os
 import re
 import time
 from collections.abc import Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -161,11 +162,15 @@ def _sync_directory_ancestors(path: Path) -> None:
     inside the run does not persist those directories' names in their parents.
     Resolve the existing local path, then sync each directory once. This work
     belongs only to a requested checkpoint, never to ordinary steps or writes.
-    Filesystem errors propagate; no token may be returned before this succeeds.
+    A parent that this user may not list is skipped. Every other filesystem
+    error propagates, as does a refusal on path itself; no token may be
+    returned before this succeeds.
     """
     directory = path.resolve(strict=True)
-    for ancestor in (directory, *directory.parents):
-        _sync_directory(ancestor)
+    _sync_directory(directory)
+    for ancestor in directory.parents:
+        with suppress(PermissionError):
+            _sync_directory(ancestor)
 
 
 def _hash_prefix(path: Path, size: int) -> HASH:
@@ -320,7 +325,10 @@ def _restore_replays(
         _build_resolved_env_config_for,  # pyright: ignore[reportPrivateUsage]
         reconstruct_env_config_v1,
     )
-    from marl_battlegrounds.evaluation.models import EvaluationEpisodeContextV4
+    from marl_battlegrounds.evaluation.models import (
+        EvaluationEpisodeContextV4,
+        EvaluationEpisodeContextV5,
+    )
     from marl_battlegrounds.evaluation.run_writer import configuration_identity
 
     collector = ReplayCollector(context_factory)
@@ -338,9 +346,16 @@ def _restore_replays(
             expected_path = f"open_replays/{episode_id}.npylog"
             if record.get("path") != expected_path:
                 raise ValueError("open replay path differs from its episode ID")
-            context = EvaluationEpisodeContextV4.model_validate_json(
-                json.dumps(record.get("context"))
+            # A Capture the Flag replay saved its context V5; every other open
+            # replay holds context V4.
+            saved_context = record.get("context")
+            context_type = (
+                EvaluationEpisodeContextV5
+                if isinstance(saved_context, dict)
+                and cast(dict[str, object], saved_context).get("schema_version") == 5
+                else EvaluationEpisodeContextV4
             )
+            context = context_type.model_validate_json(json.dumps(saved_context))
             runtime = RuntimeProvenanceV1.model_validate_json(
                 json.dumps(record.get("runtime"))
             )
@@ -1045,10 +1060,12 @@ def prepare_recording_fork(
     costs separates history reads from open-prefix preparation. Byte counts are
     logical file/prefix bytes, not physical filesystem traffic.
     """
+    from marl_battlegrounds.evaluation.metric_catalog import (
+        saved_metric_names,
+        writes_metric_schema,
+    )
     from marl_battlegrounds.evaluation.run_writer import (
         _INPUT_PROJECTIONS,
-        METRIC_SCHEMA_ID,
-        METRIC_SCHEMA_VERSION,
         RUN_SCHEMA_VERSION,
         _prepare_pass_identity,
         _recording_table_headers,
@@ -1056,10 +1073,17 @@ def prepare_recording_fork(
 
     started = time.monotonic()
     supplied, bundle, paths, saved, replays = _load_recording_bundle(parent_dir, token)
+    # The parent's metric schema may be any one this writer writes; its tables
+    # are checked against that schema's headers. (The fork's child writer records
+    # its own task's schema.)
+    metric_schema = (saved.get("metric_schema_id"), saved.get("metric_schema_version"))
+    if not writes_metric_schema(*metric_schema):
+        raise ValueError("Parent recording schemas differ from this writer")
+    full_metric_names = cast(tuple[str, ...], saved_metric_names(*metric_schema))
     schemas = {
         "schema_version": RUN_SCHEMA_VERSION,
-        "metric_schema_id": METRIC_SCHEMA_ID,
-        "metric_schema_version": METRIC_SCHEMA_VERSION,
+        "metric_schema_id": metric_schema[0],
+        "metric_schema_version": metric_schema[1],
         "actor_input_projections": _INPUT_PROJECTIONS,
     }
     for field, bundle_field in (
@@ -1105,7 +1129,9 @@ def prepare_recording_fork(
     if any(row["episode_id"] in completed for row in replays):
         raise ValueError("Parent recording repeats a completed game as an open replay")
     history_started = time.monotonic()
-    _check_tables(parent_dir, saved, bundle["tables"], _recording_table_headers())
+    _check_tables(
+        parent_dir, saved, bundle["tables"], _recording_table_headers(full_metric_names)
+    )
     _check_completed_replays(parent_dir, original)
     history_seconds = time.monotonic() - history_started
     prefixes_started = time.monotonic()

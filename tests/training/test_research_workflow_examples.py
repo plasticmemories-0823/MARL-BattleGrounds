@@ -8,7 +8,7 @@ The PPO example passes each method through the shared public workflow and
 rejects attempts to override the method owned by a config or saved checkpoint.
 The QMIX example passes its tiny QMIX settings through the same workflow, and
 the PQN-VDN example its tiny pqn settings, with the curriculum and shaping
-switches reaching the config and --evaluate playing "tdm-alpha" in one
+switches reaching the config and --evaluate playing "tdm-alpha-v2" in one
 evaluation and one two-entrant tournament; the PQN-VDN example refuses those
 switches with --config or --resume-from before any training call.
 Cross-play keeps fixed focal/partner/opponent cells, declared familiarity,
@@ -61,8 +61,9 @@ def test_factory_returns_ordered_independent_policies_without_actions() -> None:
     custom = research_methods.load_custom()
     selected = research_methods.load_selected()
     assert custom.components is not None
-    assert [entry["name"] for entry in custom.components] == ["tdm-alpha", "tdm-beta"]
-    assert selected.name == "tdm-alpha"
+    names = [entry["name"] for entry in custom.components]
+    assert names == ["tdm-alpha-v2", "tdm-beta-v2"]
+    assert selected.name == "tdm-alpha-v2"
     assert research_methods.load_custom() is not custom
 
 
@@ -369,7 +370,7 @@ def test_qmix_example_runs_the_shared_public_workflow(
     assert config is not None and config.method == "qmix" and config.qmix is not None
     assert (config.num_envs, config.total_env_steps) == (4, 192)
     assert (config.qmix.rollout_length, config.qmix.min_buffer_size) == (8, 32)
-    assert config.checkpoint_interval_updates == 1600
+    assert config.checkpoint_interval_updates == 16000
     assert kwargs == {"output_dir": tmp_path, "resume_from": None}
     assert loaded == [actor]
 
@@ -423,13 +424,13 @@ def test_pqn_example_runs_the_shared_public_workflow(
     assert (config.num_envs, config.total_env_steps) == (4, 176)
     assert (config.pqn.rollout_length, config.pqn.memory_window) == (4, 2)
     assert config.curriculum and config.shaping
-    assert config.checkpoint_interval_updates == 1600
+    assert config.checkpoint_interval_updates == 16000
     assert config.validation_opponents is None and config.validation_panel is None
     assert kwargs == {"output_dir": tmp_path, "resume_from": None}
     assert loaded == [actor]
     assert played == [
-        ("evaluate", "tdm-alpha"),
-        ("tournament", ("loaded", "tdm-alpha")),
+        ("evaluate", "tdm-alpha-v2"),
+        ("tournament", ("loaded", "tdm-alpha-v2")),
     ]
     # Explicit lesson switches cannot silently vanish into saved settings.
     with pytest.raises(ValueError, match=r"curriculum.*shaping"):
@@ -790,7 +791,7 @@ def test_scenario_entry_uses_exact_starts_shared_pressure_and_sparse_resume(
 
     from examples.evaluate import scenario_evaluation
 
-    from marl_battlegrounds.evaluation.tdm_scenarios import TDM_BETA_SCENARIO_IDS
+    from marl_battlegrounds.modes.team_deathmatch.scenarios import TDM_BETA_SCENARIO_IDS
 
     owner = importlib.import_module("marl_battlegrounds.evaluation.evaluate")
     live = marl_bgs.shared_policy(marl_bgs.policy("tdm-alpha"))
@@ -895,8 +896,9 @@ def test_all_exact_scenarios_complete_save_metrics_and_preserve_replay_start(
     tmp_path: Path,
 ) -> None:
     from marl_battlegrounds.evaluation._recording.capture import (
-        _normalize_snapshot_v1,  # pyright: ignore[reportPrivateUsage]
+        _normalize_snapshot,  # pyright: ignore[reportPrivateUsage]
     )
+    from marl_battlegrounds.evaluation.models import GlobalAnalysisSnapshotV1
     from marl_battlegrounds.evaluation.replay_io import load_replay
 
     results = marl_bgs.evaluate_scenarios(
@@ -916,7 +918,9 @@ def test_all_exact_scenarios_complete_save_metrics_and_preserve_replay_start(
         assert len(saved.table("full_metrics")) > 1000
         replay = load_replay(next(iter(saved.replay_paths))).replay
         scenario = marl_bgs.load_tdm_scenario(identifier)
-        tick, snapshot = _normalize_snapshot_v1(jax.device_get(scenario.initial_state))
+        tick, snapshot = _normalize_snapshot(
+            jax.device_get(scenario.initial_state), GlobalAnalysisSnapshotV1
+        )
         assert replay.frames[0].simulator_step_count == tick
         assert replay.frames[0].snapshot == snapshot
         assert len(snapshot.alive_mask) == 10 and not all(snapshot.alive_mask)

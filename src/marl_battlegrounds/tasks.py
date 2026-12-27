@@ -1,8 +1,11 @@
-"""Discover packaged TDM content and prepare exact episode configurations.
+"""Discover packaged content and prepare exact episode configurations.
 
 Use list_tdm_maps and list_tdm_scenarios for the installed catalog, the config
-factories for ordinary matches, and load_tdm_scenario for an exact authored
-start. balanced_spawn_configs prepares both complete spawn-bank choices without
+factories for ordinary matches (one per mode, and make_standard_config, which
+picks a task's own), and load_tdm_scenario for an exact authored start.
+maps_for_task, TASK_MODES and task_for_mode say which listing and Core mode
+each task name has, and check_config_task is the one rule for which configs a
+task plays. balanced_spawn_configs prepares both complete spawn-bank choices without
 changing team identity, roster order or any other game rule.
 
 Map loading and physical validation happen during host setup. Prepared numerical
@@ -13,6 +16,7 @@ physical validity and simulation rules.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
@@ -27,7 +31,32 @@ from jax.core import Tracer
 
 from marl_battlegrounds._config_checks import run_config_check
 from marl_battlegrounds._task_settings import (
+    DEFAULT_CTF_DROPPED_FLAG_AUTO_RETURN_STEPS,
+    DEFAULT_CTF_FLAG_CAPTURE_DISTANCE,
+    DEFAULT_CTF_FLAG_HOME_POSITIONS,
+    DEFAULT_CTF_FLAG_INTERACTION_DISTANCE,
+    DEFAULT_CTF_SCORE_THRESHOLD,
+    DEFAULT_KOTH_EMPTY_HILL_OWNERSHIP_STEPS,
+    DEFAULT_KOTH_HILL_CENTERS,
+    DEFAULT_KOTH_HILL_POINTS_PER_STEP,
+    DEFAULT_KOTH_HILL_RADIUS,
+    DEFAULT_KOTH_SCORE_THRESHOLD,
+    DEFAULT_KOTH_THREE_HILL_SWEEP_BONUS_POINTS_PER_STEP,
+    DEFAULT_ONE_HILL_KOTH_SCORE_THRESHOLD,
+    DEFAULT_SCORE_THRESHOLDS,
+    DEFAULT_TDM_SCORE_THRESHOLD,
+    TaskName,
+    check_mode_released,
+    check_task_name,
+)
+from marl_battlegrounds._task_settings import (
     DEFAULT_TDM_RED_ZONE_DEPTH as DEFAULT_TDM_RED_ZONE_DEPTH,
+)
+from marl_battlegrounds._task_settings import (
+    SPAWN_EXCHANGE_FIELDS as SPAWN_EXCHANGE_FIELDS,
+)
+from marl_battlegrounds._task_settings import (
+    TASK_MODES as TASK_MODES,
 )
 from marl_battlegrounds._task_settings import (
     AgentClassName as AgentClassName,
@@ -38,18 +67,12 @@ from marl_battlegrounds._task_settings import (
 from marl_battlegrounds._task_settings import (
     canonical_tournament_rosters as canonical_tournament_rosters,
 )
-from marl_battlegrounds._tdm_assets import (
-    MapGeometry,
-    ScenarioContent,
-    TDMAssetSource,
-    TDMMapInfo,
-    TDMScenarioInfo,
-    asset_manifest,
-    map_geometry,
-    scenario_content,
+from marl_battlegrounds._task_settings import (
+    task_for_mode as task_for_mode,
 )
 from marl_battlegrounds.core.config import (
     CANONICAL_PRODUCT_MOVEMENT_SCALE,
+    neutral_objective_fields,
     resolve_agent_profile,
     validate_env_config,
     validate_product_env_config,
@@ -61,6 +84,7 @@ from marl_battlegrounds.core.types import (
     MAGE_CLASS_ID,
     MAX_AGENT_SLOTS,
     MAX_AGENTS_PER_TEAM,
+    MAX_HILL_SLOTS,
     MAX_OBSTACLE_SLOTS,
     NEUTRAL_CLASS_ID,
     NUM_CLASSES,
@@ -68,6 +92,8 @@ from marl_battlegrounds.core.types import (
     OBSTACLE_FEATURES,
     PRIEST_CLASS_ID,
     ROGUE_CLASS_ID,
+    TASK_MODE_CTF,
+    TASK_MODE_KOTH,
     TASK_MODE_TDM,
     WARRIOR_CLASS_ID,
     EnvConfig,
@@ -76,6 +102,18 @@ from marl_battlegrounds.core.types import (
 )
 from marl_battlegrounds.evaluation.catalog import build_resolved_env_config_v2
 from marl_battlegrounds.evaluation.models import canonical_digest_sha256
+from marl_battlegrounds.modes.capture_the_flag import _assets as ctf_assets
+from marl_battlegrounds.modes.team_deathmatch._assets import (
+    MapGeometry,
+    ScenarioContent,
+    TDMAssetSource,
+    TDMMapInfo,
+    TDMScenarioInfo,
+    asset_manifest,
+    current_map_id,
+    map_geometry,
+    scenario_content,
+)
 
 _CLASS_IDS: dict[AgentClassName, int] = {
     "mage": MAGE_CLASS_ID,
@@ -85,10 +123,6 @@ _CLASS_IDS: dict[AgentClassName, int] = {
     "priest": PRIEST_CLASS_ID,
 }
 CANONICAL_TDM_EVALUATION_MAP_IDS = (47, 48, 49, 50, 51)
-# The one default Team Deathmatch Red Zone depth, in map units. Fresh map
-# configs, default evaluation, new training runs and new DevClient drafts use it;
-# 0.0 keeps one point per death. Saved records keep the depth they recorded.
-
 # These describe Core's array layout only; Core still owns value/geometry checks.
 _CONFIG_ARRAY_SHAPES = {
     "obstacles": (MAX_OBSTACLE_SLOTS, OBSTACLE_FEATURES),
@@ -98,6 +132,9 @@ _CONFIG_ARRAY_SHAPES = {
         ENVIRONMENT_DIMENSIONS,
     ),
     "team_respawn_wave_period_step_count": (NUM_TEAMS,),
+    "capture_the_flag_flag_home_positions": (NUM_TEAMS, ENVIRONMENT_DIMENSIONS),
+    "king_of_the_hills_hill_positions": (MAX_HILL_SLOTS, ENVIRONMENT_DIMENSIONS),
+    "king_of_the_hills_hill_radii": (MAX_HILL_SLOTS,),
 }
 
 
@@ -153,6 +190,96 @@ def list_tdm_maps() -> tuple[TDMMapInfo, ...]:
     return asset_manifest().maps
 
 
+def list_ctf_maps() -> tuple[TDMMapInfo, ...]:
+    """Return the Capture the Flag map catalog in public ID order.
+
+    Returns
+    -------
+    tuple[TDMMapInfo, ...]
+        The 52 entries of Capture the Flag's own catalog, named
+        "ctf_map_id_<id>_<words>_<split>" and split as in Team Deathmatch:
+        curriculum and other training maps, then validation 42-46 and test
+        47-51. Their maps were copied from Team Deathmatch's on 7 November
+        2026, and Capture the Flag owns them from then on.
+
+    Notes
+    -----
+    Reads Capture the Flag's own cached, validated package manifest; package
+    errors propagate. Raises ValueError until the mode is released
+    (check_mode_released).
+    """
+    check_mode_released(TASK_MODES["ctf"])
+    return ctf_assets.asset_manifest().maps
+
+
+def maps_for_task(task: TaskName) -> tuple[TDMMapInfo, ...]:
+    """Return one mode's map catalog, for code that serves every mode.
+
+    Parameters
+    ----------
+    task : TaskName
+        ``"tdm"`` or ``"ctf"``, the names make accepts.
+
+    Returns
+    -------
+    tuple[TDMMapInfo, ...]
+        list_tdm_maps() or list_ctf_maps(): 52 entries in public ID order,
+        training maps, then validation and test maps.
+
+    Raises
+    ------
+    ValueError
+        task is not a supported task name, or its mode is not released yet.
+
+    Notes
+    -----
+    The one place that knows which listing belongs to which mode. Host-only.
+    """
+    check_task_name(task)
+    if task == "tdm":
+        return list_tdm_maps()
+    if task == "ctf":
+        return list_ctf_maps()
+
+
+def check_config_task(
+    task: TaskName, config_task_mode: int, *, neutral: bool = False
+) -> None:
+    """Refuse a config whose mode the task does not play.
+
+    Parameters
+    ----------
+    task : TaskName
+        The task the caller asked for, ``"tdm"`` or ``"ctf"``.
+    config_task_mode : int
+        The config's EnvConfig.task_mode, as a host integer.
+    neutral : bool, default=False
+        Also accept the neutral mode 0. make's ``"tdm"`` handle built from an
+        env_config plays neutral configs; evaluate does not, because it builds
+        its handle without a config.
+
+    Raises
+    ------
+    ValueError
+        The mode is not the task's, for example "env_config has task_mode 3,
+        which task 'tdm' does not play; pass task='ctf'". The last clause
+        names the task that plays the mode, when one does. A mode that is not
+        released yet is refused first (check_mode_released).
+
+    Notes
+    -----
+    The one rule for make, evaluate and evaluate_episodes. Host-only.
+    """
+    check_mode_released(config_task_mode)
+    if config_task_mode == TASK_MODES[task] or (neutral and config_task_mode == 0):
+        return
+    other = task_for_mode(config_task_mode)
+    raise ValueError(
+        f"env_config has task_mode {config_task_mode}, which task {task!r} does "
+        "not play" + (f"; pass task={other!r}" if other is not None else "")
+    )
+
+
 def list_tdm_scenarios() -> tuple[TDMScenarioInfo, ...]:
     """Return the eight installed scenario entries in numeric ID order.
 
@@ -169,6 +296,39 @@ def list_tdm_scenarios() -> tuple[TDMScenarioInfo, ...]:
     or validation errors propagate.
     """
     return asset_manifest().scenarios
+
+
+def scenarios_for_task(task: TaskName) -> tuple[TDMScenarioInfo, ...]:
+    """Return one mode's scenario catalog, for code that serves every mode.
+
+    Parameters
+    ----------
+    task : TaskName
+        ``"tdm"`` or ``"ctf"``, the names make accepts.
+
+    Returns
+    -------
+    tuple[TDMScenarioInfo, ...]
+        list_tdm_scenarios() for ``"tdm"``, its eight scenarios in numeric ID
+        order. An empty tuple for ``"ctf"``: Capture the Flag has no scenarios
+        until its own arrive.
+
+    Raises
+    ------
+    ValueError
+        task is not a supported task name, or its mode is not released yet.
+
+    Notes
+    -----
+    The one place that knows which scenarios belong to which mode, the twin of
+    maps_for_task. Training keeps every scenario listed here out of its
+    content, so a mode's protected starts are never trained on. Host-only.
+    """
+    check_task_name(task)
+    if task == "tdm":
+        return list_tdm_scenarios()
+    if task == "ctf":
+        return ()
 
 
 def _config_has_batch(env_config: EnvConfig, num_envs: int | None) -> bool:
@@ -209,15 +369,24 @@ def _config_has_batch(env_config: EnvConfig, num_envs: int | None) -> bool:
 
 
 def _swap_spawn_banks(env_config: EnvConfig) -> EnvConfig:
-    """Exchange the two complete ordered spawn banks in a scalar or batched config.
+    """Exchange the two teams' spawn ends in a scalar or batched config.
 
-    env_config uses the validated (..., 2, 5, 2) pad layout. Return an EnvConfig
-    with only that field replaced. All ten pads move between teams, including
-    inactive slots and later respawn locations. Applying this twice restores the
-    original bank order; it is not an idempotent reset.
+    env_config has validated leaf shapes. Return an EnvConfig in which every
+    field named in SPAWN_EXCHANGE_FIELDS has its team axis reversed: all ten
+    pads move between teams, including inactive slots and later respawn
+    locations, and so do the two Capture the Flag flag homes. Every other field
+    is unchanged. Applying this twice restores the original order; it is not an
+    idempotent reset.
     """
+
+    def reversed_teams(name: str) -> Array:
+        """Return one field with its team axis, one game's first axis, reversed."""
+        value = getattr(env_config, name)
+        team_axis = jnp.ndim(value) - len(_CONFIG_ARRAY_SHAPES[name])
+        return value[(slice(None),) * team_axis + (slice(None, None, -1),)]
+
     return env_config._replace(
-        team_spawn_pad_positions=env_config.team_spawn_pad_positions[..., ::-1, :, :]
+        **{name: reversed_teams(name) for name in SPAWN_EXCHANGE_FIELDS}
     )
 
 
@@ -296,6 +465,9 @@ def _validate_config_choices(
         if identity in checked:
             continue
         checked.add(identity)
+        # Core's own check refuses a mode that is not an integer.
+        if source.task_mode.dtype.kind in "iu":
+            check_mode_released(int(source.task_mode))
         # Core requires Python scalars and JAX vectors. CPU vectors let its host
         # checks read values without sending each batch row back from the GPU.
         # A caller may capture a concrete config in a compiled reset closure.
@@ -371,7 +543,8 @@ def prepare_exact_env_config(
     TypeError
         A config type or dtype fails the setup or Core contract.
     ValueError
-        The batch size, a leaf shape or a Core value is invalid.
+        The batch size, a leaf shape or a Core value is invalid, or a game mode is
+        not released yet (check_mode_released).
 
     Notes
     -----
@@ -409,17 +582,20 @@ def balanced_spawn_configs(env_config: EnvConfig, *, num_envs: int) -> EnvConfig
     EnvConfig
         An ``EnvConfig`` with JAX array leaves and one leading ``num_envs`` axis.
         The first half of lanes keep their source's complete ordered spawn banks;
-        the second half exchange those two banks. All ten pad rows participate,
-        including inactive slots. Rosters, rules, obstacles and other values stay
-        unchanged. The helper uses the supplied sources; it does not select maps.
+        the second half exchange those two banks, and with them the two Capture
+        the Flag flag homes (SPAWN_EXCHANGE_FIELDS). All ten pad rows
+        participate, including inactive slots. Rosters, rules, obstacles and
+        other values stay unchanged. The helper uses the supplied sources; it
+        does not select maps.
 
     Raises
     ------
     TypeError
         A config type or dtype fails the setup or Core contract.
     ValueError
-        The batch size or a leaf shape is invalid, or Core rejects
-        either the source order or its exchanged bank order.
+        The batch size or a leaf shape is invalid, a game mode is not released yet
+        (check_mode_released), or Core rejects either the source order or its
+        exchanged bank order.
 
     Notes
     -----
@@ -441,14 +617,14 @@ def balanced_spawn_configs(env_config: EnvConfig, *, num_envs: int) -> EnvConfig
     batched = _config_has_batch(env_config, num_envs)
     _validate_config_choices(env_config, batched=batched, both_spawn_choices=True)
     arrays = _config_arrays(env_config, num_envs=num_envs, batched=batched)
-    swapped = _swap_spawn_banks(arrays)
-    return arrays._replace(
-        team_spawn_pad_positions=jnp.where(
-            (jnp.arange(num_envs) >= num_envs // 2)[:, None, None, None],
-            swapped.team_spawn_pad_positions,
-            arrays.team_spawn_pad_positions,
-        )
-    )
+    exchanged_lane = jnp.arange(num_envs) >= num_envs // 2
+
+    def choose(source: Array, exchanged: Array) -> Array:
+        """Keep a source leaf in the first half and its exchange in the second."""
+        lane = exchanged_lane.reshape((num_envs,) + (1,) * (source.ndim - 1))
+        return jnp.where(lane, exchanged, source)
+
+    return jax.tree.map(choose, arrays, _swap_spawn_banks(arrays))
 
 
 def spawn_locations_for_source(
@@ -472,11 +648,13 @@ def spawn_locations_for_source(
     tuple[Array, Array]
         ``(matches_source, spawn_choice)`` as Boolean and int32 JAX arrays. Both
         have shape ``()`` for a scalar config or ``(B,)`` for a native batch.
-        A match requires every non-pad leaf to be equal and all ten pads to use
-        the complete source order or complete exchanged order. Choices are 0 for
-        source order, 1 for exchanged order, and -1 for no match or identical
-        source banks. ``matches_source`` distinguishes an invalid relationship
-        from valid but indistinguishable banks. No configuration is modified.
+        A match requires every leaf to equal the source's, either as supplied
+        or after one complete exchange, which reverses the team axis of every
+        field in SPAWN_EXCHANGE_FIELDS (all ten pads and the two Capture the
+        Flag flag homes). Choices are 0 for source order, 1 for exchanged
+        order, and -1 for no match or for a source whose exchange changes
+        nothing. ``matches_source`` distinguishes an invalid relationship from
+        a valid but indistinguishable one. No configuration is modified.
 
     Raises
     ------
@@ -496,26 +674,20 @@ def spawn_locations_for_source(
     batched = _config_has_batch(env_config, num_envs)
     _config_has_batch(source_config, num_envs)
     prefix = active_shape[:1] if batched else ()
-    unchanged = jnp.ones(prefix, dtype=jnp.bool_)
-    for name in EnvConfig._fields:
-        if name == "team_spawn_pad_positions":
-            continue
+
+    def equals(choice: EnvConfig) -> Array:
+        """Return, per game, whether every leaf of env_config equals choice's."""
+        equal_games = jnp.ones(prefix, dtype=jnp.bool_)
         for value, source in zip(
-            jax.tree.leaves(getattr(env_config, name)),
-            jax.tree.leaves(getattr(source_config, name)),
-            strict=True,
+            jax.tree.leaves(env_config), jax.tree.leaves(choice), strict=True
         ):
             equal = jnp.asarray(value) == jnp.asarray(source)
-            unchanged &= jnp.all(equal, axis=tuple(range(int(batched), equal.ndim)))
-    pads = env_config.team_spawn_pad_positions
-    source_order = jnp.all(
-        pads == source_config.team_spawn_pad_positions, axis=(-3, -2, -1)
-    )
-    exchanged_order = jnp.all(
-        pads == _swap_spawn_banks(source_config).team_spawn_pad_positions,
-        axis=(-3, -2, -1),
-    )
-    matches_source = unchanged & (source_order | exchanged_order)
+            equal_games &= jnp.all(equal, axis=tuple(range(int(batched), equal.ndim)))
+        return equal_games
+
+    source_order = equals(source_config)
+    exchanged_order = equals(_swap_spawn_banks(source_config))
+    matches_source = source_order | exchanged_order
     spawn_choice = jnp.where(
         matches_source & (source_order ^ exchanged_order),
         jnp.where(source_order, 0, 1),
@@ -626,15 +798,44 @@ def _source_config_with_class_ids(  # pyright: ignore[reportUnusedFunction]
     return source._replace(agent_profile=profile), valid
 
 
-def _map_info(map_id: int) -> TDMMapInfo:
-    """Return the current catalog entry for a plain Python map ID.
+def _map_info(map_id: int, task: TaskName) -> TDMMapInfo:
+    """Return one task's current catalog entry for a plain Python map ID.
 
     map_id must be an int from 0 through 51; booleans and non-integers are rejected
-    with ValueError. The catalog owns names and source identities.
+    with ValueError. task picks the catalog (maps_for_task), which owns names and
+    source identities.
     """
-    if type(map_id) is not int or not 0 <= map_id < len(list_tdm_maps()):
+    entries = maps_for_task(task)
+    if type(map_id) is not int or not 0 <= map_id < len(entries):
         raise ValueError("map_id must be an approved integer from 0 through 51")
-    return list_tdm_maps()[map_id]
+    return entries[map_id]
+
+
+def listed_map_id(info: TDMMapInfo, task: TaskName) -> int:
+    """Return the ID of an entry taken from one task's map listing.
+
+    Parameters
+    ----------
+    info : TDMMapInfo
+        An entry from maps_for_task(task), list_tdm_maps or list_ctf_maps.
+    task : TaskName
+        ``"tdm"`` or ``"ctf"``; the entry must be that listing's current one.
+
+    Returns
+    -------
+    int
+        The entry's public ID.
+
+    Raises
+    ------
+    ValueError
+        Any field differs from the task's current entry; the message names the
+        listing to choose again from. A Team Deathmatch entry is not a Capture
+        the Flag entry, because their names differ. Also raised when task is not a
+        task name or its mode is not released yet.
+    """
+    check_task_name(task)
+    return (current_map_id if task == "tdm" else ctf_assets.current_map_id)(info)
 
 
 def _roster_ids(roster: Sequence[AgentClassName], *, name: str) -> tuple[int, ...]:
@@ -657,15 +858,14 @@ def _make_config(
     class_ids: tuple[int, ...],
     team_sizes: tuple[int, int],
     *,
-    score_threshold: int,
-    red_zone_depth: float,
+    rules: dict[str, Any],
     max_steps: int,
     movement_scale: float = float(CANONICAL_PRODUCT_MOVEMENT_SCALE),
     shield_duration: int = 3,
     shield_speed: float = 2.0,
     wave_periods: tuple[int, int] = (5, 5),
 ) -> EnvConfig:
-    """Combine map geometry, resolved roster choices and TDM rules at host setup.
+    """Combine map geometry, resolved roster choices and one mode's rules.
 
     Parameters
     ----------
@@ -675,11 +875,12 @@ def _make_config(
         Ten class IDs in Team A then Team B order, including inactive padding.
     team_sizes : tuple[int, int]
         Active counts for Team A and Team B.
-    score_threshold : int
-        Required TDM winning score threshold.
-    red_zone_depth : float
-        Required Red Zone depth in map units (EnvConfig field
-        team_deathmatch_red_zone_depth). 0.0 keeps one point per death.
+    rules : dict[str, Any]
+        The mode's own EnvConfig fields, from _team_deathmatch_rules,
+        _capture_the_flag_rules or _king_of_the_hills_rules: task_mode, the
+        Team Deathmatch threshold and Red Zone depth, and any Capture the Flag
+        or King of the Hills settings. Every Capture the Flag and King of the
+        Hills field it leaves out takes its neutral value.
     max_steps : int
         Required episode step limit.
     movement_scale : float, optional
@@ -695,7 +896,14 @@ def _make_config(
     Returns
     -------
     EnvConfig
-        A scalar configuration with resolved class facts and float32/int32 arrays.
+        A scalar configuration in the rules' mode, with resolved class facts
+        and float32/int32 arrays. Objective settings the rules leave out hold
+        their neutral values (neutral_objective_fields).
+
+    Raises
+    ------
+    ValueError
+        The rules' mode is not released yet (check_mode_released).
 
     Notes
     -----
@@ -703,10 +911,9 @@ def _make_config(
     checks; their errors propagate. No scenario start or random key is created.
     Ordinary Core reset and later respawns use the supplied pad order.
     """
+    check_mode_released(rules["task_mode"])
     config = EnvConfig(
-        task_mode=TASK_MODE_TDM,
-        team_deathmatch_score_threshold=score_threshold,
-        team_deathmatch_red_zone_depth=red_zone_depth,
+        **{**neutral_objective_fields(EnvConfig), **rules},
         max_steps=max_steps,
         map_width=geometry.map_width,
         map_height=geometry.map_height,
@@ -727,12 +934,95 @@ def _make_config(
     return config
 
 
+def _team_deathmatch_rules(
+    score_threshold: int, red_zone_depth: float
+) -> dict[str, Any]:
+    """Return a Team Deathmatch config's own fields for _make_config.
+
+    score_threshold is the winning score; red_zone_depth is in map units (0.0
+    keeps one point per death). Core's validators check both later.
+    """
+    return {
+        "task_mode": TASK_MODE_TDM,
+        "team_deathmatch_score_threshold": score_threshold,
+        "team_deathmatch_red_zone_depth": red_zone_depth,
+    }
+
+
+def _capture_the_flag_rules(
+    *,
+    score_threshold: int,
+    flag_interaction_distance: float,
+    flag_capture_distance: float,
+    dropped_flag_auto_return_steps: int,
+) -> dict[str, Any]:
+    """Return a Capture the Flag config's own fields for _make_config.
+
+    The Team Deathmatch threshold and Red Zone depth are 0, their neutral
+    values outside Team Deathmatch. The flag homes are the fixed spawn centers
+    (DEFAULT_CTF_FLAG_HOME_POSITIONS). Distances are in map units and the
+    countdown in ticks; Core's validators check every value later.
+    """
+    return {
+        "task_mode": TASK_MODE_CTF,
+        "team_deathmatch_score_threshold": 0,
+        "team_deathmatch_red_zone_depth": 0.0,
+        "capture_the_flag_score_threshold": score_threshold,
+        "capture_the_flag_flag_home_positions": jnp.asarray(
+            DEFAULT_CTF_FLAG_HOME_POSITIONS, dtype=jnp.float32
+        ),
+        "capture_the_flag_flag_interaction_distance": flag_interaction_distance,
+        "capture_the_flag_flag_capture_distance": flag_capture_distance,
+        "capture_the_flag_dropped_flag_auto_return_steps": (
+            dropped_flag_auto_return_steps
+        ),
+    }
+
+
+def _king_of_the_hills_rules(
+    *,
+    hill_centers: Sequence[tuple[float, float] | None],
+    score_threshold: int,
+    hill_radius: float,
+    hill_points_per_step: int,
+    three_hill_sweep_bonus_points_per_step: int,
+    empty_hill_ownership_steps: int,
+) -> dict[str, Any]:
+    """Return a King of the Hills config's own fields for _make_config.
+
+    hill_centers has one entry per hill slot, an [x, y] center or None for an
+    unused slot, which gets center (0, 0) and radius 0; every used hill gets
+    hill_radius. The Team Deathmatch threshold and Red Zone depth are 0, their
+    neutral values outside Team Deathmatch. Core's validators check every
+    value later, including the number of slots.
+    """
+    return {
+        "task_mode": TASK_MODE_KOTH,
+        "team_deathmatch_score_threshold": 0,
+        "team_deathmatch_red_zone_depth": 0.0,
+        "king_of_the_hills_score_threshold": score_threshold,
+        "king_of_the_hills_hill_positions": jnp.asarray(
+            [(0.0, 0.0) if center is None else center for center in hill_centers],
+            dtype=jnp.float32,
+        ),
+        "king_of_the_hills_hill_radii": jnp.asarray(
+            [0.0 if center is None else hill_radius for center in hill_centers],
+            dtype=jnp.float32,
+        ),
+        "king_of_the_hills_hill_points_per_step": hill_points_per_step,
+        "king_of_the_hills_three_hill_sweep_bonus_points_per_step": (
+            three_hill_sweep_bonus_points_per_step
+        ),
+        "king_of_the_hills_empty_hill_ownership_steps": empty_hill_ownership_steps,
+    }
+
+
 def make_standard_team_deathmatch_config(
     *,
     map_id: int,
     team_a_roster: Sequence[AgentClassName],
     team_b_roster: Sequence[AgentClassName],
-    score_threshold: int = 20,
+    score_threshold: int = DEFAULT_TDM_SCORE_THRESHOLD,
     max_steps: int = 300,
     red_zone_depth: float = DEFAULT_TDM_RED_ZONE_DEPTH,
 ) -> EnvConfig:
@@ -783,12 +1073,276 @@ def make_standard_team_deathmatch_config(
         team_b_roster, name="team_b_roster"
     )
     return _make_config(
-        map_geometry(_map_info(map_id)),
+        map_geometry(_map_info(map_id, "tdm")),
         ids,
         (len(team_a_roster), len(team_b_roster)),
-        score_threshold=score_threshold,
-        red_zone_depth=red_zone_depth,
+        rules=_team_deathmatch_rules(score_threshold, red_zone_depth),
         max_steps=max_steps,
+    )
+
+
+def make_standard_capture_the_flag_config(
+    *,
+    map_id: int,
+    team_a_roster: Sequence[AgentClassName],
+    team_b_roster: Sequence[AgentClassName],
+    score_threshold: int = DEFAULT_CTF_SCORE_THRESHOLD,
+    max_steps: int = 300,
+    flag_interaction_distance: float = DEFAULT_CTF_FLAG_INTERACTION_DISTANCE,
+    flag_capture_distance: float = DEFAULT_CTF_FLAG_CAPTURE_DISTANCE,
+    dropped_flag_auto_return_steps: int = DEFAULT_CTF_DROPPED_FLAG_AUTO_RETURN_STEPS,
+) -> EnvConfig:
+    """Build Capture the Flag on an installed map with the supplied roster order.
+
+    Parameters
+    ----------
+    map_id : int
+        Map ID from 0 through 51. Use list_ctf_maps to inspect choices.
+    team_a_roster, team_b_roster : sequence of str
+        Each team's ordered one-to-five class names, as in
+        make_standard_team_deathmatch_config.
+    score_threshold : int, default=3
+        Captures a team needs to win (DEFAULT_CTF_SCORE_THRESHOLD), subject to
+        Core's bounds.
+    max_steps : int, default=300
+        Episode step limit, subject to Core's valid range. Reaching it without
+        a winner is a draw.
+    flag_interaction_distance : float, default=0.75
+        Largest distance, in map units, from an agent's center to a flag for a
+        pickup or a return (DEFAULT_CTF_FLAG_INTERACTION_DISTANCE).
+    flag_capture_distance : float, default=0.75
+        Largest distance, in map units, from a carrier's center to its own
+        flag's home for a capture (DEFAULT_CTF_FLAG_CAPTURE_DISTANCE).
+    dropped_flag_auto_return_steps : int, default=30
+        Ticks a dropped flag waits before it goes home by itself
+        (DEFAULT_CTF_DROPPED_FLAG_AUTO_RETURN_STEPS).
+
+    Returns
+    -------
+    EnvConfig
+        Scalar configuration with exact source spawn banks. Each flag home is
+        its team's spawn center (DEFAULT_CTF_FLAG_HOME_POSITIONS), the same on
+        every map. The Team Deathmatch threshold and Red Zone depth are 0.
+        Rosters, movement, waves and the spawn shield are as in
+        make_standard_team_deathmatch_config.
+
+    Raises
+    ------
+    TypeError
+        A roster container or configuration scalar has an unsupported type.
+    ValueError
+        The mode is not released yet (check_mode_released), or a map ID, roster
+        entry/size, rule value or requested configuration fails its existing
+        catalog or Core check.
+
+    Notes
+    -----
+    Like the Team Deathmatch factory, this does not balance spawn locations;
+    the spawn exchange (balanced_spawn_configs) also swaps the flag homes. It
+    does not run games, draw randomness or modify the installed assets.
+    """
+    check_mode_released(TASK_MODES["ctf"])
+    ids = _roster_ids(team_a_roster, name="team_a_roster") + _roster_ids(
+        team_b_roster, name="team_b_roster"
+    )
+    return _make_config(
+        ctf_assets.map_geometry(_map_info(map_id, "ctf")),
+        ids,
+        (len(team_a_roster), len(team_b_roster)),
+        rules=_capture_the_flag_rules(
+            score_threshold=score_threshold,
+            flag_interaction_distance=flag_interaction_distance,
+            flag_capture_distance=flag_capture_distance,
+            dropped_flag_auto_return_steps=dropped_flag_auto_return_steps,
+        ),
+        max_steps=max_steps,
+    )
+
+
+def make_standard_king_of_the_hills_config(
+    *,
+    map_id: int,
+    team_a_roster: Sequence[AgentClassName],
+    team_b_roster: Sequence[AgentClassName],
+    hill_centers: Sequence[tuple[float, float] | None] = DEFAULT_KOTH_HILL_CENTERS,
+    score_threshold: int | None = None,
+    max_steps: int = 300,
+    hill_radius: float = DEFAULT_KOTH_HILL_RADIUS,
+    hill_points_per_step: int = DEFAULT_KOTH_HILL_POINTS_PER_STEP,
+    three_hill_sweep_bonus_points_per_step: int = (
+        DEFAULT_KOTH_THREE_HILL_SWEEP_BONUS_POINTS_PER_STEP
+    ),
+    empty_hill_ownership_steps: int = DEFAULT_KOTH_EMPTY_HILL_OWNERSHIP_STEPS,
+) -> EnvConfig:
+    """Build King of the Hills on an installed Team Deathmatch map, for tests.
+
+    King of the Hills has no task name or maps of its own yet, so make
+    refuses it; Core and the clients test the mode with this builder.
+
+    Parameters
+    ----------
+    map_id : int
+        Map ID from 0 through 51 in the Team Deathmatch listing
+        (list_tdm_maps). Its obstacles and spawn banks are used unchanged.
+    team_a_roster, team_b_roster : sequence of str
+        Each team's ordered one-to-five class names, as in
+        make_standard_team_deathmatch_config.
+    hill_centers : sequence of (float, float) or None, optional
+        One entry per hill slot, three in all, each an [x, y] center in map
+        units or None for an unused slot. Slot 0 holds the hill left of the
+        midline, slot 1 the hill exactly on it and slot 2 the hill right of
+        it. The default, DEFAULT_KOTH_HILL_CENTERS, is (5, 5), (10, 5) and
+        (15, 5). For example, (None, (10.0, 5.0), None) is one midline hill.
+    score_threshold : int or None, default=None
+        Points a team needs to win. None gives 100 with three hills
+        (DEFAULT_KOTH_SCORE_THRESHOLD) and 50 with fewer
+        (DEFAULT_ONE_HILL_KOTH_SCORE_THRESHOLD).
+    max_steps : int, default=300
+        Episode step limit, subject to Core's valid range. Reaching it without
+        a winner is a draw.
+    hill_radius : float, default=1.25
+        Every used hill's radius in map units (DEFAULT_KOTH_HILL_RADIUS).
+    hill_points_per_step : int, default=1
+        Points per tick for each owned hill with no enemy on it
+        (DEFAULT_KOTH_HILL_POINTS_PER_STEP).
+    three_hill_sweep_bonus_points_per_step : int, default=3
+        Extra points per tick while one team owns all three hills that way
+        (DEFAULT_KOTH_THREE_HILL_SWEEP_BONUS_POINTS_PER_STEP).
+    empty_hill_ownership_steps : int, default=0
+        Empty ticks in a row a hill stays its owner's before it turns neutral
+        (DEFAULT_KOTH_EMPTY_HILL_OWNERSHIP_STEPS).
+
+    Returns
+    -------
+    EnvConfig
+        Scalar configuration with task_mode 2 and exact source spawn banks.
+        Unused hill slots are all zero. The Team Deathmatch threshold, the Red
+        Zone depth and every Capture the Flag setting are 0. Rosters,
+        movement, waves and the spawn shield are as in
+        make_standard_team_deathmatch_config.
+
+    Raises
+    ------
+    TypeError
+        A roster container or configuration scalar has an unsupported type.
+    ValueError
+        The mode is not released yet (check_mode_released), or a map ID, roster
+        entry/size or rule value fails its catalog or Core check, for example a
+        hill in the wrong slot or over a spawn pad.
+
+    Notes
+    -----
+    Hills stay where they are when the spawn banks are exchanged; which hill
+    is nearest a team follows from its pads. Like the other factories, this
+    does not balance spawn locations, run games, draw randomness or modify
+    the installed assets.
+    """
+    check_mode_released(TASK_MODE_KOTH)
+    ids = _roster_ids(team_a_roster, name="team_a_roster") + _roster_ids(
+        team_b_roster, name="team_b_roster"
+    )
+    if score_threshold is None:
+        three_hills = all(center is not None for center in hill_centers)
+        score_threshold = (
+            DEFAULT_KOTH_SCORE_THRESHOLD
+            if three_hills
+            else DEFAULT_ONE_HILL_KOTH_SCORE_THRESHOLD
+        )
+    return _make_config(
+        map_geometry(_map_info(map_id, "tdm")),
+        ids,
+        (len(team_a_roster), len(team_b_roster)),
+        rules=_king_of_the_hills_rules(
+            hill_centers=hill_centers,
+            score_threshold=score_threshold,
+            hill_radius=hill_radius,
+            hill_points_per_step=hill_points_per_step,
+            three_hill_sweep_bonus_points_per_step=three_hill_sweep_bonus_points_per_step,
+            empty_hill_ownership_steps=empty_hill_ownership_steps,
+        ),
+        max_steps=max_steps,
+    )
+
+
+def make_standard_config(
+    task: TaskName,
+    *,
+    map_id: int,
+    team_a_roster: Sequence[AgentClassName],
+    team_b_roster: Sequence[AgentClassName],
+    score_threshold: int | None = None,
+    max_steps: int = 300,
+    red_zone_depth: float | None = None,
+) -> EnvConfig:
+    """Build one task's standard game on an installed map.
+
+    Parameters
+    ----------
+    task : TaskName
+        ``"tdm"`` or ``"ctf"``; picks the task's own factory.
+    map_id : int
+        Map ID from 0 through 51 in the task's listing (maps_for_task).
+    team_a_roster, team_b_roster : sequence of str
+        Each team's ordered one-to-five class names.
+    score_threshold : int | None, default=None
+        Score a team needs to win: TDM points or CTF captures. None uses the
+        task's default (DEFAULT_SCORE_THRESHOLDS: 20 or 3).
+    max_steps : int, default=300
+        Episode step limit; reaching it without a winner is a draw.
+    red_zone_depth : float | None, default=None
+        TDM's Red Zone depth in map units; None uses 5.0. CTF has no Red Zone,
+        so it accepts only None or exactly 0.0 (a Python float, not -0.0).
+
+    Returns
+    -------
+    EnvConfig
+        The config make_standard_team_deathmatch_config or
+        make_standard_capture_the_flag_config builds, with each task's other
+        settings at their defaults.
+
+    Raises
+    ------
+    ValueError
+        task is not a task name or its mode is not released yet, a CTF
+        red_zone_depth is not exactly 0.0, or the factory refuses a map, roster or
+        rule.
+    TypeError
+        The factory refuses an argument's type.
+
+    Notes
+    -----
+    The one dispatcher from a task name to its factory, shared by make and
+    evaluation. Host-only.
+    """
+    check_task_name(task)
+    threshold = (
+        DEFAULT_SCORE_THRESHOLDS[task] if score_threshold is None else score_threshold
+    )
+    if task == "ctf":
+        if red_zone_depth is not None and (
+            type(red_zone_depth) is not float
+            or red_zone_depth != 0.0
+            or math.copysign(1.0, red_zone_depth) < 0
+        ):
+            raise ValueError(
+                "red_zone_depth is a Team Deathmatch rule; ctf takes only 0.0"
+            )
+        return make_standard_capture_the_flag_config(
+            map_id=map_id,
+            team_a_roster=team_a_roster,
+            team_b_roster=team_b_roster,
+            score_threshold=threshold,
+            max_steps=max_steps,
+        )
+    return make_standard_team_deathmatch_config(
+        map_id=map_id,
+        team_a_roster=team_a_roster,
+        team_b_roster=team_b_roster,
+        score_threshold=threshold,
+        max_steps=max_steps,
+        red_zone_depth=(
+            DEFAULT_TDM_RED_ZONE_DEPTH if red_zone_depth is None else red_zone_depth
+        ),
     )
 
 
@@ -825,7 +1379,7 @@ def make_canonical_team_deathmatch_evaluation_config(
     canonical_tournament_rosters owns the shared roster definition. This factory
     does not create a paired schedule, exchange banks or qualify an official run.
     """
-    _map_info(map_id)
+    _map_info(map_id, "tdm")
     if map_id not in CANONICAL_TDM_EVALUATION_MAP_IDS:
         raise ValueError(
             "canonical evaluation map_id must be one of "
@@ -840,16 +1394,26 @@ def make_canonical_team_deathmatch_evaluation_config(
     )
 
 
-def _initial_state_digest(state: EnvState) -> str:
+def _initial_state_digest(state: EnvState, task_mode: int) -> str:
     """Hash all authored state leaves with their dtype, shape and values.
 
-    state is a concrete scalar EnvState. Read its arrays on the host and encode
-    the fixed dev-resolved-initial-state@1 payload before canonical hashing.
-    Return a SHA-256 hex digest. This may synchronize device work and belongs
+    state is a concrete scalar EnvState and task_mode its config's mode. A Team
+    Deathmatch start hashes the dev-resolved-initial-state@1 payload over the
+    fields that existed before Capture the Flag and King of the Hills, which
+    are always neutral there, so the installed scenarios keep their recorded
+    digests. Any other mode's start hashes the @2 payload over every field, so
+    an edited flag or hill fails the check. Read the arrays on the host and
+    return a SHA-256 hex digest. This may synchronize device work and belongs
     at the loading boundary, not inside a compiled rollout.
     """
-    payload: dict[str, object] = {"schema": "dev-resolved-initial-state@1"}
+    objective_fields = (
+        neutral_objective_fields(EnvState) if task_mode == TASK_MODE_TDM else {}
+    )
+    version = 1 if task_mode == TASK_MODE_TDM else 2
+    payload: dict[str, object] = {"schema": f"dev-resolved-initial-state@{version}"}
     for field_name, value in zip(state._fields, state, strict=True):
+        if field_name in objective_fields:
+            continue
         host = np.asarray(value)
         payload[field_name] = {
             "dtype": str(host.dtype),
@@ -932,8 +1496,10 @@ def _load_tdm_scenario(info: TDMScenarioInfo, content: ScenarioContent) -> TDMSc
         geometry,
         info.class_ids,
         info.team_sizes,
-        score_threshold=resolved.team_deathmatch_score_threshold,
-        red_zone_depth=resolved.team_deathmatch_red_zone_depth,
+        rules=_team_deathmatch_rules(
+            resolved.team_deathmatch_score_threshold,
+            resolved.team_deathmatch_red_zone_depth,
+        ),
         max_steps=resolved.maximum_episode_steps,
         movement_scale=resolved.ordinary_movement_distance_scale,
         shield_duration=resolved.spawn_shield_duration_steps,
@@ -953,8 +1519,12 @@ def _load_tdm_scenario(info: TDMScenarioInfo, content: ScenarioContent) -> TDMSc
     snapshot["step_count"] = content.step_count
     float_fields = {"agent_positions", "current_health"}
     bool_fields = {"alive_mask", "has_previous_timestep_joint_action"}
-    state_values: dict[str, Array] = {}
+    # Authored Team Deathmatch snapshots predate the objective fields, which
+    # start neutral.
+    state_values: dict[str, Array] = neutral_objective_fields(EnvState)
     for field_name in EnvState._fields:
+        if field_name in state_values:
+            continue
         dtype = (
             jnp.float32
             if field_name in float_fields
@@ -965,7 +1535,9 @@ def _load_tdm_scenario(info: TDMScenarioInfo, content: ScenarioContent) -> TDMSc
         state_values[field_name] = jnp.asarray(snapshot[field_name], dtype=dtype)
     state = EnvState(**state_values)
     validate_scenario_initial_state(config, state)
-    if _initial_state_digest(state) != info.resolved_initial_state_digest:
+    if _initial_state_digest(state, config.task_mode) != (
+        info.resolved_initial_state_digest
+    ):
         raise ValueError("packaged scenario initial-state digest mismatch")
     if config.max_steps - int(state.step_count) != info.horizon:
         raise ValueError("packaged scenario horizon disagrees with its manifest")

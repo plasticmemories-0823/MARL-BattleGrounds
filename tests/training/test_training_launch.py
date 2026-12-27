@@ -2,7 +2,9 @@
 
 These small fixtures test source/config/panel identity, isolated imports,
 explicit GPU selection without GPU allocation, a declared compilation cache that
-also keeps sub-second programs, durable failure status, detached
+also keeps sub-second programs, keeps its folder path out of entry keys
+(XLA caches off), isolates saved autotune tables by content digest and skips
+the default cache on autotune dump-only runs, durable failure status, detached
 stdin/log behavior, duplicate launch rejection and recovery marker precedence.
 Status distinguishes live ownership, clean completion, failed exit and a killed
 process without treating an older run record as the current process's result.
@@ -180,14 +182,17 @@ def test_environment_applies_only_explicit_memory_and_cache_settings(
     env = launch._environment(
         "GPU-internal", memory_fraction=0.85, compilation_cache=cache
     )
-    assert env["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.85"
+    assert env["XLA_CLIENT_MEM_FRACTION"] == "0.85"
+    assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in env
     assert env["XLA_PYTHON_CLIENT_PREALLOCATE"] == "false"
     assert env["JAX_COMPILATION_CACHE_DIR"] == str(cache)
     assert env["JAX_ENABLE_COMPILATION_CACHE"] == "true"
     assert env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] == "0"
+    assert env["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"] == "none"
     assert env["CUDA_VISIBLE_DEVICES"] == "GPU-internal"
     assert not cache.exists()
     default = launch._environment(None)
+    assert "XLA_CLIENT_MEM_FRACTION" not in default
     assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in default
     assert "JAX_COMPILATION_CACHE_DIR" not in default
     assert "JAX_ENABLE_COMPILATION_CACHE" not in default
@@ -1871,3 +1876,59 @@ def test_shared_detached_spawn_cleans_owned_session_when_release_is_interrupted(
     assert launch._group_members(record["process"]["pid"]) == []
     with pytest.raises(ChildProcessError):
         os.waitpid(record["process"]["pid"], os.WNOHANG)
+
+
+def test_compilation_cache_isolates_autotune_table_digest_and_skips_dump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_home = tmp_path / "xdg"
+    plain = launch.default_compilation_cache({"XDG_CACHE_HOME": str(cache_home)})
+    plain_dir = Path(plain["JAX_COMPILATION_CACHE_DIR"])
+    assert "autotune-" not in plain_dir.name
+
+    table = tmp_path / "table.txt"
+    table.write_bytes(b"version: 3\n# first\n")
+    first = launch.default_compilation_cache(
+        {
+            "XDG_CACHE_HOME": str(cache_home),
+            "XLA_FLAGS": f"--xla_load_autotune_cache_from={table}",
+        }
+    )
+    first_dir = Path(first["JAX_COMPILATION_CACHE_DIR"])
+    assert first_dir.parent == plain_dir
+    assert first_dir.name.startswith("autotune-")
+
+    table.write_bytes(b"version: 3\n# second\n")
+    second = launch.default_compilation_cache(
+        {
+            "XDG_CACHE_HOME": str(cache_home),
+            "XLA_FLAGS": f"--xla_load_autotune_cache_from={table}",
+        }
+    )
+    second_dir = Path(second["JAX_COMPILATION_CACHE_DIR"])
+    assert second_dir.parent == plain_dir
+    assert second_dir != first_dir
+
+    dump_only = launch.default_compilation_cache(
+        {
+            "XDG_CACHE_HOME": str(cache_home),
+            "XLA_FLAGS": f"--xla_dump_autotune_cache_to={tmp_path / 'out.txt'}",
+        }
+    )
+    assert dump_only == {}
+
+    explicit_dir = tmp_path / "explicit-cache"
+    explicit = launch._cache_settings(
+        explicit_dir,
+        xla_flags=f"--xla_load_autotune_cache_from={table}",
+    )
+    assert Path(explicit["JAX_COMPILATION_CACHE_DIR"]).parent == explicit_dir
+    assert Path(explicit["JAX_COMPILATION_CACHE_DIR"]).name == second_dir.name
+
+    monkeypatch.setenv(
+        "XLA_FLAGS", f"--xla_dump_autotune_cache_to={tmp_path / 'o.txt'}"
+    )
+    monkeypatch.delenv("JAX_COMPILATION_CACHE_DIR", raising=False)
+    monkeypatch.delenv("JAX_ENABLE_COMPILATION_CACHE", raising=False)
+    dump_worker = launch.resource_environment(None, compilation_cache=str(explicit_dir))
+    assert "JAX_COMPILATION_CACHE_DIR" not in dump_worker
