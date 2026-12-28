@@ -45,7 +45,7 @@ import hashlib
 import json
 import sys
 import types
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -71,6 +71,7 @@ from marl_battlegrounds.evaluation.policy_execution import (
     System,
     SystemInput,
     SystemOutput,
+    builtin_controller_apply,
     policy,
 )
 from marl_battlegrounds.evaluation.recording_identity import (
@@ -203,6 +204,25 @@ def test_factory_errors_keep_their_type_and_the_cli_keeps_the_cause(
     monkeypatch.setattr(_method_loading, "load_factory", spy)
     assert _cli._load_method("any_module:make") is chosen
     assert seen == ["any_module:make"]
+
+
+def test_relay_five_training_source_does_not_claim_unseen_scenarios(
+    prepared: PreparedTrainingContent,
+) -> None:
+    binding = prepared.binding
+    apply = builtin_controller_apply("tdm-relay-five")
+    evidence = pinned_opponent_evidence(binding, Policy("renamed", apply))
+    assert evidence == {
+        "source": "installed",
+        "exposure": "unknown",
+        "controllers": [],
+        "familiar_scenarios": list(range(1, 9)),
+    }
+    wrapped = Policy("tdm-relay-five", partial(apply))
+    assert pinned_opponent_evidence(binding, wrapped) == {
+        **evidence,
+        "source": "researcher method",
+    }
 
 
 def test_evidence_classes_for_built_ins_factories_and_unlinked_exports(

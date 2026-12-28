@@ -371,6 +371,32 @@ def test_oracle_starts_and_updates_relay_five_memory(
         after.team_b.probabilities.argmax(-1), encode_actions(heads)
     )
 
+    # A target from the last game must vanish only on the two restarted lanes.
+    obs = observations.observation
+    hidden = observations._replace(
+        observation=obs._replace(
+            enemy_visibility_mask=jnp.zeros_like(obs.enemy_visibility_mask),
+            enemy_unit_features=jnp.zeros_like(obs.enemy_unit_features),
+        )
+    )
+    reset = jnp.array([1, 0, 0, 1], jnp.int32)
+    mixed = game._replace(reset_generation=game.reset_generation + reset)
+    history = after.team_b.inner.at[..., :3].set(jnp.array([9.0, 5.0, 0.0]))
+    previous = after._replace(team_b=after.team_b._replace(inner=history))
+    fresh = jnp.where(reset[:, None, None] != 0, initial, history)
+    control = updated._replace(
+        team_a=jnp.where(reset[:, None, None] != 0, initial, updated.team_a),
+        team_b=fresh,
+    )
+    expected, updated, _ = apply_systems(plain, plain, control, hidden, game, keys)
+    actual, after, _ = apply_systems(plain, wrapped, previous, hidden, mixed, keys)
+    for left, right in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(left, right)
+    np.testing.assert_array_equal(after.team_b.inner, updated.team_b)
+    np.testing.assert_array_equal(
+        after.team_b.inner[..., 2], jnp.broadcast_to(1 - 2 * reset[:, None], (4, 5))
+    )
+
 
 def test_built_in_methods_use_their_own_marked_step() -> None:
     params = initialize_ppo(

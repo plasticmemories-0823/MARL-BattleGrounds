@@ -1124,6 +1124,7 @@ def pinned_opponent_evidence(
         is among the binding's protected controllers, GAMMA counts as known
         exposure to it (``controllers`` names BETA), although GAMMA's execution
         identity stays its own. Otherwise GAMMA falls back to unknown.
+        Direct Relay Five pins record an installed source with unknown exposure.
         Unknown history is never reported as "none". A researcher System that
         declares components also gets ``declared_components``, a copy of them.
 
@@ -1239,7 +1240,12 @@ def pinned_opponent_evidence(
             "controllers": [],
             "familiar_scenarios": all_scenarios,
         }
-    record = {"source": "researcher method"}
+    # Relay Five ships with the package. Its origin does not establish exposure.
+    # Preserve older controllers' recorded sources for checkpoint compatibility.
+    relay = isinstance(method, Policy) and method.apply is builtin_controller_apply(
+        "tdm-relay-five"
+    )
+    record = {"source": "installed" if relay else "researcher method"}
     record.update(
         known(controllers)
         if controllers
