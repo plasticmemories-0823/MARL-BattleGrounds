@@ -1,4 +1,4 @@
-"""Provide four fast corner-graph Team Deathmatch scripted bots.
+"""Provide fast corner-graph Team Deathmatch scripted bots.
 
 ``tdm-alpha-v2``, ``tdm-beta-v2``, ``tdm-gamma-v2`` and ``tdm-delta`` reuse the
 exact class combat, spacing, Trap-hold, Trap-order and Rogue-pursuit rules of
@@ -9,7 +9,10 @@ Mage "Burst on a Go": a Mage activates Burst on the tick after it and at least
 one visible teammate both landed a Basic attack on the same living, non-Trapped
 enemy.
 
-Use these four controllers for new Team Deathmatch experiments: they find their
+``tdm-relay-five`` uses its own combat and formation rules in ``relay_five.py``.
+It tracks a recent target and stalls separately for each actor.
+
+Use these controllers for new Team Deathmatch experiments: they find their
 way around obstacles better than ``tdm-alpha``, ``tdm-beta`` and ``tdm-gamma``,
 which are deprecated and stay unchanged only to reproduce earlier experiments
 and the packaged scenarios. ``policy(name)`` loads shared tables for all 52
@@ -46,6 +49,9 @@ from marl_battlegrounds.modes.team_deathmatch.bots.gamma import (
     _tdm_gamma_policy,  # pyright: ignore[reportPrivateUsage]
     reactive_tdm_gamma_controller_descriptor,
 )
+from marl_battlegrounds.modes.team_deathmatch.bots.relay_five import (
+    relay_five_initial_carry,
+)
 from marl_battlegrounds.policies.actor import ActorAction
 from marl_battlegrounds.policies.fast_navigation import (
     CANDIDATES_PER_CELL,
@@ -63,8 +69,9 @@ FAST_TDM_BOT_NAMES = (
     "tdm-beta-v2",
     "tdm-gamma-v2",
     "tdm-delta",
+    "tdm-relay-five",
 )
-"""Registered names of the four corner-graph Team Deathmatch bots."""
+"""Registered names of the corner-graph Team Deathmatch bots."""
 
 _FAST_NAVIGATION_RULE = {
     "graph": (
@@ -449,6 +456,47 @@ def fast_tdm_delta_policy(
     )
 
 
+def relay_five_controller_descriptor() -> dict[str, object]:
+    """Describe the table-backed Relay Five controller for recorded matches.
+
+    Returns
+    -------
+    dict[str, object]
+        Fresh versioned rule data for the controller identity digest.
+    """
+    return {
+        "policy_id": "team-deathmatch-relay-five-controller",
+        "version": 1,
+        "information": "permitted teammate sensors, own observation and action mask",
+        "execution": "deterministic, six float32 values per actor",
+        "memory": "focus position and age, previous position and stall counter",
+        "combat": (
+            "prioritize finishable threats, preserve traps, estimate incoming "
+            "damage for heals and keep the Mage near cover"
+        ),
+        "formation": "score nine moves around a shared defensive line",
+        "navigation": _navigation_rule(include_rogue_bypass=False),
+    }
+
+
+def fast_tdm_initial_carry(name: str) -> Array | tuple[()]:
+    """Initialize one actor for installed and custom map policies alike.
+
+    Parameters
+    ----------
+    name : str
+        Registered fast Team Deathmatch controller name.
+
+    Returns
+    -------
+    Array or tuple
+        Relay Five's six-value memory, or an empty tuple for a stateless bot.
+    """
+    if name == "tdm-relay-five":
+        return relay_five_initial_carry()
+    return ()
+
+
 def make_fast_tdm_policy(
     name: str,
     configs: Sequence[EnvConfig],
@@ -460,8 +508,8 @@ def make_fast_tdm_policy(
     Parameters
     ----------
     name : str
-        One of ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``, ``"tdm-gamma-v2"`` or
-        ``"tdm-delta"``.
+        One of ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``, ``"tdm-gamma-v2"``,
+        ``"tdm-delta"`` or ``"tdm-relay-five"``.
     configs : Sequence[EnvConfig]
         Non-empty sequence of map configurations whose static obstacle layouts
         are indexed into the policy's ``FastNavigationTables`` variables.
@@ -472,9 +520,10 @@ def make_fast_tdm_policy(
     Returns
     -------
     Policy
-        Stateless JAX ``Policy`` whose ``apply`` is the exact registered
+        JAX ``Policy`` whose ``apply`` is the exact registered
         built-in callable for ``name`` (preserving ``controller_identity`` and
         sampling evidence) and whose ``variables`` hold the compiled tables.
+        Only ``"tdm-relay-five"`` keeps memory between decisions.
 
     Raises
     ------
@@ -496,4 +545,9 @@ def make_fast_tdm_policy(
             f"unknown fast TDM bot {name!r}; choose {', '.join(FAST_TDM_BOT_NAMES)}"
         )
     tables = load_fast_navigation_tables(configs, cache_dir=cache_dir)
-    return Policy(name=name, apply=builtin_controller_apply(name), variables=tables)
+    return Policy(
+        name=name,
+        apply=builtin_controller_apply(name),
+        variables=tables,
+        initial_carry=fast_tdm_initial_carry(name),
+    )

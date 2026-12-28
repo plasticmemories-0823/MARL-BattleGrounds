@@ -53,11 +53,14 @@ from marl_battlegrounds.modes.team_deathmatch.bots.fast_bots import (
     fast_tdm_delta_policy,
     fast_tdm_gamma_controller_descriptor,
     fast_tdm_gamma_policy,
+    fast_tdm_initial_carry,
+    relay_five_controller_descriptor,
 )
 from marl_battlegrounds.modes.team_deathmatch.bots.gamma import (
     reactive_tdm_gamma_controller_descriptor,
     reactive_tdm_gamma_policy,
 )
+from marl_battlegrounds.modes.team_deathmatch.bots.relay_five import relay_five_policy
 
 # Private System adapter fields are shared only by their owning module's helpers.
 # pyright: reportPrivateUsage=false
@@ -259,6 +262,7 @@ _CONTROLLERS: dict[str, PolicyApply] = dict(
             _fast_shared_apply(fast_tdm_beta_policy),
             _fast_shared_apply(fast_tdm_gamma_policy),
             _fast_shared_apply(fast_tdm_delta_policy),
+            relay_five_policy,
         ),
         strict=True,
     )
@@ -390,6 +394,7 @@ def _policy(name: str, *, warn: bool = True, stacklevel: int = 2) -> Policy:
             name=name,
             apply=apply,
             variables=load_installed_tdm_navigation_tables(),
+            initial_carry=fast_tdm_initial_carry(name),
         )
     return Policy(name=name, apply=apply)
 
@@ -402,9 +407,8 @@ def policy(name: str) -> Policy:
     name : str
         Recommended built-in controllers for new Team Deathmatch work:
         ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``, ``"tdm-gamma-v2"``,
-        ``"tdm-delta"`` (and ``"random"`` for uniform legal actions). The four
-        newer scripted controllers find their way around obstacles better than
-        the earlier trio.
+        ``"tdm-delta"`` and ``"tdm-relay-five"`` for corner-graph navigation,
+        or ``"random"`` for uniform legal actions.
 
         Deprecated built-in names: ``"tdm-alpha"`` (use ``"tdm-alpha-v2"``),
         ``"tdm-beta"`` (use ``"tdm-beta-v2"``) and ``"tdm-gamma"`` (use
@@ -416,9 +420,10 @@ def policy(name: str) -> Policy:
     Returns
     -------
     Policy
-        A JAX ``Policy`` with the supplied name and empty episode memory.
-        ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``, ``"tdm-gamma-v2"`` and
-        ``"tdm-delta"`` carry shared ``FastNavigationTables`` for the 52
+        A JAX ``Policy`` with the supplied name. Relay Five keeps six float32
+        values per actor. Other built-ins have empty episode memory.
+        ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``, ``"tdm-gamma-v2"``, ``"tdm-delta"``
+        and ``"tdm-relay-five"`` carry shared ``FastNavigationTables`` for the 52
         installed Team Deathmatch maps loaded from a content-hashed disk cache;
         ``"random"`` and the deprecated ``"tdm-alpha"``, ``"tdm-beta"`` and
         ``"tdm-gamma"`` carry empty variables ``()``.
@@ -437,7 +442,7 @@ def policy(name: str) -> Policy:
     Notes
     -----
     This host lookup does not run an environment or load a learned checkpoint.
-    The very first call on a machine for any v2 or DELTA bot builds the 52-map
+    The very first call on a machine for any fast TDM bot builds the 52-map
     navigation tables on the host (up to a few minutes, announced by one line on
     standard error; ~18 MiB saved to the user cache directory); later calls and
     processes load the verified ``.npz`` archive in milliseconds and share it in
@@ -460,8 +465,8 @@ def controller_identity(team: Policy) -> dict[str, object] | None:
     dict[str, object] | None
         A fresh dict with identifier, version and canonical_digest for any
         exact registered scripted controller (``tdm-alpha``, ``tdm-beta``,
-        ``tdm-gamma``, ``tdm-alpha-v2``, ``tdm-beta-v2``, ``tdm-gamma-v2`` or
-        ``tdm-delta``); otherwise None. A matching policy name alone does not
+        ``tdm-gamma``, ``tdm-alpha-v2``, ``tdm-beta-v2``, ``tdm-gamma-v2``,
+        ``tdm-delta`` or ``tdm-relay-five``). Otherwise None. A name alone does not
         establish identity. Each controller's identity is its own descriptor;
         recorded ancestry is not an execution identity.
 
@@ -475,6 +480,7 @@ def controller_identity(team: Policy) -> dict[str, object] | None:
         ("tdm-beta-v2", fast_tdm_beta_controller_descriptor),
         ("tdm-gamma-v2", fast_tdm_gamma_controller_descriptor),
         ("tdm-delta", fast_tdm_delta_controller_descriptor),
+        ("tdm-relay-five", relay_five_controller_descriptor),
     ):
         if team.apply is _CONTROLLERS[name]:
             descriptor = describe()

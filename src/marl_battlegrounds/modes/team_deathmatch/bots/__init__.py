@@ -3,6 +3,8 @@
 Recommended for new Team Deathmatch work: ``tdm-alpha-v2``, ``tdm-beta-v2``,
 ``tdm-gamma-v2`` and ``tdm-delta`` in ``fast_bots.py``, which find their way
 around obstacles better using precomputed corner-graph navigation.
+``tdm-relay-five`` in ``relay_five.py`` uses the same navigation with per-actor
+memory to coordinate attacks, cover and healing.
 
 Deprecated for new work: ``tdm-alpha``, ``tdm-beta`` and ``tdm-gamma`` (in
 ``alpha.py``, ``beta.py`` and ``gamma.py``). Do not choose them for new

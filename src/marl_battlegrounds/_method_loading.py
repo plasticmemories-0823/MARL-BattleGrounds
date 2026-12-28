@@ -307,8 +307,8 @@ def load_method(reference: str) -> Policy | System:
     reference : str
         Checked in this order. A built-in Policy name (recommended for new
         work: ``"random"``, ``"tdm-alpha-v2"``, ``"tdm-beta-v2"``,
-        ``"tdm-gamma-v2"`` or ``"tdm-delta"``, which find their way around
-        obstacles better; deprecated for new work and kept only to reproduce
+        ``"tdm-gamma-v2"``, ``"tdm-delta"`` or ``"tdm-relay-five"``, which use
+        corner-graph navigation; deprecated and kept only to reproduce
         earlier experiments and the packaged scenarios: ``"tdm-alpha"``,
         ``"tdm-beta"`` and ``"tdm-gamma"``, which emit one ``FutureWarning``
         per process as ``policy`` defines them) gives that Policy. A bare

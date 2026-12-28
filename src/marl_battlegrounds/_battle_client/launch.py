@@ -283,7 +283,8 @@ def battle_client(
         1 through 8. There is no silently chosen map.
     team_a, team_b : controller or ordered sequence
         Manual, a built-in name (recommended for new play: ``"tdm-alpha-v2"``,
-        ``"tdm-beta-v2"``, ``"tdm-gamma-v2"``, ``"tdm-delta"`` or ``"random"``;
+        ``"tdm-beta-v2"``, ``"tdm-gamma-v2"``, ``"tdm-delta"``, ``"tdm-relay-five"``
+        or ``"random"``;
         ``"tdm-alpha"``, ``"tdm-beta"`` and ``"tdm-gamma"`` are deprecated for
         new work and kept only to reproduce earlier experiments and the
         packaged scenarios), checkpoint folder, portable model file, released

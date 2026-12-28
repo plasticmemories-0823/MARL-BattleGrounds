@@ -34,6 +34,7 @@ are refused.
 
 import dataclasses
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 
 import jax
@@ -77,6 +78,7 @@ from marl_battlegrounds.evaluation.policy_execution import (
     shared_policy,
     system_inputs,
 )
+from marl_battlegrounds.modes.team_deathmatch.bots.fast_bots import make_fast_tdm_policy
 from marl_battlegrounds.policies.actor import ActorAction
 from marl_battlegrounds.policies.input import Observations
 from marl_battlegrounds.training import (
@@ -339,6 +341,35 @@ def test_bots_hand_their_actions_as_certain_rows(
         first.probabilities, jax.nn.one_hot(first.indices, 198, dtype=jnp.float32)
     )
     np.testing.assert_array_equal(first.log_prob, 0.0)
+
+
+def test_oracle_starts_and_updates_relay_five_memory(
+    opening: tuple[Observations, EnvironmentState], tmp_path: Path
+) -> None:
+    observations, game = opening
+    config = evaluation_env_config(team_sizes=(5, 5), max_steps=12)
+    bot = make_fast_tdm_policy("tdm-relay-five", [config], cache_dir=tmp_path)
+    plain = shared_policy(bot)
+    wrapped = oracle_member(plain, reads_rows=False)
+    key = jax.random.key(19)
+    memory = init_systems(plain, wrapped, observations, game, key)
+    initial = jnp.broadcast_to(bot.initial_carry, (4, 5, 6))
+    np.testing.assert_array_equal(memory.team_b.inner, initial)
+
+    control = init_systems(plain, plain, observations, game, key)
+    keys = _lane_keys(21)
+    expected, updated, _ = apply_systems(
+        plain, plain, control, observations, game, keys
+    )
+    actual, after, _ = apply_systems(plain, wrapped, memory, observations, game, keys)
+    for left, right in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(left, right)
+    np.testing.assert_array_equal(after.team_b.inner, updated.team_b)
+    assert not np.array_equal(after.team_b.inner, initial)
+    heads = ActorAction(*(head[:, 5:] for head in actual))
+    np.testing.assert_array_equal(
+        after.team_b.probabilities.argmax(-1), encode_actions(heads)
+    )
 
 
 def test_built_in_methods_use_their_own_marked_step() -> None:

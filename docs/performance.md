@@ -181,7 +181,7 @@ marl_bgs.battle_client(map_id=47, team_a="manual", team_b="tdm-beta-v2")
 ```
 
 The BattleClient compiles the first turn before the page opens, which takes seconds; no later turn compiles
-again. The first use of a version 2 scripted team or `tdm-delta` on a machine also builds the
+again. The first use of a version 2 scripted team, `tdm-delta` or `tdm-relay-five` also builds the
 scripted teams' route tables, once, which takes about a minute. The analytical Replay Viewer prepares every agent's view
 before it opens; switching between agents is then almost instant.
 

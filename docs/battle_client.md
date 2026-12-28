@@ -15,8 +15,8 @@ marl_bgs.battle_client(map_id=0, team_a="manual", team_b="tdm-alpha-v2")
 Python runs the match; your browser shows it. The call compiles the first turn once
 ("preparing the first turn (compiling once)"), opens your default browser at a local
 address and waits until you press Exit or Ctrl-C. The page ships in the package: no Node or Docker.
-The first use of a version 2 scripted team or `tdm-delta` on a machine also builds the scripted teams'
-route tables, once, which takes about a minute.
+The first use of a version 2 scripted team, `tdm-delta` or `tdm-relay-five`
+builds the shared route tables. This takes about a minute.
 
 **Watch Out:** closing the tab leaves the game running; open the printed address again
 (`open_browser=False` only prints it). Use a desktop browser: Firefox is recommended.
@@ -41,9 +41,10 @@ marl_bgs.battle_client(map_id=0, team_a=["manual", mine, mine, mine, mine], team
 ```
 
 A controller is `"manual"`, a built-in name (`"random"`, `"tdm-alpha-v2"`, `"tdm-beta-v2"`,
-`"tdm-gamma-v2"`, `"tdm-delta"`), a saved model folder (needs the `training` extra), a model file, a released
-name such as `"MARL-BattleGrounds/tdm-season-0-qmix@final"`, your own `Policy` or `System`,
-or a trusted `"module:function"` factory. Repeated entries load once; each team
+`"tdm-gamma-v2"`, `"tdm-delta"`, `"tdm-relay-five"`), a saved model folder (needs the `training` extra),
+a model file, a released name such as `"MARL-BattleGrounds/tdm-season-0-qmix@final"`,
+your own `Policy` or `System`, or a trusted `"module:function"` factory.
+Repeated entries load once. Each team
 keeps its own memory. Policies choose from their own inputs and never see your orders.
 
 **Watch Out:** name a folder that looks like a built-in as `Path("my_actor")` or

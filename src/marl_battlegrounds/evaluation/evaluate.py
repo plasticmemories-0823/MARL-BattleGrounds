@@ -2205,8 +2205,8 @@ def evaluate_scenarios(
     Each resolved method reference is loaded once. No method-family restriction
     or alternate evaluator is added. Paths use the caller's working folder.
     Use evaluate_episodes for custom starts, writers and other scheduling choices.
-    The scripted teams tdm-alpha-v2, tdm-beta-v2, tdm-gamma-v2 and tdm-delta carry
-    route tables for the 52 installed maps. make_fast_tdm_policy, in
+    The scripted teams tdm-alpha-v2, tdm-beta-v2, tdm-gamma-v2, tdm-delta and
+    tdm-relay-five use route tables for the 52 installed maps. make_fast_tdm_policy, in
     marl_battlegrounds.modes.team_deathmatch.bots.fast_bots, builds one of them with
     tables for other layouts, such as a scenario's.
     """

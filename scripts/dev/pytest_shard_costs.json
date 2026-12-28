@@ -282,6 +282,7 @@
     "tests/modes/team_deathmatch/test_tdm_gamma_rules.py": 26,
     "tests/modes/team_deathmatch/test_tdm_gamma_trajectories.py": 48,
     "tests/modes/team_deathmatch/test_tdm_gamma_traps.py": 22,
+    "tests/modes/team_deathmatch/test_tdm_relay_five.py": 12,
     "tests/modes/team_deathmatch/test_tdm_scenarios.py": 126,
     "tests/policies/test_gpu_policy.py": 3,
     "tests/policies/test_policy_actor_adapter.py": 9,

@@ -294,10 +294,11 @@ class TrainConfig:
         weights otherwise. New population settings do not inherit this share cap.
     pinned_opponent : str or None, default=None
         None keeps the pinned share playing that first-update actor. Otherwise
-        a method reference that plays the pinned share instead: a built-in name
-        ("random", "tdm-alpha-v2", "tdm-beta-v2", "tdm-gamma-v2" or "tdm-delta";
-        "tdm-alpha", "tdm-beta" and "tdm-gamma" are deprecated and remain only
-        to reproduce earlier experiments), an absolute path to
+        supply a method reference for the pinned share. Built-in names include
+        "random", "tdm-alpha-v2", "tdm-beta-v2", "tdm-gamma-v2", "tdm-delta"
+        and "tdm-relay-five". The deprecated names "tdm-alpha", "tdm-beta"
+        and "tdm-gamma" remain only to reproduce earlier experiments.
+        Other references include an absolute path to
         an actor export, complete learner checkpoint directory or portable
         model file (relative paths fail), a released model name such as
         ``"MARL-BattleGrounds/tdm-season-0-qmix@100M"`` or its exact ``hf://``

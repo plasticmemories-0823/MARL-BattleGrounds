@@ -78,15 +78,22 @@ name, not a run folder. `run.selected_actor` is None without validation; then pi
 
 | Reference | Example | What `load_method` Returns |
 | --- | --- | --- |
-| A built-in name | `"random"`, `"tdm-alpha-v2"`, `"tdm-beta-v2"`, `"tdm-gamma-v2"`, `"tdm-delta"` | Random legal actions or a scripted opponent |
+| A built-in name | `"random"`, `"tdm-alpha-v2"`, `"tdm-beta-v2"`, `"tdm-gamma-v2"`, `"tdm-delta"`, `"tdm-relay-five"` | Random legal actions or a scripted opponent |
 | A saved actor | `"runs/my-run/checkpoints/CHECKPOINT_ID"` | The trained actor (needs the `training` extra) |
 | A released model | `"MARL-BattleGrounds/tdm-season-0-qmix@final"` | That save, downloaded once from Hugging Face ([Released Models](released_models.md)) |
 | A model file | `"mine.zip"` | A model saved by `export_model` |
 | A factory | `"my_module:load_my_system"` | What your trusted installed function returns, called once with no arguments |
 
+`tdm-relay-five` is a scripted team by [@plasticmemories-0823](https://github.com/plasticmemories-0823).
+It focuses attacks on threats that teammates can finish, protects the Mage and
+chooses heals by expected damage. Each actor remembers a recent target and its
+own progress, using only permitted observations. This version uses the package's
+corner-graph navigation. To reproduce the Season 1 entry, use the
+[original submission](https://github.com/plasticmemories-0823/relay-five/tree/811a5a15f21c0da12a1515a18c0b1ff302312d3f).
+
 The older `tdm-alpha`, `tdm-beta` and `tdm-gamma` still work and print a warning once. Use them only to
 repeat earlier results: the newer teams find their way around obstacles better. In very small
-games, a lone Rogue of the newer teams can get stuck on maps 30, 36 and 48.
+games, a lone Rogue on a v2 team or `tdm-delta` can get stuck on maps 30, 36 and 48.
 
 ## Mixed Teams and Opponent Pools
 

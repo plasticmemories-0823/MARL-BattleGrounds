@@ -63,9 +63,11 @@ from marl_battlegrounds.evaluation.policy_execution import (
     SystemState,
     _action_keys,  # pyright: ignore[reportPrivateUsage]
     _adapter_actions,  # pyright: ignore[reportPrivateUsage]
+    _adapter_template,  # pyright: ignore[reportPrivateUsage]
     _apply_system_pair,  # pyright: ignore[reportPrivateUsage]
     _declare_lane_independent,  # pyright: ignore[reportPrivateUsage]
     _execution,  # pyright: ignore[reportPrivateUsage]
+    _initial_memory,  # pyright: ignore[reportPrivateUsage]
     _initialization_keys,  # pyright: ignore[reportPrivateUsage]
     _reset_for_decision,  # pyright: ignore[reportPrivateUsage]
     controller_identity,
@@ -376,7 +378,7 @@ def fixed_member_step(member: System) -> Callable[..., _ActorStep]:
     callable
         ``step(variables, memory, inputs, keys, handed=None)`` returning an
         _ActorStep: a built-in method's own marked step (``ppo.oracle_step``),
-        or, for a team of the scripted bots ALPHA, BETA or GAMMA, a step that
+        or, for a team of registered deterministic bots, a step that
         runs them exactly as the shared runner runs a Policy adapter and
         returns their actions as one-hot rows.
         The bots ignore their keys, so their choice is certain and its
@@ -385,8 +387,8 @@ def fixed_member_step(member: System) -> Callable[..., _ActorStep]:
     Raises
     ------
     ValueError
-        member is neither a marked built-in method nor a team of the three
-        scripted bots. The oracle never falls back to zero rows.
+        The member lacks both a marked step and a registered scripted
+        controller identity. The oracle never falls back to zero rows.
     """
     # PPO needs the training extra; the generic collection imports this module
     # without it, so the PPO steps load only when an oracle is built.
@@ -426,8 +428,8 @@ def fixed_member_step(member: System) -> Callable[..., _ActorStep]:
         return bot_step
     raise ValueError(
         f"The current-action oracle has no route to {member.name!r}'s action "
-        "probabilities. It supports the built-in methods and the scripted bots "
-        "tdm-alpha, tdm-beta and tdm-gamma as fixed opponents."
+        "probabilities. It supports the built-in methods and registered "
+        "deterministic scripted bots as fixed opponents."
     )
 
 
@@ -618,10 +620,10 @@ def oracle_member(member: System, *, reads_rows: bool) -> System:
         memory's rows and returns exactly the member's actions, next memory and
         learning values; it writes the distribution into the memory's
         ``probabilities`` for valid games and owned slots only. Its init adds
-        zero rows and probabilities to the member's own init; it has no custom
-        reset hook, so the shared runner resets every leaf of a new game, and
-        it can be the base of ``make_opponent_system``. It is lane-independent
-        whenever the member is, as every built-in method and the bots are.
+        zero rows and probabilities to the member's initial memory, including
+        any per-actor Policy templates. The shared runner resets every leaf
+        of a new game. The wrapper can be the base of ``make_opponent_system``.
+        It preserves lane independence for all built-in methods and bots.
 
     Raises
     ------
@@ -629,13 +631,14 @@ def oracle_member(member: System, *, reads_rows: bool) -> System:
         member has no route (``fixed_member_step``).
     """
     step = fixed_member_step(member)
-    inner_init = member.init
+    execution = _execution(member)
+    template = _adapter_template(member)
 
     def init(variables: Tree, inputs: SystemInput, keys: Array) -> OracleMemory:
         """Start the member's memory, handing nothing yet."""
         games = inputs.valid.shape[0]
         return OracleMemory(
-            inner_init(variables, inputs, keys) if inner_init is not None else (),
+            _initial_memory(execution, variables, template, inputs, keys),
             _zero_rows(games),
             jnp.zeros((games, MAX_AGENTS_PER_TEAM, NUM_ACTIONS), jnp.float32),
         )

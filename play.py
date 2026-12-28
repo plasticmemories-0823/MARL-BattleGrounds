@@ -21,8 +21,8 @@ Examples::
 
 Team names: ``manual`` (you); the six trained Season 0 teams ``mappo``,
 ``ippo``, ``ff-mappo``, ``ff-ippo``, ``qmix`` and ``pqn-vdn``; and the built-in
-``tdm-alpha-v2``, ``tdm-beta-v2``, ``tdm-gamma-v2``, ``tdm-delta`` and
-``random``. Any other value goes
+``tdm-alpha-v2``, ``tdm-beta-v2``, ``tdm-gamma-v2``, ``tdm-delta``,
+``tdm-relay-five`` and ``random``. Any other value goes
 to ``marl_battlegrounds.battle_client`` unchanged, so a saved model folder, a
 released model name or a trusted ``module:function`` works too.
 """
@@ -117,7 +117,7 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
             "Team names: manual (you); the trained teams "
             + ", ".join(TRAINED_TEAMS)
             + "; the built-in tdm-alpha-v2, tdm-beta-v2, tdm-gamma-v2, "
-            "tdm-delta and random; or "
+            "tdm-delta, tdm-relay-five and random; or "
             "anything marl_battlegrounds.battle_client accepts."
         ),
         epilog=(
@@ -215,7 +215,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(
             "Teams: manual, " + ", ".join(TRAINED_TEAMS) + ", tdm-alpha-v2, "
-            "tdm-beta-v2, tdm-gamma-v2, tdm-delta, random, or a saved model "
+            "tdm-beta-v2, tdm-gamma-v2, tdm-delta, tdm-relay-five, random, "
+            "or a saved model "
             "folder. Maps: 0 to 51.",
             file=sys.stderr,
         )
